@@ -47,7 +47,17 @@ _HAS_THINKING_RE = re.compile(r"<think>(?!\s*</think>)")
 
 
 def _has_dropped_think_opener(content: str) -> bool:
-    return "</think>" in content and not content.lstrip().startswith("<think>")
+    close_idx = content.find("</think>")
+    if close_idx == -1:
+        return False
+    open_idx = content.find("<think>")
+    return open_idx == -1 or close_idx < open_idx
+
+
+def _has_nonempty_dropped_think_opener(content: str) -> bool:
+    if not _has_dropped_think_opener(content):
+        return False
+    return bool(content[: content.find("</think>")].strip())
 
 
 def has_thinking_content(conversation: list) -> bool:
@@ -65,7 +75,7 @@ def has_thinking_content(conversation: list) -> bool:
             continue
         content = msg.get("content", "")
         if isinstance(content, str) and (
-            _HAS_THINKING_RE.search(content) or _has_dropped_think_opener(content)
+            _HAS_THINKING_RE.search(content) or _has_nonempty_dropped_think_opener(content)
         ):
             return True
         for field in ("thinking", "thinking_content", "reasoning_content", "reasoning"):
@@ -110,7 +120,7 @@ class Parser(ABC):
         return self.format(conversation, **kwargs)
 
     def _ensure_pad_token(self):
-        if not self.tokenizer.pad_token_id:
+        if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.unk_token_id
 
     def _tokenize_with_loss_mask(

@@ -146,6 +146,33 @@ class TestHasThinkingContent:
         ]
         assert has_thinking_content(conv) is False
 
+    def test_mid_text_empty_think_tag_is_not_treated_as_dropped_opener(self):
+        conv = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Example tag: <think></think> end."},
+        ]
+        assert has_thinking_content(conv) is False
+
+    def test_dropped_opener_with_reasoning_vs_empty_prefix(self):
+        assert (
+            has_thinking_content(
+                [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "step by step</think>Hello!"},
+                ]
+            )
+            is True
+        )
+        assert (
+            has_thinking_content(
+                [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "   </think>Hello!"},
+                ]
+            )
+            is False
+        )
+
 
 # ── Collator reads pre-computed loss_mask from MooncakeDataset ────────
 
