@@ -398,7 +398,7 @@ class KimiK25Parser(Parser):
     - Generating loss mask for assistant content (including thinking)
     """
 
-    CACHE_VERSION = "v2"
+    CACHE_VERSION = "v3"
     MEDIA_TOKEN = "<|media_begin|>image<|media_content|><|media_pad|><|media_end|>"
     USER_HEADER = "<|im_user|>user<|im_middle|>"
     ASSISTANT_HEADER = "<|im_assistant|>assistant<|im_middle|>"
