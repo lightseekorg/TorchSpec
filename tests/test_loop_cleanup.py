@@ -502,3 +502,97 @@ def test_setup_eval_cache_key_includes_rendering_and_mask_versions(settings, ver
         updated = eval_utils.setup_eval(mock.MagicMock(), train_group, args, eval_dataset_size=1)
 
     assert updated.eval_cache_path != cached.eval_cache_path
+
+
+def test_generate_eval_cache_handles_non_divisible_dataset_size():
+    controller = mock.MagicMock()
+    train_group = mock.MagicMock()
+
+    controller.try_dispatch_eval_batch.remote.side_effect = [True, True]
+    controller.get_eval_pool_size.remote.side_effect = [0, 1, 2]
+
+    state = eval_utils.EvalSetupState(
+        eval_interval=0,
+        eval_enabled=True,
+        eval_cache_loaded=False,
+        eval_cache_path="/tmp/eval_cache",
+        best_eval_score=0.0,
+        eval_dispatch_bs=4,
+        eval_dataset_size=10,
+        dp_size=4,
+        initial_eval_submit_count=8,
+    )
+
+    with (
+        mock.patch("torchspec.controller.eval.ray.get", side_effect=lambda x: x),
+        mock.patch("torchspec.controller.eval.time.sleep") as mock_sleep,
+    ):
+        eval_utils.generate_eval_cache(controller, train_group, state)
+
+    assert train_group.cache_eval_samples.call_count == 2
+    train_group.cache_eval_samples.assert_called_with(1)
+    assert controller.submit_eval_chunk.remote.call_args_list == [mock.call(8, 10)]
+    controller.finalize_eval_dispatch.remote.assert_called_once()
+    train_group.async_save_eval_cache.assert_called_once_with("/tmp/eval_cache")
+    assert mock_sleep.call_count == 2
+
+
+def test_generate_eval_cache_skips_dispatch_when_dataset_smaller_than_dp():
+    controller = mock.MagicMock()
+    train_group = mock.MagicMock()
+    controller.get_eval_pool_size.remote.side_effect = [3]
+
+    state = eval_utils.EvalSetupState(
+        eval_interval=0,
+        eval_enabled=True,
+        eval_cache_loaded=False,
+        eval_cache_path="/tmp/eval_cache",
+        best_eval_score=0.0,
+        eval_dispatch_bs=3,
+        eval_dataset_size=3,
+        dp_size=4,
+        initial_eval_submit_count=3,
+    )
+
+    with (
+        mock.patch("torchspec.controller.eval.ray.get", side_effect=lambda x: x),
+        mock.patch("torchspec.controller.eval.time.sleep") as mock_sleep,
+    ):
+        eval_utils.generate_eval_cache(controller, train_group, state)
+
+    controller.try_dispatch_eval_batch.remote.assert_not_called()
+    train_group.cache_eval_samples.assert_not_called()
+    controller.finalize_eval_dispatch.remote.assert_called_once()
+    train_group.async_save_eval_cache.assert_not_called()
+    mock_sleep.assert_not_called()
+
+
+def test_generate_eval_cache_times_out_when_remainder_never_arrives():
+    controller = mock.MagicMock()
+    train_group = mock.MagicMock()
+    controller.try_dispatch_eval_batch.remote.side_effect = [True]
+    controller.get_eval_pool_size.remote.return_value = 1
+
+    state = eval_utils.EvalSetupState(
+        eval_interval=0,
+        eval_enabled=True,
+        eval_cache_loaded=False,
+        eval_cache_path=None,
+        best_eval_score=0.0,
+        eval_dispatch_bs=4,
+        eval_dataset_size=6,
+        dp_size=4,
+        initial_eval_submit_count=6,
+    )
+
+    with (
+        mock.patch("torchspec.controller.eval.ray.get", side_effect=lambda x: x),
+        mock.patch("torchspec.controller.eval.time.sleep") as mock_sleep,
+        mock.patch("torchspec.controller.eval.EVAL_CACHE_IDLE_TIMEOUT", 0.0),
+    ):
+        with pytest.raises(TimeoutError, match="Timed out while waiting for eval cache generation"):
+            eval_utils.generate_eval_cache(controller, train_group, state)
+
+    assert train_group.cache_eval_samples.call_count == 1
+    controller.finalize_eval_dispatch.remote.assert_not_called()
+    mock_sleep.assert_not_called()

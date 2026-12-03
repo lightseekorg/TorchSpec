@@ -112,6 +112,13 @@ def generate_eval_cache(
     dispatch_bs = eval_state.eval_dispatch_bs
     eval_cache_path = eval_state.eval_cache_path
 
+    per_rank_batch = dispatch_bs // dp_size if dp_size > 0 else 0
+    total_dispatchable = (
+        (eval_dataset_size // dispatch_bs) * dispatch_bs
+        if per_rank_batch > 0 and dispatch_bs > 0
+        else 0
+    )
+
     last_progress_at = time.monotonic()
     logger.info(
         f"Caching eval hidden states from inference engine "
@@ -121,10 +128,10 @@ def generate_eval_cache(
     next_submit_idx = eval_state.initial_eval_submit_count
     eval_progress = tqdm(total=eval_dataset_size, desc="Eval caching", unit="sample")
 
-    while dispatched_samples < eval_dataset_size:
+    while dispatched_samples < total_dispatchable:
         ok = ray.get(controller.try_dispatch_eval_batch.remote())
         if ok:
-            train_group.cache_eval_samples(dispatch_bs // dp_size)
+            train_group.cache_eval_samples(per_rank_batch)
             dispatched_samples += dispatch_bs
             if next_submit_idx < eval_dataset_size:
                 next_end = min(next_submit_idx + dispatch_bs, eval_dataset_size)
@@ -136,11 +143,27 @@ def generate_eval_cache(
             _check_idle_timeout(dispatched_samples, last_progress_at, eval_dataset_size)
             time.sleep(0.01)
 
+    if dispatched_samples < eval_dataset_size:
+        if next_submit_idx < eval_dataset_size:
+            ray.get(controller.submit_eval_chunk.remote(next_submit_idx, eval_dataset_size))
+            next_submit_idx = eval_dataset_size
+        last_pool_size = 0
+        while True:
+            pool_size = ray.get(controller.get_eval_pool_size.remote())
+            if pool_size > last_pool_size:
+                eval_progress.update(pool_size - last_pool_size)
+                last_pool_size = pool_size
+                last_progress_at = time.monotonic()
+            if dispatched_samples + pool_size >= eval_dataset_size:
+                break
+            _check_idle_timeout(dispatched_samples + pool_size, last_progress_at, eval_dataset_size)
+            time.sleep(0.01)
+
     eval_progress.close()
 
     ray.get(controller.finalize_eval_dispatch.remote())
     logger.info(f"Eval caching complete ({dispatched_samples} samples)")
-    if eval_cache_path:
+    if eval_cache_path and dispatched_samples > 0:
         train_group.async_save_eval_cache(eval_cache_path)
         logger.info(f"Eval cache save started (async) to {eval_cache_path}")
 

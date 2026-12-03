@@ -549,6 +549,13 @@ class TestEvalDispatch:
 
         assert controller.try_dispatch_eval_batch() is False
 
+    def test_try_dispatch_eval_batch_raises_on_inference_error(self):
+        controller = self._create_controller(max_sample_pool_size=4)
+        controller.set_inference_error("engine crashed")
+
+        with pytest.raises(RuntimeError, match="Inference engine failed: engine crashed"):
+            controller.try_dispatch_eval_batch()
+
     def test_finalize_eval_dispatch_all_arrived_and_drained(self):
         controller = self._create_controller(max_sample_pool_size=4, dp_size=4)
         self._setup_eval_and_push(controller, 4)
