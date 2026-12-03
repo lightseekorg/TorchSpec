@@ -147,6 +147,9 @@ class TrainerActor(RayActor):
     def cache_eval_samples(self, count: int) -> int:
         return self._trainer.cache_eval_samples(count)
 
+    def release_eval_samples(self, samples) -> int:
+        return self._trainer.release_eval_samples(samples)
+
     def save_eval_cache(self, cache_dir: str) -> None:
         return self._trainer.save_eval_cache(cache_dir)
 

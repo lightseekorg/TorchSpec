@@ -634,6 +634,11 @@ class AsyncTrainingController:
         with self._eval_pool_lock:
             return len(self.eval_pool)
 
+    def get_eval_pool_samples(self) -> list[InferenceOutput]:
+        """Return a snapshot of undispatched eval samples currently in the pool."""
+        with self._eval_pool_lock:
+            return list(self.eval_pool)
+
     def get_eval_queues(self) -> list[Queue]:
         return self.eval_queues
 

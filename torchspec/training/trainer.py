@@ -41,7 +41,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.data.utils import DataCollatorWithPadding
 from torchspec.training import checkpoint
-from torchspec.training.data_fetcher import MooncakeDataFetcher, PrefetchedDataFetcher
+from torchspec.training.data_fetcher import (
+    MooncakeDataFetcher,
+    PrefetchedDataFetcher,
+    release_mooncake_samples,
+)
 from torchspec.training.fsdp import init_empty_weights
 from torchspec.training.optimizer import BF16Optimizer
 from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
@@ -324,6 +328,15 @@ class Trainer(abc.ABC):
             }
             self._eval_cache.append(cpu_sample)
         return len(self._eval_cache)
+
+    def release_eval_samples(self, samples: list) -> int:
+        """Release Mooncake tensors for discarded eval remainder samples."""
+        sp_size = (
+            getattr(self.args, "sp_ulysses_size", 1) * getattr(self.args, "sp_ring_size", 1)
+            if getattr(self.args, "attention_backend", None) == "usp"
+            else 1
+        )
+        return release_mooncake_samples(self.mooncake_store, samples, sp_size=sp_size)
 
     def save_eval_cache(self, cache_dir: str) -> None:
         if not getattr(self, "_eval_cache", None):

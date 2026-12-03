@@ -159,6 +159,10 @@ def generate_eval_cache(
             _check_idle_timeout(dispatched_samples + pool_size, last_progress_at, eval_dataset_size)
             time.sleep(0.01)
 
+        remainder = ray.get(controller.get_eval_pool_samples.remote())
+        if remainder:
+            train_group.release_eval_samples(remainder)
+
     eval_progress.close()
 
     ray.get(controller.finalize_eval_dispatch.remote())

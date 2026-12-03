@@ -73,6 +73,50 @@ class TrainSample:
     data_id: Optional[str] = None
 
 
+def release_mooncake_samples(
+    mooncake_store,
+    samples: list,
+    sp_size: int = 1,
+) -> int:
+    """Release Mooncake tensors for discarded samples across standard, PP, and USP layouts."""
+    if not samples or mooncake_store is None:
+        return 0
+
+    released = 0
+    for sample in samples:
+        shapes = getattr(sample, "tensor_shapes", None) or {}
+        metadata = getattr(sample, "metadata", None) or {}
+        has_lhs = "last_hidden_states" in shapes
+        has_target = "target" in shapes
+
+        pp_manifest = metadata.get("vllm_pp_layer_manifest")
+        if pp_manifest is not None:
+            for entry in pp_manifest:
+                fragment_key = entry.get("mooncake_key")
+                if fragment_key:
+                    mooncake_store.remove_eagle3_tensors(
+                        fragment_key,
+                        has_last_hidden_states=False,
+                        has_target=False,
+                    )
+        elif metadata.get("usp_sharded", False):
+            if sample.mooncake_key:
+                for sp_rank in range(max(1, sp_size)):
+                    mooncake_store.remove_eagle3_tensors(
+                        f"{sample.mooncake_key}_usp{sp_rank}",
+                        has_last_hidden_states=has_lhs,
+                        has_target=has_target,
+                    )
+        elif sample.mooncake_key:
+            mooncake_store.remove_eagle3_tensors(
+                sample.mooncake_key,
+                has_last_hidden_states=has_lhs,
+                has_target=has_target,
+            )
+        released += 1
+    return released
+
+
 class MooncakeDataset(IterableDataset):
     """IterableDataset that loads from mooncake via queue.
 
