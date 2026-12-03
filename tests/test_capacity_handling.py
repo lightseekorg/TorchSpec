@@ -556,6 +556,13 @@ class TestEvalDispatch:
         with pytest.raises(RuntimeError, match="Inference engine failed: engine crashed"):
             controller.try_dispatch_eval_batch()
 
+    def test_get_eval_pool_size_raises_on_inference_error(self):
+        controller = self._create_controller(max_sample_pool_size=4)
+        controller.set_inference_error("engine crashed")
+
+        with pytest.raises(RuntimeError, match="Inference engine failed: engine crashed"):
+            controller.get_eval_pool_size()
+
     def test_finalize_eval_dispatch_all_arrived_and_drained(self):
         controller = self._create_controller(max_sample_pool_size=4, dp_size=4)
         self._setup_eval_and_push(controller, 4)

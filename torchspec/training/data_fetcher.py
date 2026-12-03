@@ -73,12 +73,35 @@ class TrainSample:
     data_id: Optional[str] = None
 
 
+def _eagle3_tensor_keys(
+    base_key: str,
+    *,
+    has_last_hidden_states: bool = False,
+    has_target: bool = False,
+) -> list[str]:
+    """Return the Mooncake object keys associated with an Eagle3 base key."""
+    keys = [f"{base_key}_hs", f"{base_key}_ids"]
+    if has_target:
+        keys.append(f"{base_key}_tgt")
+    if has_last_hidden_states:
+        keys.append(f"{base_key}_lhs")
+    return keys
+
+
 def release_mooncake_samples(
     mooncake_store,
     samples: list,
     sp_size: int = 1,
 ) -> int:
-    """Release Mooncake tensors for discarded samples across standard, PP, and USP layouts."""
+    """Release Mooncake tensors for discarded samples across standard, PP, and USP layouts.
+
+    Inference workers may publish tensors asynchronously (for example, vLLM's
+    ``MooncakeHiddenStatesConnector.get_finished()`` returns without draining
+    active host-buffer PUTs). Wait for every tensor key of a discarded sample
+    to become visible in Mooncake metadata before force-deleting it so delayed
+    PUTs cannot land after a ``-704`` (not-found) remove and leak hard-pinned
+    segment allocations.
+    """
     if not samples or mooncake_store is None:
         return 0
 
@@ -89,29 +112,40 @@ def release_mooncake_samples(
         has_lhs = "last_hidden_states" in shapes
         has_target = "target" in shapes
 
+        targets: list[tuple[str, bool, bool]] = []
         pp_manifest = metadata.get("vllm_pp_layer_manifest")
         if pp_manifest is not None:
             for entry in pp_manifest:
                 fragment_key = entry.get("mooncake_key")
                 if fragment_key:
-                    mooncake_store.remove_eagle3_tensors(
-                        fragment_key,
-                        has_last_hidden_states=False,
-                        has_target=False,
-                    )
+                    targets.append((fragment_key, False, False))
         elif metadata.get("usp_sharded", False):
             if sample.mooncake_key:
+                usp_has_target = has_target and not has_lhs
                 for sp_rank in range(max(1, sp_size)):
-                    mooncake_store.remove_eagle3_tensors(
-                        f"{sample.mooncake_key}_usp{sp_rank}",
-                        has_last_hidden_states=has_lhs,
-                        has_target=has_target,
-                    )
+                    targets.append((f"{sample.mooncake_key}_usp{sp_rank}", has_lhs, usp_has_target))
         elif sample.mooncake_key:
+            targets.append((sample.mooncake_key, has_lhs, has_target))
+
+        if not targets:
+            continue
+
+        expected_keys = [
+            tensor_key
+            for base_key, target_has_lhs, target_has_target in targets
+            for tensor_key in _eagle3_tensor_keys(
+                base_key,
+                has_last_hidden_states=target_has_lhs,
+                has_target=target_has_target,
+            )
+        ]
+        mooncake_store.wait_for_keys(expected_keys)
+
+        for base_key, target_has_lhs, target_has_target in targets:
             mooncake_store.remove_eagle3_tensors(
-                sample.mooncake_key,
-                has_last_hidden_states=has_lhs,
-                has_target=has_target,
+                base_key,
+                has_last_hidden_states=target_has_lhs,
+                has_target=target_has_target,
             )
         released += 1
     return released

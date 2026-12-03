@@ -633,7 +633,7 @@ def test_generate_eval_cache_times_out_when_remainder_never_arrives():
     mock_sleep.assert_not_called()
 
 
-def test_generate_eval_cache_releases_only_discarded_remainder_before_finalize():
+def _create_local_controller(dp_size: int = 4):
     import importlib
     import sys
     from queue import Queue as StdQueue
@@ -646,14 +646,55 @@ def test_generate_eval_cache_releases_only_discarded_remainder_before_finalize()
             mock.patch("ray.util.queue.Queue", StdQueue),
         ):
             ctrl_module = importlib.import_module(module_name)
-            controller = ctrl_module.AsyncTrainingController(
+            return ctrl_module.AsyncTrainingController(
                 SimpleNamespace(per_dp_rank_batch_size=1),
-                dp_size=4,
+                dp_size=dp_size,
             )
     finally:
         if saved_module is not None:
             sys.modules[module_name] = saved_module
 
+
+def _load_eagle_mooncake_store_cls():
+    import importlib
+    import sys
+    from types import ModuleType
+
+    try:
+        return importlib.import_module("torchspec.transfer.mooncake.eagle_store").EagleMooncakeStore
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("mooncake", "mooncake.store"):
+            raise
+
+    mooncake_pkg = ModuleType("mooncake")
+    mooncake_store_mod = ModuleType("mooncake.store")
+    mooncake_store_mod.MooncakeDistributedStore = mock.MagicMock()
+    mooncake_pkg.store = mooncake_store_mod
+    with mock.patch.dict(
+        sys.modules,
+        {"mooncake": mooncake_pkg, "mooncake.store": mooncake_store_mod},
+    ):
+        return importlib.import_module("torchspec.transfer.mooncake.eagle_store").EagleMooncakeStore
+
+
+class _RemoteMethod:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def remote(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+
+class _RemoteProxy:
+    def __init__(self, obj):
+        self._obj = obj
+
+    def __getattr__(self, name):
+        return _RemoteMethod(getattr(self._obj, name))
+
+
+def test_generate_eval_cache_releases_only_discarded_remainder_before_finalize():
+    controller = _create_local_controller(dp_size=4)
     controller._stored_eval_dataset = [{"data_id": str(i), "prompt": f"p{i}"} for i in range(6)]
     controller.submit_eval_chunk(0, 6)
 
@@ -668,10 +709,14 @@ def test_generate_eval_cache_releases_only_discarded_remainder_before_finalize()
     ]
     controller.push_inference_results(outputs)
 
-    store_removals: list[tuple[str, bool, bool]] = []
+    store_events: list[tuple] = []
     pool_size_during_release: list[int] = []
 
     class FakeStore:
+        def wait_for_keys(self, keys) -> None:
+            pool_size_during_release.append(controller.get_pool_size())
+            store_events.append(("wait", list(keys)))
+
         def remove_eagle3_tensors(
             self,
             key: str,
@@ -680,7 +725,7 @@ def test_generate_eval_cache_releases_only_discarded_remainder_before_finalize()
         ) -> None:
             pool_size_during_release.append(controller.get_pool_size())
             pinned_keys.remove(key)
-            store_removals.append((key, has_last_hidden_states, has_target))
+            store_events.append(("remove", key, has_last_hidden_states, has_target))
 
     class FakeTrainerActor:
         def __init__(self, store):
@@ -688,20 +733,6 @@ def test_generate_eval_cache_releases_only_discarded_remainder_before_finalize()
 
         def release_eval_samples(self, samples: list) -> int:
             return release_mooncake_samples(self._store, samples, sp_size=1)
-
-    class _RemoteMethod:
-        def __init__(self, fn):
-            self._fn = fn
-
-        def remote(self, *args, **kwargs):
-            return self._fn(*args, **kwargs)
-
-    class _RemoteProxy:
-        def __init__(self, obj):
-            self._obj = obj
-
-        def __getattr__(self, name):
-            return _RemoteMethod(getattr(self._obj, name))
 
     group = object.__new__(RayTrainGroup)
     group._actor_handlers = [_RemoteProxy(FakeTrainerActor(FakeStore()))]
@@ -737,19 +768,257 @@ def test_generate_eval_cache_releases_only_discarded_remainder_before_finalize()
         eval_utils.generate_eval_cache(_RemoteProxy(controller), group, state)
 
     assert dispatched_keys == ["mc_eval_0", "mc_eval_1", "mc_eval_2", "mc_eval_3"]
-    assert store_removals == [
-        ("mc_eval_4", True, False),
-        ("mc_eval_5", True, False),
+    assert store_events == [
+        ("wait", ["mc_eval_4_hs", "mc_eval_4_ids", "mc_eval_4_lhs"]),
+        ("remove", "mc_eval_4", True, False),
+        ("wait", ["mc_eval_5_hs", "mc_eval_5_ids", "mc_eval_5_lhs"]),
+        ("remove", "mc_eval_5", True, False),
     ]
-    # Pool still reports the 2 remainder samples while Mooncake tensors are being freed,
+    # Pool still reports the 2 remainder samples while waiting and freeing Mooncake tensors,
     # then drops to 0 only after finalize_eval_dispatch completes.
-    assert pool_size_during_release == [2, 2]
+    assert pool_size_during_release == [2, 2, 2, 2]
     assert controller.get_pool_size() == 0
     assert pinned_keys == set()
 
 
+def test_generate_eval_cache_waits_for_deferred_async_puts_when_smaller_than_dp():
+    import threading
+
+    from torchspec.config.mooncake_config import MooncakeConfig
+    from torchspec.transfer.mooncake.buffers import AsyncPutManager
+
+    EagleMooncakeStore = _load_eagle_mooncake_store_cls()
+
+    allow_put = threading.Event()
+    saw_missing_poll = threading.Event()
+    pool_size_during_remove: list[int] = []
+    controller = _create_local_controller(dp_size=4)
+
+    class _InMemoryRawMooncakeStore:
+        def __init__(self, pre_stored: set[str]):
+            self._lock = threading.Lock()
+            self.stored: set[str] = set(pre_stored)
+            self.removed: list[str] = []
+            self.not_found_removes: list[str] = []
+            self.wait_polls = 0
+
+        def batch_put_from(self, keys, buffer_ptrs, sizes, config=None):
+            assert allow_put.wait(timeout=5.0), "timed out waiting for deferred put gate"
+            with self._lock:
+                self.stored.update(keys)
+            return [0] * len(keys)
+
+        def batch_is_exist(self, keys):
+            with self._lock:
+                self.wait_polls += 1
+                results = [1 if key in self.stored else 0 for key in keys]
+            if any(result == 0 for result in results):
+                saw_missing_poll.set()
+            return results
+
+        def batch_remove(self, keys, force=True):
+            pool_size_during_remove.append(controller.get_pool_size())
+            results = []
+            with self._lock:
+                for key in keys:
+                    if key in self.stored:
+                        self.stored.remove(key)
+                        self.removed.append(key)
+                        results.append(0)
+                    else:
+                        self.not_found_removes.append(key)
+                        results.append(-704)
+            return results
+
+    # Model registered-cache GPUDirect where sample 0's _hs fragments are published
+    # synchronously while sample 0's _ids and all of sample 1's fragments are published
+    # asynchronously via AsyncPutManager after get_finished() returns.
+    raw_store = _InMemoryRawMooncakeStore(
+        pre_stored={"eval_0_layer2_hs", "eval_0_layer4_hs"},
+    )
+    store = EagleMooncakeStore(
+        MooncakeConfig(get_retry_wait_seconds=0.005, get_retry_max_wait_seconds=2.0)
+    )
+    store._store = raw_store
+    store._initialized = True
+    store._init_event.set()
+
+    put_manager = AsyncPutManager(store=raw_store, max_workers=1)
+    put_manager.submit(
+        ["eval_0_layer2_ids", "eval_0_layer4_ids"],
+        [100, 200],
+        [16, 16],
+        owner_buffer_ptr=1,
+    )
+    put_manager.submit(
+        ["eval_1_layer2_hs", "eval_1_layer2_ids", "eval_1_layer4_hs", "eval_1_layer4_ids"],
+        [300, 400, 500, 600],
+        [64, 16, 64, 16],
+        owner_buffer_ptr=2,
+    )
+
+    controller._stored_eval_dataset = [{"data_id": str(i), "prompt": f"p{i}"} for i in range(2)]
+    controller.submit_eval_chunk(0, 2)
+    outputs = [
+        InferenceOutput(
+            data_id=f"eval_{i}",
+            mooncake_key=f"eval_{i}",
+            tensor_shapes={
+                "hidden_states": (1, 4, 8),
+                "input_ids": (4,),
+                "last_hidden_states": (1, 4, 8),
+            },
+            metadata={
+                "vllm_pp_complete": True,
+                "vllm_pp_layer_manifest": [
+                    {"layer_id": 2, "mooncake_key": f"eval_{i}_layer2", "role": "hidden_states"},
+                    {
+                        "layer_id": 4,
+                        "mooncake_key": f"eval_{i}_layer4",
+                        "role": "last_hidden_states",
+                    },
+                ],
+            },
+        )
+        for i in range(2)
+    ]
+    controller.push_inference_results(outputs)
+
+    class FakeTrainerActor:
+        def release_eval_samples(self, samples: list) -> int:
+            return release_mooncake_samples(store, samples, sp_size=1)
+
+    group = object.__new__(RayTrainGroup)
+    group._actor_handlers = [_RemoteProxy(FakeTrainerActor())]
+    group.cache_eval_samples = mock.MagicMock()
+    group.async_save_eval_cache = mock.MagicMock()
+
+    state = eval_utils.EvalSetupState(
+        eval_interval=0,
+        eval_enabled=True,
+        eval_cache_loaded=False,
+        eval_cache_path=None,
+        best_eval_score=0.0,
+        eval_dispatch_bs=2,
+        eval_dataset_size=2,
+        dp_size=4,
+        initial_eval_submit_count=2,
+    )
+
+    def _release_deferred_puts_after_poll():
+        if saw_missing_poll.wait(timeout=2.0):
+            allow_put.set()
+
+    unblock_thread = threading.Thread(target=_release_deferred_puts_after_poll, daemon=True)
+    unblock_thread.start()
+
+    try:
+        with (
+            mock.patch("torchspec.controller.eval.ray.get", side_effect=lambda x: x),
+            mock.patch("torchspec.ray.train_group.ray.get", side_effect=lambda x: x),
+        ):
+            eval_utils.generate_eval_cache(_RemoteProxy(controller), group, state)
+    finally:
+        allow_put.set()
+        unblock_thread.join(timeout=2.0)
+        put_manager.shutdown()
+
+    expected_all_keys = {
+        "eval_0_layer2_hs",
+        "eval_0_layer2_ids",
+        "eval_0_layer4_hs",
+        "eval_0_layer4_ids",
+        "eval_1_layer2_hs",
+        "eval_1_layer2_ids",
+        "eval_1_layer4_hs",
+        "eval_1_layer4_ids",
+    }
+    assert saw_missing_poll.is_set()
+    assert raw_store.wait_polls >= 2
+    assert raw_store.not_found_removes == []
+    assert set(raw_store.removed) == expected_all_keys
+    assert raw_store.stored == set()
+    assert pool_size_during_remove == [2, 2, 2, 2]
+    assert controller.get_pool_size() == 0
+    group.cache_eval_samples.assert_not_called()
+    group.async_save_eval_cache.assert_not_called()
+
+
+def test_generate_eval_cache_fails_closed_when_remainder_keys_never_appear():
+    from torchspec.config.mooncake_config import MooncakeConfig
+
+    EagleMooncakeStore = _load_eagle_mooncake_store_cls()
+    controller = _create_local_controller(dp_size=4)
+    controller._stored_eval_dataset = [{"data_id": "0", "prompt": "p0"}]
+    controller.submit_eval_chunk(0, 1)
+    controller.push_inference_results(
+        [
+            InferenceOutput(
+                data_id="eval_0",
+                mooncake_key="eval_0",
+                tensor_shapes={"hidden_states": (1, 4, 8), "input_ids": (4,)},
+                metadata={
+                    "vllm_pp_complete": True,
+                    "vllm_pp_layer_manifest": [
+                        {
+                            "layer_id": 2,
+                            "mooncake_key": "eval_0_layer2",
+                            "role": "hidden_states",
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+
+    raw_store = mock.MagicMock(spec=["batch_is_exist", "batch_remove"])
+    raw_store.batch_is_exist.return_value = [1, 0]
+    store = EagleMooncakeStore(
+        MooncakeConfig(get_retry_wait_seconds=0.005, get_retry_max_wait_seconds=0.02)
+    )
+    store._store = raw_store
+    store._initialized = True
+    store._init_event.set()
+
+    class FakeTrainerActor:
+        def release_eval_samples(self, samples: list) -> int:
+            return release_mooncake_samples(store, samples, sp_size=1)
+
+    group = object.__new__(RayTrainGroup)
+    group._actor_handlers = [_RemoteProxy(FakeTrainerActor())]
+    group.cache_eval_samples = mock.MagicMock()
+    group.async_save_eval_cache = mock.MagicMock()
+
+    state = eval_utils.EvalSetupState(
+        eval_interval=0,
+        eval_enabled=True,
+        eval_cache_loaded=False,
+        eval_cache_path=None,
+        best_eval_score=0.0,
+        eval_dispatch_bs=1,
+        eval_dataset_size=1,
+        dp_size=4,
+        initial_eval_submit_count=1,
+    )
+
+    with (
+        mock.patch("torchspec.controller.eval.ray.get", side_effect=lambda x: x),
+        mock.patch("torchspec.ray.train_group.ray.get", side_effect=lambda x: x),
+        pytest.raises(TimeoutError, match=r"missing: eval_0_layer2_ids"),
+    ):
+        eval_utils.generate_eval_cache(_RemoteProxy(controller), group, state)
+
+    raw_store.batch_remove.assert_not_called()
+    assert controller.get_pool_size() == 1
+
+
 def test_release_mooncake_samples_handles_standard_pp_and_usp_layouts():
+    events: list[tuple] = []
     store = mock.MagicMock()
+    store.wait_for_keys.side_effect = lambda keys: events.append(("wait", list(keys)))
+    store.remove_eagle3_tensors.side_effect = lambda key, **kwargs: events.append(
+        ("remove", key, kwargs["has_last_hidden_states"], kwargs["has_target"])
+    )
 
     samples = [
         InferenceOutput(
@@ -777,14 +1046,47 @@ def test_release_mooncake_samples_handles_standard_pp_and_usp_layouts():
     ]
 
     assert release_mooncake_samples(store, samples, sp_size=4) == 3
-    assert store.remove_eagle3_tensors.call_args_list == [
-        mock.call("mc_std", has_last_hidden_states=False, has_target=True),
-        mock.call("mc_pp_layer0", has_last_hidden_states=False, has_target=False),
-        mock.call("mc_pp_last", has_last_hidden_states=False, has_target=False),
-        mock.call("mc_usp_usp0", has_last_hidden_states=True, has_target=False),
-        mock.call("mc_usp_usp1", has_last_hidden_states=True, has_target=False),
-        mock.call("mc_usp_usp2", has_last_hidden_states=True, has_target=False),
-        mock.call("mc_usp_usp3", has_last_hidden_states=True, has_target=False),
+    assert events == [
+        ("wait", ["mc_std_hs", "mc_std_ids", "mc_std_tgt"]),
+        ("remove", "mc_std", False, True),
+        ("wait", ["mc_pp_layer0_hs", "mc_pp_layer0_ids", "mc_pp_last_hs", "mc_pp_last_ids"]),
+        ("remove", "mc_pp_layer0", False, False),
+        ("remove", "mc_pp_last", False, False),
+        (
+            "wait",
+            [
+                "mc_usp_usp0_hs",
+                "mc_usp_usp0_ids",
+                "mc_usp_usp0_lhs",
+                "mc_usp_usp1_hs",
+                "mc_usp_usp1_ids",
+                "mc_usp_usp1_lhs",
+                "mc_usp_usp2_hs",
+                "mc_usp_usp2_ids",
+                "mc_usp_usp2_lhs",
+                "mc_usp_usp3_hs",
+                "mc_usp_usp3_ids",
+                "mc_usp_usp3_lhs",
+            ],
+        ),
+        ("remove", "mc_usp_usp0", True, False),
+        ("remove", "mc_usp_usp1", True, False),
+        ("remove", "mc_usp_usp2", True, False),
+        ("remove", "mc_usp_usp3", True, False),
     ]
+
+    empty_store = mock.MagicMock()
+    empty_samples = [
+        InferenceOutput(data_id="empty_key", mooncake_key="", tensor_shapes={}),
+        InferenceOutput(
+            data_id="empty_pp",
+            mooncake_key="mc_unused",
+            tensor_shapes={},
+            metadata={"vllm_pp_layer_manifest": []},
+        ),
+    ]
+    assert release_mooncake_samples(empty_store, empty_samples, sp_size=4) == 0
+    empty_store.wait_for_keys.assert_not_called()
+    empty_store.remove_eagle3_tensors.assert_not_called()
 
     assert release_mooncake_samples(None, samples, sp_size=4) == 0

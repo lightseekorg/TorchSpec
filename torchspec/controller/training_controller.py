@@ -631,6 +631,8 @@ class AsyncTrainingController:
         return len(chunk)
 
     def get_eval_pool_size(self) -> int:
+        if self._inference_error is not None:
+            raise RuntimeError(f"Inference engine failed: {self._inference_error}")
         with self._eval_pool_lock:
             return len(self.eval_pool)
 
