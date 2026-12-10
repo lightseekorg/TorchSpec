@@ -44,6 +44,8 @@ __all__ = [
 ]
 
 _HAS_THINKING_RE = re.compile(r"<think>(?!\s*</think>)")
+# Bump when the raw-message decision cached with training and eval masks changes.
+THINKING_POLICY_CACHE_VERSION = "v1"
 
 
 def _has_dropped_think_opener(content: str) -> bool:
