@@ -197,6 +197,43 @@ class TestDSparkConfig(unittest.TestCase):
 
 
 class TestDSparkAttentionMask(unittest.TestCase):
+    def test_config_loader_reads_nested_speculators_attention_schedule(self):
+        config_dict = _make_dspark_config().to_dict()
+        del config_dict["num_hidden_layers"]
+        config_dict["architectures"] = ["DSparkDraftModel"]
+        config_dict["full_attention_causal"] = True
+        for layer_types, non_causal, nested_causality, expected_causality in (
+            (["sliding_attention"] * 5, False, None, [True] * 5),
+            (["sliding_attention", "full_attention"], True, None, [False, True]),
+            (["sliding_attention", "full_attention"], False, False, [False, False]),
+        ):
+            with self.subTest(layer_types=layer_types, non_causal=non_causal):
+                config = AutoDraftModelConfig.from_dict(
+                    {
+                        **config_dict,
+                        "sliding_window_non_causal": non_causal,
+                        "transformer_layer_config": {
+                            "num_hidden_layers": len(layer_types),
+                            "layer_types": layer_types,
+                            "sliding_window": 2048,
+                            "is_causal": nested_causality,
+                        },
+                    }
+                )
+                draft = AutoEagle3DraftModel.from_config(config)
+                model = DSparkModel(draft)
+                self.assertEqual(draft.num_layers, len(layer_types))
+                self.assertEqual(
+                    [model._block_mask_options_for_layer(i) for i in range(draft.num_layers)],
+                    [
+                        {
+                            "is_causal": causal,
+                            "sliding_window": 2048 if layer_type == "sliding_attention" else None,
+                        }
+                        for layer_type, causal in zip(layer_types, expected_causality, strict=True)
+                    ],
+                )
+
     def test_mixed_attention_schedule_controls_each_layer_mask(self):
         model = _make_dspark_model(
             num_hidden_layers=2,

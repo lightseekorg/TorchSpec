@@ -207,7 +207,13 @@ class DFlashModel(nn.Module):
 
         return self.draft_model.embed_tokens(noise_ids)
 
-    def _configure_layer_block_masks(self, model_name: str) -> None:
+    def _configure_layer_block_masks(
+        self,
+        model_name: str,
+        *,
+        full_attention_causal: bool = False,
+        sliding_attention_causal: bool = True,
+    ) -> None:
         config = self.draft_model.config
         layer_types = list(getattr(config, "layer_types", []) or [])
         if layer_types and len(layer_types) != config.num_hidden_layers:
@@ -231,13 +237,17 @@ class DFlashModel(nn.Module):
             if configured_window < 1:
                 raise ValueError(f"sliding_window must be positive, got {configured_window}")
 
+        default_causality = {
+            "full_attention": full_attention_causal,
+            "sliding_attention": sliding_attention_causal,
+        }
         self.layer_block_mask_options = []
         for layer_type in layer_types or ["full_attention"] * config.num_hidden_layers:
             uses_sliding_window = layer_type == "sliding_attention"
             self.layer_block_mask_options.append(
                 {
                     "is_causal": (
-                        uses_sliding_window
+                        default_causality[layer_type]
                         if explicit_causality is None
                         else bool(explicit_causality)
                     ),

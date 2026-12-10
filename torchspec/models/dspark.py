@@ -72,7 +72,12 @@ class DSparkModel(DFlashModel):
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
-        self._configure_layer_block_masks("DSpark")
+        config = self.draft_model.config
+        self._configure_layer_block_masks(
+            "DSpark",
+            full_attention_causal=bool(getattr(config, "full_attention_causal", False)),
+            sliding_attention_causal=not getattr(config, "sliding_window_non_causal", False),
+        )
 
     @property
     def uses_target_hidden_states(self) -> bool:
