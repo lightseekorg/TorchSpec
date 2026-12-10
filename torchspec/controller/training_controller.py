@@ -639,6 +639,8 @@ class AsyncTrainingController:
 
     def try_dispatch_eval_batch(self) -> bool:
         """Dispatch one eval batch from the pool if enough samples are available."""
+        if self._inference_error is not None:
+            raise RuntimeError(f"Inference engine failed: {self._inference_error}")
         bs = self.eval_dispatch_batch_size
         with self._eval_pool_lock:
             if len(self.eval_pool) < bs:
