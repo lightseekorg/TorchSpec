@@ -8,7 +8,9 @@ Tests cover:
 
 import threading
 from dataclasses import dataclass
-from unittest.mock import patch
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -549,20 +551,6 @@ class TestEvalDispatch:
 
         assert controller.try_dispatch_eval_batch() is False
 
-    def test_try_dispatch_eval_batch_raises_on_inference_error(self):
-        controller = self._create_controller(max_sample_pool_size=4)
-        controller.set_inference_error("engine crashed")
-
-        with pytest.raises(RuntimeError, match="Inference engine failed: engine crashed"):
-            controller.try_dispatch_eval_batch()
-
-    def test_get_eval_pool_size_raises_on_inference_error(self):
-        controller = self._create_controller(max_sample_pool_size=4)
-        controller.set_inference_error("engine crashed")
-
-        with pytest.raises(RuntimeError, match="Inference engine failed: engine crashed"):
-            controller.get_eval_pool_size()
-
     def test_finalize_eval_dispatch_all_arrived_and_drained(self):
         controller = self._create_controller(max_sample_pool_size=4, dp_size=4)
         self._setup_eval_and_push(controller, 4)
@@ -680,6 +668,93 @@ class TestEvalEndToEnd:
             for _ in range(3):
                 sample = q.get(timeout=5)
                 assert isinstance(sample, TrainSample)
+
+
+@pytest.mark.parametrize(
+    ("input_size", "expected_size", "inference_error"),
+    [(6, 4, None), (3, 0, None), (6, 4, "engine actor died")],
+)
+def test_training_loop_with_loaded_eval_split(tmp_path, input_size, expected_size, inference_error):
+    from torchspec.controller.loop import training_loop
+
+    with patch("ray.util.queue.Queue", Queue):
+        controller_class = _create_controller_class()
+    args = SimpleNamespace(
+        dp_size=4,
+        per_dp_rank_batch_size=1,
+        eval_interval=1,
+        eval_data_path="eval.jsonl",
+        cache_dir=str(tmp_path),
+        inference_batch_size=1,
+        checkpoint_dir=None,
+        num_train_steps=0,
+        global_batch_size=4,
+    )
+    controller = controller_class(args, dp_size=args.dp_size)
+    rows = [{"data_id": str(i), "prompt": f"prompt {i}"} for i in range(input_size)]
+    with patch("torchspec.data.dataset.load_conversation_dataset", return_value=rows):
+        assert controller.load_eval_dataset(args) == expected_size
+
+    submitted = []
+    consumed = []
+
+    def submit_eval_chunk(start, end):
+        count = controller.submit_eval_chunk(start, end)
+        prompts = controller.get_prompts(count)
+        submitted.extend(prompt.data_id for prompt in prompts)
+        if inference_error:
+            controller.set_inference_error(inference_error)
+        else:
+            controller.push_inference_results(
+                [
+                    _create_mock_inference_output(prompt.data_id, prompt.data_id, {}, {})
+                    for prompt in prompts
+                ]
+            )
+        return count
+
+    def cache_eval_samples(count):
+        assert count == 1
+        consumed.extend(queue.get_nowait().data_id for queue in controller.eval_queues)
+
+    handle = Mock()
+    handle.get_eval_dataset_size.remote.side_effect = controller.get_eval_dataset_size
+    handle.submit_eval_chunk.remote.side_effect = submit_eval_chunk
+    handle.try_dispatch_eval_batch.remote.side_effect = controller.try_dispatch_eval_batch
+    handle.finalize_eval_dispatch.remote.side_effect = controller.finalize_eval_dispatch
+    handle.get_full_status.remote.side_effect = controller.get_full_status
+    train_group = Mock()
+    train_group._actor_handlers = [Mock()]
+    train_group._actor_handlers[0].get_global_step.remote.return_value = 0
+    train_group.load_eval_cache.return_value = [0] * args.dp_size
+    train_group.cache_eval_samples.side_effect = cache_eval_samples
+
+    with (
+        patch("ray.get", side_effect=lambda ref: ref),
+        patch(
+            "torchspec.controller.eval._check_idle_timeout",
+            side_effect=AssertionError("eval entered the idle poll"),
+        ),
+    ):
+        if inference_error:
+            with pytest.raises(RuntimeError, match=f"Inference engine failed: {inference_error}"):
+                training_loop(args, handle, Mock(), train_group, dataset_size=4)
+        else:
+            training_loop(args, handle, Mock(), train_group, dataset_size=4)
+
+    assert submitted == [f"eval_{i}" for i in range(expected_size)]
+    if expected_size == 0:
+        train_group.load_eval_cache.assert_not_called()
+        handle.submit_eval_chunk.remote.assert_not_called()
+        handle.try_dispatch_eval_batch.remote.assert_not_called()
+    if inference_error or expected_size == 0:
+        assert consumed == []
+        handle.finalize_eval_dispatch.remote.assert_not_called()
+        train_group.async_save_eval_cache.assert_not_called()
+    else:
+        assert consumed == submitted
+        handle.finalize_eval_dispatch.remote.assert_called_once()
+        train_group.async_save_eval_cache.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -231,12 +231,6 @@ class RayTrainGroup:
         """Tell every actor to drain ``count`` individual samples from its eval queue into CPU cache."""
         return ray.get([actor.cache_eval_samples.remote(count) for actor in self._actor_handlers])
 
-    def release_eval_samples(self, samples) -> int:
-        """Release Mooncake tensors for discarded eval remainder samples via rank 0."""
-        if not samples or not self._actor_handlers:
-            return 0
-        return ray.get(self._actor_handlers[0].release_eval_samples.remote(samples))
-
     def save_eval_cache(self, cache_dir: str):
         """Persist CPU-cached eval batches to disk on every actor (blocking)."""
         return ray.get([actor.save_eval_cache.remote(cache_dir) for actor in self._actor_handlers])
