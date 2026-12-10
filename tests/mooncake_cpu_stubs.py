@@ -4,7 +4,7 @@
 """Import stubs for the isolated CPU Mooncake unit-test invocation."""
 
 import sys
-from types import ModuleType
+import types
 
 
 def _requires_backend(*args, **kwargs):
@@ -25,7 +25,7 @@ class _KVConnectorMetadata:
 
 
 def _install_module(name, **members):
-    module = ModuleType(name)
+    module = types.ModuleType(name)
     module.__dict__.update(members)
     sys.modules[name] = module
     parent, _, child = name.rpartition(".")
@@ -35,8 +35,10 @@ def _install_module(name, **members):
 
 
 def pytest_configure():
-    # These tests exercise the TorchSpec implementation with fake stores and
-    # tensors on CPU. Keep the stubs in this dedicated pytest process.
+    """Install CPU-only Mooncake and vLLM stubs before test collection.
+
+    The stubs stay in sys.modules for the lifetime of this dedicated pytest process.
+    """
     for name in (
         "mooncake",
         "vllm",
