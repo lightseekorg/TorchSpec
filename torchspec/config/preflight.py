@@ -1018,15 +1018,23 @@ def validate_checkpoint_config(args: argparse.Namespace) -> tuple[CheckpointPlan
 
 def validate_offline_dataset_config(
     args: argparse.Namespace, draft_model_config: Any | None = None
-) -> None:
-    """Validate offline replay dataset metadata on CPU."""
+) -> dict[str, str]:
+    """Validate offline replay dataset metadata on CPU.
+
+    Returns a mapping of config keys populated or overridden from offline
+    replay metadata to their provenance source labels.
+    """
     if getattr(args, "inference_engine_type", None) != "offline":
-        return
+        return {}
 
     from torchspec.offline.dataset import OfflineDataset, configure_offline_args
 
     offline_dataset = OfflineDataset(args.offline_data_path)
     configure_offline_args(offline_dataset, args)
+    metadata_path = offline_dataset.root / "dataset.json"
+    derived_sources = {
+        "inference.last_hidden_states_prenorm": f"offline_dataset:{metadata_path}",
+    }
 
     if draft_model_config is not None:
         draft_vocab_size = getattr(draft_model_config, "draft_vocab_size", None)
@@ -1043,6 +1051,8 @@ def validate_offline_dataset_config(
                     "Offline replay requires the vocabulary mapping produced during "
                     f"materialization: {mapping_path}"
                 )
+
+    return derived_sources
 
 
 def resolve_draft_model_config(
@@ -1382,8 +1392,6 @@ def resolve_and_validate_config(
             flat_args.max_sample_pool_size,
         )
 
-    if raw_last_hs_prenorm is None and flat_args.last_hidden_states_prenorm is not None:
-        sources["inference.last_hidden_states_prenorm"] = "derived"
     if raw_renderer != flat_args.renderer:
         sources["dataset.renderer"] = "derived"
     if raw_defer_tok != flat_args.defer_tokenization:
@@ -1405,8 +1413,27 @@ def resolve_and_validate_config(
     else:
         validate_eagle3_config(flat_args)
 
-    validate_offline_dataset_config(flat_args, draft_model_config)
+    prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
+    offline_sources = validate_offline_dataset_config(flat_args, draft_model_config)
+    sources.update(offline_sources)
+    if (
+        "inference.last_hidden_states_prenorm" not in offline_sources
+        and raw_last_hs_prenorm is None
+        and flat_args.last_hidden_states_prenorm is not None
+    ):
+        sources["inference.last_hidden_states_prenorm"] = "derived"
+
     checkpoint_plan, warnings = validate_checkpoint_config(flat_args)
+    if (
+        "inference.last_hidden_states_prenorm" in offline_sources
+        and raw_last_hs_prenorm is not None
+        and bool(raw_last_hs_prenorm) != bool(flat_args.last_hidden_states_prenorm)
+    ):
+        warnings.append(
+            f"inference.last_hidden_states_prenorm={raw_last_hs_prenorm} from "
+            f"{prev_prenorm_source} was overridden to {flat_args.last_hidden_states_prenorm} "
+            f"by offline replay metadata ({offline_sources['inference.last_hidden_states_prenorm']})."
+        )
 
     if draft_model_config is None:
         warnings.append(

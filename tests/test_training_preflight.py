@@ -293,6 +293,67 @@ def test_null_draft_num_target_layers_without_explicit_ids_derives_from_training
     assert report.get("draft.target_layer_ids").value == expected_8
 
 
+def test_offline_replay_prenorm_source_attribution_and_cli_override(tmp_path, monkeypatch):
+    """Offline replay dataset.json governs last_hidden_states_prenorm and its provenance."""
+    monkeypatch.chdir(ROOT)
+    dataset_dir = tmp_path / "offline_replay"
+    dataset_dir.mkdir()
+    metadata_path = dataset_dir / "dataset.json"
+    metadata_path.write_text(
+        json.dumps({"version": 1, "last_hidden_states_prenorm": False}) + "\n",
+        encoding="utf-8",
+    )
+    expected_source = f"offline_dataset:{metadata_path.resolve()}"
+
+    # Default null config value -> attributed to offline dataset metadata, not [default].
+    _, flat_args, report = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=[
+            "inference.inference_engine_type=offline",
+            f"inference.offline.data_path={dataset_dir}",
+        ],
+    )
+    entry = report.get("inference.last_hidden_states_prenorm")
+    assert flat_args.last_hidden_states_prenorm is False
+    assert entry is not None
+    assert entry.value is False
+    assert entry.source == expected_source
+    assert not any("last_hidden_states_prenorm" in w for w in report.warnings)
+
+    # Conflicting CLI override (true) loses to dataset.json (false) -> attributed to replay metadata.
+    _, flat_args_cli, report_cli = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=[
+            "inference.inference_engine_type=offline",
+            f"inference.offline.data_path={dataset_dir}",
+            "inference.last_hidden_states_prenorm=true",
+        ],
+    )
+    entry_cli = report_cli.get("inference.last_hidden_states_prenorm")
+    assert flat_args_cli.last_hidden_states_prenorm is False
+    assert entry_cli is not None
+    assert entry_cli.value is False
+    assert entry_cli.source == expected_source
+    assert any(
+        "last_hidden_states_prenorm=True from cli" in w and "overridden to False" in w
+        for w in report_cli.warnings
+    )
+
+    # Non-offline vLLM config still attributes derived default vs explicit CLI override accurately.
+    _, _, vllm_default = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+    )
+    assert vllm_default.get("inference.last_hidden_states_prenorm").value is True
+    assert vllm_default.get("inference.last_hidden_states_prenorm").source == "derived"
+
+    _, _, vllm_cli = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=["inference.last_hidden_states_prenorm=false"],
+    )
+    assert vllm_cli.get("inference.last_hidden_states_prenorm").value is False
+    assert vllm_cli.get("inference.last_hidden_states_prenorm").source == "cli"
+
+
 # ---------------------------------------------------------------------------
 # Reproduced failure #2: missing training.load_path & warm-start vs recovery
 # ---------------------------------------------------------------------------
