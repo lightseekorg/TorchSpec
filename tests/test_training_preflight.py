@@ -210,6 +210,89 @@ def test_dspark_rejects_num_target_layers_mismatch(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    ("recipe_rel", "draft_rel", "num_target_key", "expected_ids"),
+    [
+        (
+            "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            "configs/ci/qwen3_8_27b_dspark_draft.json",
+            "training.dspark_num_target_layers",
+            [3, 15, 31, 47, 59],
+        ),
+        (
+            "configs/vllm_qwen3_8b_dflash.yaml",
+            "torchspec/config/dflash_draft_config.json",
+            "training.dflash_num_target_layers",
+            [1, 9, 17, 25, 33],
+        ),
+    ],
+)
+def test_null_draft_num_target_layers_falls_back_to_training_setting(
+    tmp_path, monkeypatch, recipe_rel, draft_rel, num_target_key, expected_ids
+):
+    """Explicit target_layer_ids with num_target_layers: null mirrors DFlashTrainer.init_model()."""
+    monkeypatch.chdir(ROOT)
+    raw = json.loads((ROOT / draft_rel).read_text(encoding="utf-8"))
+    raw["num_target_layers"] = None
+    draft_path = tmp_path / f"null_count_{Path(draft_rel).name}"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # Matching training.*_num_target_layers passes and normalizes draft num_target_layers.
+    _, flat_args, report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[f"model.draft_model_config={draft_path}"],
+    )
+    assert flat_args.draft_model_config_obj.num_target_layers == len(expected_ids)
+    assert list(flat_args.aux_hidden_states_layers) == expected_ids
+    assert report.get("draft.target_layer_ids").value == expected_ids
+
+    # Mismatched training.*_num_target_layers fails fast instead of passing or raising TypeError.
+    with pytest.raises(ValueError, match=rf"{num_target_key}.*target_layer_ids"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.draft_model_config={draft_path}",
+                f"{num_target_key}={len(expected_ids) - 1}",
+            ],
+        )
+
+    # Explicit non-null mismatch in draft JSON is still rejected as before.
+    raw_mismatch = dict(raw, num_target_layers=len(expected_ids) - 1)
+    mismatch_path = tmp_path / f"explicit_mismatch_{Path(draft_rel).name}"
+    mismatch_path.write_text(json.dumps(raw_mismatch), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"draft config num_target_layers .* must match"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[f"model.draft_model_config={mismatch_path}"],
+        )
+
+
+def test_null_draft_num_target_layers_without_explicit_ids_derives_from_training_setting(
+    tmp_path, monkeypatch
+):
+    """When both num_target_layers and target_layer_ids are null, derive IDs from training count."""
+    monkeypatch.chdir(ROOT)
+    raw = json.loads(
+        (ROOT / "torchspec/config/dflash_draft_config.json").read_text(encoding="utf-8")
+    )
+    raw["num_target_layers"] = None
+    raw["target_layer_ids"] = None
+    draft_path = tmp_path / "dflash_null_both.json"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    _, flat_args, report = resolve_and_validate_config(
+        config_path="configs/vllm_qwen3_8b_dflash.yaml",
+        cli_args=[
+            f"model.draft_model_config={draft_path}",
+            "training.dflash_num_target_layers=8",
+        ],
+    )
+    expected_8 = [1, 6, 10, 15, 19, 24, 28, 33]
+    assert flat_args.draft_model_config_obj.num_target_layers == 8
+    assert list(flat_args.aux_hidden_states_layers) == expected_8
+    assert report.get("draft.target_layer_ids").value == expected_8
+
+
 # ---------------------------------------------------------------------------
 # Reproduced failure #2: missing training.load_path & warm-start vs recovery
 # ---------------------------------------------------------------------------

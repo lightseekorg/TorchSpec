@@ -560,7 +560,11 @@ def validate_dspark_loss_weights(
         )
 
 
-def expected_dflash_target_layer_ids(draft_model_config: Any) -> tuple[list[int], bool]:
+def expected_dflash_target_layer_ids(
+    draft_model_config: Any,
+    *,
+    default_num_target_layers: int = 5,
+) -> tuple[list[int], bool]:
     """Return ``(layer_ids, is_explicit)`` expected by a DFlash-family draft config."""
     from torchspec.models.draft.dflash import build_target_layer_ids
 
@@ -568,8 +572,12 @@ def expected_dflash_target_layer_ids(draft_model_config: Any) -> tuple[list[int]
     if explicit_ids is not None:
         return [int(layer_id) for layer_id in explicit_ids], True
 
-    num_target = int(getattr(draft_model_config, "num_target_layers", 5))
-    target_num_hidden = int(getattr(draft_model_config, "target_num_hidden_layers", 36))
+    raw_num_target = getattr(draft_model_config, "num_target_layers", None)
+    num_target = int(default_num_target_layers if raw_num_target is None else raw_num_target)
+    if num_target <= 0:
+        raise ValueError(f"num_target_layers must be positive, got {num_target}.")
+    raw_target_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
+    target_num_hidden = int(36 if raw_target_hidden is None else raw_target_hidden)
     return build_target_layer_ids(num_target, target_num_hidden), False
 
 
@@ -651,7 +659,30 @@ def validate_and_configure_dflash(
             f"({min_loss} < {2 * block_size}). Set dataset.min_loss_tokens={2 * block_size}."
         )
 
-    expected_layer_ids, is_explicit_ids = expected_dflash_target_layer_ids(draft_model_config)
+    num_target_attr = "dspark_num_target_layers" if is_dspark else "dflash_num_target_layers"
+    raw_configured_num_target = getattr(args, num_target_attr, None)
+    raw_draft_num_target = getattr(draft_model_config, "num_target_layers", None)
+    draft_num_target_was_null = raw_draft_num_target is None
+    if draft_num_target_was_null:
+        # Mirror DFlashTrainer.init_model() (inherited by DSparkTrainer): fill a
+        # missing/null draft num_target_layers from the corresponding training
+        # setting (default 5) before deriving layer IDs or validating counts.
+        draft_num_target_layers = (
+            int(raw_configured_num_target) if raw_configured_num_target is not None else 5
+        )
+    else:
+        draft_num_target_layers = int(raw_draft_num_target)
+
+    if draft_num_target_layers <= 0:
+        raise ValueError(
+            f"{algo} draft config num_target_layers must be positive, "
+            f"got {draft_num_target_layers}."
+        )
+
+    expected_layer_ids, is_explicit_ids = expected_dflash_target_layer_ids(
+        draft_model_config,
+        default_num_target_layers=draft_num_target_layers,
+    )
     if not expected_layer_ids:
         raise ValueError(f"{algo} draft config target_layer_ids must not be empty.")
 
@@ -666,28 +697,28 @@ def validate_and_configure_dflash(
                 f"{algo} target_layer_ids must be in [0, {target_num_hidden}), got {invalid_ids}."
             )
 
-    draft_num_target_layers = int(
-        getattr(draft_model_config, "num_target_layers", len(expected_layer_ids))
-    )
     if draft_num_target_layers != len(expected_layer_ids):
+        if draft_num_target_was_null:
+            raise ValueError(
+                f"training.{num_target_attr} ({draft_num_target_layers}) must match "
+                f"len(target_layer_ids) ({len(expected_layer_ids)}) when {algo} draft config "
+                "num_target_layers is null."
+            )
         raise ValueError(
             f"{algo} draft config num_target_layers ({draft_num_target_layers}) must match "
             f"len(target_layer_ids) ({len(expected_layer_ids)})."
         )
 
+    configured_num_target_layers = int(
+        draft_num_target_layers if raw_configured_num_target is None else raw_configured_num_target
+    )
     if is_dspark:
-        configured_num_target_layers = int(
-            getattr(args, "dspark_num_target_layers", draft_num_target_layers)
-        )
         if configured_num_target_layers != draft_num_target_layers:
             raise ValueError(
                 "training.dspark_num_target_layers must match the draft config's "
                 f"num_target_layers ({configured_num_target_layers} != {draft_num_target_layers})."
             )
     else:
-        configured_num_target_layers = int(
-            getattr(args, "dflash_num_target_layers", draft_num_target_layers)
-        )
         if configured_num_target_layers != draft_num_target_layers:
             field_desc = (
                 "dflash_config.target_layer_ids"
@@ -698,6 +729,9 @@ def validate_and_configure_dflash(
                 f"training.dflash_num_target_layers must match the number of {field_desc} "
                 f"({configured_num_target_layers} != {draft_num_target_layers})."
             )
+
+    if draft_num_target_was_null:
+        draft_model_config.num_target_layers = draft_num_target_layers
 
     aux_layers = getattr(args, "aux_hidden_states_layers", None)
     if not aux_layers:
