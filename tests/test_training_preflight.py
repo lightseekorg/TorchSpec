@@ -354,6 +354,196 @@ def test_offline_replay_prenorm_source_attribution_and_cli_override(tmp_path, mo
     assert vllm_cli.get("inference.last_hidden_states_prenorm").source == "cli"
 
 
+@pytest.mark.parametrize(
+    ("recipe_rel", "draft_rel"),
+    [
+        ("configs/vllm_qwen3_8b_dflash.yaml", "torchspec/config/dflash_draft_config.json"),
+        (
+            "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            "configs/ci/qwen3_8_27b_dspark_draft.json",
+        ),
+    ],
+)
+def test_null_target_depth_resolves_from_target_model_before_deriving_capture_layers(
+    tmp_path, monkeypatch, recipe_rel, draft_rel
+):
+    """DFlash/DSpark with null target_num_hidden_layers and no target_layer_ids resolves target depth."""
+    monkeypatch.chdir(ROOT)
+    target_dir = tmp_path / "target_32l"
+    target_dir.mkdir()
+    (target_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 32}),
+        encoding="utf-8",
+    )
+    raw = json.loads((ROOT / draft_rel).read_text(encoding="utf-8"))
+    raw["target_layer_ids"] = None
+    raw["target_num_hidden_layers"] = None
+    draft_path = tmp_path / f"null_depth_{Path(draft_rel).name}"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    expected_32 = [1, 8, 15, 22, 29]
+
+    # Matching 32-layer capture list passes and normalizes target_num_hidden_layers.
+    _, flat_args, report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            f"model.target_model_path={target_dir}",
+            f"model.draft_model_config={draft_path}",
+            "inference.aux_hidden_states_layers=[1,8,15,22,29]",
+        ],
+    )
+    assert flat_args.draft_model_config_obj.target_num_hidden_layers == 32
+    assert list(flat_args.aux_hidden_states_layers) == expected_32
+    assert report.get("draft.target_layer_ids").value == expected_32
+
+    # Unset aux_hidden_states_layers auto-derives the 32-layer IDs (not hardcoded 36-layer IDs).
+    _, auto_args, _ = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            f"model.target_model_path={target_dir}",
+            f"model.draft_model_config={draft_path}",
+            "inference.aux_hidden_states_layers=[]",
+        ],
+    )
+    assert list(auto_args.aux_hidden_states_layers) == expected_32
+
+    # Hardcoded 36-layer list [1, 9, 17, 25, 33] is rejected against resolved 32-layer target.
+    with pytest.raises(ValueError, match=r"\[1, 8, 15, 22, 29\]"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.target_model_path={target_dir}",
+                f"model.draft_model_config={draft_path}",
+                "inference.aux_hidden_states_layers=[1,9,17,25,33]",
+            ],
+        )
+
+
+def test_null_target_depth_offline_uncached_defers_and_launch_resolves_remote(
+    tmp_path, monkeypatch
+):
+    """Offline preflight defers without fabricating 36; launch path resolves via AutoConfig."""
+    monkeypatch.chdir(ROOT)
+    raw = json.loads(
+        (ROOT / "torchspec/config/dflash_draft_config.json").read_text(encoding="utf-8")
+    )
+    raw["target_layer_ids"] = None
+    raw["target_num_hidden_layers"] = None
+    draft_path = tmp_path / "dflash_null_depth_remote.json"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # Offline dry-run with an uncached Hub ID must not falsely reject valid 32-layer capture IDs.
+    _, offline_args, offline_report = resolve_and_validate_config(
+        config_path="configs/vllm_qwen3_8b_dflash.yaml",
+        cli_args=[
+            "model.target_model_path=example-org/nonexistent-uncached-32l-model",
+            f"model.draft_model_config={draft_path}",
+            "inference.aux_hidden_states_layers=[1,8,15,22,29]",
+        ],
+    )
+    assert list(offline_args.aux_hidden_states_layers) == [1, 8, 15, 22, 29]
+    assert offline_report.get("draft.target_layer_ids").value is None
+    assert offline_report.get("draft.target_layer_ids").source == "deferred(target_model_path)"
+    assert any("target_num_hidden_layers=null" in w for w in offline_report.warnings)
+
+    # Count mismatches are still rejected even when target depth is deferred offline.
+    with pytest.raises(ValueError, match="aux_hidden_states_layers length"):
+        resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[
+                "model.target_model_path=example-org/nonexistent-uncached-32l-model",
+                f"model.draft_model_config={draft_path}",
+                "inference.aux_hidden_states_layers=[1,8,15,22]",
+            ],
+        )
+
+    # Normal launch path (allow_remote_target_config=True) resolves via AutoConfig.from_pretrained.
+    with mock.patch(
+        "transformers.AutoConfig.from_pretrained",
+        return_value=SimpleNamespace(num_hidden_layers=32),
+    ):
+        _, launch_args, launch_report = resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[
+                "model.target_model_path=example-org/nonexistent-uncached-32l-model",
+                f"model.draft_model_config={draft_path}",
+                "inference.aux_hidden_states_layers=[1,8,15,22,29]",
+            ],
+            allow_remote_target_config=True,
+        )
+    assert launch_args.draft_model_config_obj.target_num_hidden_layers == 32
+    assert launch_report.get("draft.target_layer_ids").value == [1, 8, 15, 22, 29]
+
+
+def test_concrete_dict_overrides_clear_same_path_placeholder_without_swallowing_nested_missing(
+    tmp_path, monkeypatch
+):
+    """Concrete {} or {k: v} clears a same-path ??? dict placeholder, not nested missing keys."""
+    monkeypatch.chdir(ROOT)
+    same_path_yaml = tmp_path / "dict_placeholder.yaml"
+    same_path_yaml.write_text(
+        "\n".join(
+            [
+                "model:",
+                "  target_model_path: Qwen/Qwen3-8B",
+                "dataset:",
+                "  train_data_path: examples/data/sample_conversations.jsonl",
+                "  smg_template_kwargs: ???",
+                "output_dir: ''",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Overriding ??? with empty concrete dict {} resolves the placeholder cleanly.
+    cfg_empty, _, _ = resolve_and_validate_config(
+        config_path=str(same_path_yaml),
+        cli_args=["dataset.smg_template_kwargs={}"],
+    )
+    assert dict(cfg_empty.dataset.smg_template_kwargs) == {}
+
+    # Overriding ??? with a non-empty concrete dict resolves the placeholder cleanly.
+    cfg_nonempty, _, _ = resolve_and_validate_config(
+        config_path=str(same_path_yaml),
+        cli_args=["dataset.smg_template_kwargs.enable_thinking=true"],
+    )
+    assert dict(cfg_nonempty.dataset.smg_template_kwargs) == {"enable_thinking": True}
+
+    # Nested missing key inside a lower-layer dict must NOT be swallowed by {} or sibling keys.
+    nested_yaml = tmp_path / "nested_dict_placeholder.yaml"
+    nested_yaml.write_text(
+        "\n".join(
+            [
+                "model:",
+                "  target_model_path: Qwen/Qwen3-8B",
+                "dataset:",
+                "  train_data_path: examples/data/sample_conversations.jsonl",
+                "  smg_template_kwargs:",
+                "    enable_thinking: ???",
+                "output_dir: ''",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"dataset\.smg_template_kwargs\.enable_thinking"):
+        resolve_and_validate_config(
+            config_path=str(nested_yaml),
+            cli_args=["dataset.smg_template_kwargs={}"],
+        )
+    with pytest.raises(ValueError, match=r"dataset\.smg_template_kwargs\.enable_thinking"):
+        resolve_and_validate_config(
+            config_path=str(nested_yaml),
+            cli_args=["dataset.smg_template_kwargs.other_flag=true"],
+        )
+
+    # Supplying the exact nested key resolves the nested placeholder cleanly.
+    cfg_resolved, _, _ = resolve_and_validate_config(
+        config_path=str(nested_yaml),
+        cli_args=["dataset.smg_template_kwargs.enable_thinking=true"],
+    )
+    assert dict(cfg_resolved.dataset.smg_template_kwargs) == {"enable_thinking": True}
+
+
 # ---------------------------------------------------------------------------
 # Reproduced failure #2: missing training.load_path & warm-start vs recovery
 # ---------------------------------------------------------------------------

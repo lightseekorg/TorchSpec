@@ -190,6 +190,7 @@ def _walk_node(
     prefix: str,
     *,
     present: set[str],
+    exact_cleared: set[str],
     replaced: set[str],
     missing: set[str],
     resolve_interpolations: bool = False,
@@ -200,6 +201,7 @@ def _walk_node(
             full = f"{prefix}.{key}" if prefix else str(key)
             if not resolve_interpolations and OmegaConf.is_interpolation(node, key):
                 present.add(full)
+                exact_cleared.add(full)
                 replaced.add(full)
                 continue
             if OmegaConf.is_missing(node, key):
@@ -212,6 +214,7 @@ def _walk_node(
                     missing.add(full)
                     continue
                 present.add(full)
+                exact_cleared.add(full)
                 if OmegaConf.is_dict(val) or OmegaConf.is_list(val):
                     if OmegaConf.is_list(val):
                         replaced.add(full)
@@ -219,6 +222,7 @@ def _walk_node(
                         val,
                         full,
                         present=present,
+                        exact_cleared=exact_cleared,
                         replaced=replaced,
                         missing=missing,
                         resolve_interpolations=resolve_interpolations,
@@ -228,11 +232,16 @@ def _walk_node(
                 continue
             val = node[key]
             if OmegaConf.is_dict(val):
+                # A concrete mapping resolves a placeholder at the exact same
+                # path (whether empty or non-empty) while preserving OmegaConf's
+                # key-by-key dict merge semantics for nested descendants.
+                exact_cleared.add(full)
                 if len(val) > 0:
                     _walk_node(
                         val,
                         full,
                         present=present,
+                        exact_cleared=exact_cleared,
                         replaced=replaced,
                         missing=missing,
                         resolve_interpolations=resolve_interpolations,
@@ -241,23 +250,27 @@ def _walk_node(
                     present.add(full)
             elif OmegaConf.is_list(val):
                 present.add(full)
+                exact_cleared.add(full)
                 replaced.add(full)
                 _walk_node(
                     val,
                     full,
                     present=present,
+                    exact_cleared=exact_cleared,
                     replaced=replaced,
                     missing=missing,
                     resolve_interpolations=resolve_interpolations,
                 )
             else:
                 present.add(full)
+                exact_cleared.add(full)
                 replaced.add(full)
     elif OmegaConf.is_list(node):
         for idx in range(len(node)):
             full = f"{prefix}[{idx}]"
             if not resolve_interpolations and OmegaConf.is_interpolation(node, idx):
                 present.add(full)
+                exact_cleared.add(full)
                 replaced.add(full)
                 continue
             if OmegaConf.is_missing(node, idx):
@@ -270,6 +283,7 @@ def _walk_node(
                     missing.add(full)
                     continue
                 present.add(full)
+                exact_cleared.add(full)
                 if OmegaConf.is_dict(val) or OmegaConf.is_list(val):
                     if OmegaConf.is_list(val):
                         replaced.add(full)
@@ -277,6 +291,7 @@ def _walk_node(
                         val,
                         full,
                         present=present,
+                        exact_cleared=exact_cleared,
                         replaced=replaced,
                         missing=missing,
                         resolve_interpolations=resolve_interpolations,
@@ -286,18 +301,21 @@ def _walk_node(
                 continue
             val = node[idx]
             if OmegaConf.is_dict(val) or OmegaConf.is_list(val):
+                exact_cleared.add(full)
                 if OmegaConf.is_list(val):
                     replaced.add(full)
                 _walk_node(
                     val,
                     full,
                     present=present,
+                    exact_cleared=exact_cleared,
                     replaced=replaced,
                     missing=missing,
                     resolve_interpolations=resolve_interpolations,
                 )
             else:
                 present.add(full)
+                exact_cleared.add(full)
                 replaced.add(full)
 
 
@@ -306,29 +324,36 @@ def _walk_leaf_keys(
     prefix: str = "",
     *,
     resolve_interpolations: bool = False,
-) -> tuple[set[str], set[str], set[str]]:
-    """Return ``(present_keys, replaced_subtrees, missing_keys)`` in an OmegaConf tree."""
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Return ``(present_keys, exact_cleared, replaced_subtrees, missing_keys)``."""
     present: set[str] = set()
+    exact_cleared: set[str] = set()
     replaced: set[str] = set()
     missing: set[str] = set()
     _walk_node(
         node,
         prefix,
         present=present,
+        exact_cleared=exact_cleared,
         replaced=replaced,
         missing=missing,
         resolve_interpolations=resolve_interpolations,
     )
-    return present, replaced, missing
+    return present, exact_cleared, replaced, missing
 
 
-def _clear_overridden(unresolved: set[str], replaced_keys: set[str]) -> set[str]:
-    """Drop placeholders superseded directly or via a replaced parent container."""
+def _clear_overridden(
+    unresolved: set[str],
+    exact_cleared: set[str],
+    replaced_subtrees: set[str],
+) -> set[str]:
+    """Drop placeholders superseded at the same path or via a replaced container."""
     return {
         key
         for key in unresolved
-        if key not in replaced_keys
-        and not any(key.startswith(f"{p}.") or key.startswith(f"{p}[") for p in replaced_keys)
+        if key not in exact_cleared
+        and key not in replaced_subtrees
+        and not any(key.startswith(f"{p}.") or key.startswith(f"{p}[") for p in replaced_subtrees)
     }
 
 
@@ -348,20 +373,26 @@ def _find_unresolved_placeholders(
     """
     unresolved: set[str] = set()
     if base_config is not None:
-        _, base_replaced, base_missing = _walk_leaf_keys(base_config, resolve_interpolations=False)
-        unresolved = _clear_overridden(unresolved, base_replaced) | base_missing
+        _, base_exact, base_replaced, base_missing = _walk_leaf_keys(
+            base_config, resolve_interpolations=False
+        )
+        unresolved = _clear_overridden(unresolved, base_exact, base_replaced) | base_missing
 
     if config_path is not None:
         file_config = OmegaConf.load(config_path)
-        _, file_replaced, file_missing = _walk_leaf_keys(file_config, resolve_interpolations=False)
-        unresolved = _clear_overridden(unresolved, file_replaced) | file_missing
+        _, file_exact, file_replaced, file_missing = _walk_leaf_keys(
+            file_config, resolve_interpolations=False
+        )
+        unresolved = _clear_overridden(unresolved, file_exact, file_replaced) | file_missing
 
     if cli_args:
         cli_config = OmegaConf.from_dotlist(cli_args)
-        _, cli_replaced, cli_missing = _walk_leaf_keys(cli_config, resolve_interpolations=False)
-        unresolved = _clear_overridden(unresolved, cli_replaced) | cli_missing
+        _, cli_exact, cli_replaced, cli_missing = _walk_leaf_keys(
+            cli_config, resolve_interpolations=False
+        )
+        unresolved = _clear_overridden(unresolved, cli_exact, cli_replaced) | cli_missing
 
-    _, _, merged_missing = _walk_leaf_keys(merged_config, resolve_interpolations=True)
+    _, _, _, merged_missing = _walk_leaf_keys(merged_config, resolve_interpolations=True)
     unresolved |= merged_missing
     return sorted(unresolved)
 
@@ -375,25 +406,25 @@ def collect_config_sources(
     """Record the highest-priority provenance source for each dotted config key."""
     sources: dict[str, str] = {}
 
-    schema_present, _, _ = _walk_leaf_keys(OmegaConf.structured(Config))
+    schema_present, _, _, _ = _walk_leaf_keys(OmegaConf.structured(Config))
     for key in schema_present:
         sources[key] = "default"
 
     if base_config is not None:
-        base_present, _, _ = _walk_leaf_keys(base_config)
+        base_present, _, _, _ = _walk_leaf_keys(base_config)
         for key in base_present:
             sources[key] = "base_config"
 
     if config_path is not None:
         file_config = OmegaConf.load(config_path)
-        file_present, _, _ = _walk_leaf_keys(file_config)
+        file_present, _, _, _ = _walk_leaf_keys(file_config)
         yaml_label = f"yaml:{config_path}"
         for key in file_present:
             sources[key] = yaml_label
 
     if cli_args:
         cli_config = OmegaConf.from_dotlist(cli_args)
-        cli_present, _, _ = _walk_leaf_keys(cli_config)
+        cli_present, _, _, _ = _walk_leaf_keys(cli_config)
         for key in cli_present:
             sources[key] = "cli"
 
@@ -560,12 +591,70 @@ def validate_dspark_loss_weights(
         )
 
 
+def _extract_num_hidden_layers(config_obj: Any) -> int | None:
+    if isinstance(config_obj, dict):
+        raw = config_obj.get("num_hidden_layers")
+        if raw is None and isinstance(config_obj.get("text_config"), dict):
+            raw = config_obj["text_config"].get("num_hidden_layers")
+        return int(raw) if raw is not None else None
+    raw = getattr(config_obj, "num_hidden_layers", None)
+    if raw is None:
+        text_cfg = getattr(config_obj, "text_config", None)
+        if text_cfg is not None:
+            raw = getattr(text_cfg, "num_hidden_layers", None)
+    return int(raw) if raw is not None else None
+
+
+def _resolve_target_num_hidden_layers(
+    args: argparse.Namespace, *, local_files_only: bool = True
+) -> int | None:
+    """Resolve target model depth like ``DFlashTrainer.init_model()``."""
+    target_model_path = getattr(args, "target_model_path", None)
+    if not target_model_path or not isinstance(target_model_path, str):
+        return None
+
+    expanded = Path(target_model_path).expanduser()
+    config_json = expanded / "config.json" if expanded.is_dir() else None
+
+    try:
+        from transformers import AutoConfig
+
+        kwargs: dict[str, Any] = {
+            "trust_remote_code": getattr(args, "trust_remote_code", True),
+        }
+        if local_files_only:
+            kwargs["local_files_only"] = True
+        cache_dir = getattr(args, "model_download_dir", None)
+        if cache_dir:
+            kwargs["cache_dir"] = cache_dir
+        target_config = AutoConfig.from_pretrained(target_model_path, **kwargs)
+        depth = _extract_num_hidden_layers(target_config)
+        if depth is not None:
+            return depth
+    except Exception:
+        pass
+
+    if config_json is not None and config_json.is_file():
+        try:
+            data = json.loads(config_json.read_text(encoding="utf-8"))
+            return _extract_num_hidden_layers(data)
+        except Exception:
+            return None
+
+    return None
+
+
 def expected_dflash_target_layer_ids(
     draft_model_config: Any,
     *,
     default_num_target_layers: int = 5,
-) -> tuple[list[int], bool]:
-    """Return ``(layer_ids, is_explicit)`` expected by a DFlash-family draft config."""
+    target_num_hidden_layers: int | None = None,
+) -> tuple[list[int] | None, bool]:
+    """Return ``(layer_ids, is_explicit)`` expected by a DFlash-family draft config.
+
+    Returns ``(None, False)`` when ``target_layer_ids`` is absent and
+    ``target_num_hidden_layers`` is ``None`` without a resolved target depth.
+    """
     from torchspec.models.draft.dflash import build_target_layer_ids
 
     explicit_ids = getattr(draft_model_config, "target_layer_ids", None)
@@ -577,7 +666,14 @@ def expected_dflash_target_layer_ids(
     if num_target <= 0:
         raise ValueError(f"num_target_layers must be positive, got {num_target}.")
     raw_target_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
-    target_num_hidden = int(36 if raw_target_hidden is None else raw_target_hidden)
+    if raw_target_hidden is None:
+        if target_num_hidden_layers is None:
+            return None, False
+        target_num_hidden = int(target_num_hidden_layers)
+    else:
+        target_num_hidden = int(raw_target_hidden)
+    if target_num_hidden <= 0:
+        raise ValueError(f"target_num_hidden_layers must be positive, got {target_num_hidden}.")
     return build_target_layer_ids(num_target, target_num_hidden), False
 
 
@@ -604,7 +700,11 @@ def _validate_draft_attention_schedule(draft_model_config: Any, algo: str) -> No
 
 
 def validate_and_configure_dflash(
-    args: argparse.Namespace, draft_model_config: Any
+    args: argparse.Namespace,
+    draft_model_config: Any,
+    *,
+    allow_remote_target_config: bool = False,
+    warnings: list[str] | None = None,
 ) -> dict[str, str]:
     """Validate DFlash/DFlash2/DSpark config and auto-set aux layer IDs.
 
@@ -679,35 +779,53 @@ def validate_and_configure_dflash(
             f"got {draft_num_target_layers}."
         )
 
+    explicit_ids = getattr(draft_model_config, "target_layer_ids", None)
+    raw_target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
+    resolved_target_depth: int | None = None
+    if explicit_ids is None and raw_target_num_hidden is None:
+        # Mirror DFlashTrainer.init_model() (inherited by DSparkTrainer): resolve
+        # null target_num_hidden_layers from model.target_model_path instead of
+        # falling back to a hardcoded 36-layer depth.
+        resolved_target_depth = _resolve_target_num_hidden_layers(
+            args, local_files_only=not allow_remote_target_config
+        )
+
     expected_layer_ids, is_explicit_ids = expected_dflash_target_layer_ids(
         draft_model_config,
         default_num_target_layers=draft_num_target_layers,
+        target_num_hidden_layers=resolved_target_depth,
     )
-    if not expected_layer_ids:
-        raise ValueError(f"{algo} draft config target_layer_ids must not be empty.")
+    effective_target_num_hidden = (
+        int(raw_target_num_hidden) if raw_target_num_hidden is not None else resolved_target_depth
+    )
 
-    target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
-    if target_num_hidden is not None:
-        target_num_hidden = int(target_num_hidden)
-        invalid_ids = [
-            layer_id for layer_id in expected_layer_ids if not 0 <= layer_id < target_num_hidden
-        ]
-        if invalid_ids:
-            raise ValueError(
-                f"{algo} target_layer_ids must be in [0, {target_num_hidden}), got {invalid_ids}."
-            )
+    if expected_layer_ids is not None:
+        if not expected_layer_ids:
+            raise ValueError(f"{algo} draft config target_layer_ids must not be empty.")
 
-    if draft_num_target_layers != len(expected_layer_ids):
-        if draft_num_target_was_null:
+        if effective_target_num_hidden is not None:
+            invalid_ids = [
+                layer_id
+                for layer_id in expected_layer_ids
+                if not 0 <= layer_id < effective_target_num_hidden
+            ]
+            if invalid_ids:
+                raise ValueError(
+                    f"{algo} target_layer_ids must be in [0, {effective_target_num_hidden}), "
+                    f"got {invalid_ids}."
+                )
+
+        if draft_num_target_layers != len(expected_layer_ids):
+            if draft_num_target_was_null:
+                raise ValueError(
+                    f"training.{num_target_attr} ({draft_num_target_layers}) must match "
+                    f"len(target_layer_ids) ({len(expected_layer_ids)}) when {algo} draft config "
+                    "num_target_layers is null."
+                )
             raise ValueError(
-                f"training.{num_target_attr} ({draft_num_target_layers}) must match "
-                f"len(target_layer_ids) ({len(expected_layer_ids)}) when {algo} draft config "
-                "num_target_layers is null."
+                f"{algo} draft config num_target_layers ({draft_num_target_layers}) must match "
+                f"len(target_layer_ids) ({len(expected_layer_ids)})."
             )
-        raise ValueError(
-            f"{algo} draft config num_target_layers ({draft_num_target_layers}) must match "
-            f"len(target_layer_ids) ({len(expected_layer_ids)})."
-        )
 
     configured_num_target_layers = int(
         draft_num_target_layers if raw_configured_num_target is None else raw_configured_num_target
@@ -730,27 +848,57 @@ def validate_and_configure_dflash(
                 f"({configured_num_target_layers} != {draft_num_target_layers})."
             )
 
+    aux_layers = getattr(args, "aux_hidden_states_layers", None)
+    if expected_layer_ids is not None:
+        if not aux_layers:
+            args.aux_hidden_states_layers = list(expected_layer_ids)
+            draft_ref = getattr(args, "draft_model_config", None) or "draft_config"
+            if is_explicit_ids:
+                aux_source = f"draft_config:{draft_ref}"
+            elif resolved_target_depth is not None:
+                aux_source = f"derived(draft_config:{draft_ref}, target_model_path)"
+            else:
+                aux_source = f"derived(draft_config:{draft_ref})"
+            derived_sources["inference.aux_hidden_states_layers"] = aux_source
+            logger.info(f"{algo}: set aux_hidden_states_layers = {expected_layer_ids}")
+        else:
+            actual_layer_ids = [int(layer_id) for layer_id in aux_layers]
+            if actual_layer_ids != expected_layer_ids:
+                expected_label = (
+                    "dflash_config.target_layer_ids"
+                    if is_dflash2
+                    else "draft config target_layer_ids"
+                )
+                raise ValueError(
+                    f"inference.aux_hidden_states_layers must match {expected_label} "
+                    f"({actual_layer_ids} != {expected_layer_ids})."
+                )
+    else:
+        if aux_layers:
+            actual_layer_ids = [int(layer_id) for layer_id in aux_layers]
+            if len(actual_layer_ids) != draft_num_target_layers:
+                raise ValueError(
+                    "inference.aux_hidden_states_layers length must match "
+                    f"num_target_layers ({len(actual_layer_ids)} != {draft_num_target_layers})."
+                )
+            invalid_ids = [layer_id for layer_id in actual_layer_ids if layer_id < 0]
+            if invalid_ids:
+                raise ValueError(
+                    f"{algo} inference.aux_hidden_states_layers must be non-negative, "
+                    f"got {invalid_ids}."
+                )
+        if warnings is not None:
+            warnings.append(
+                f"{algo} draft config omits target_layer_ids and sets "
+                "target_num_hidden_layers=null, and model.target_model_path="
+                f"{getattr(args, 'target_model_path', None)!r} could not be read locally; "
+                "exact capture-layer derivation and equality check are deferred until launch."
+            )
+
     if draft_num_target_was_null:
         draft_model_config.num_target_layers = draft_num_target_layers
-
-    aux_layers = getattr(args, "aux_hidden_states_layers", None)
-    if not aux_layers:
-        args.aux_hidden_states_layers = list(expected_layer_ids)
-        draft_ref = getattr(args, "draft_model_config", None) or "draft_config"
-        derived_sources["inference.aux_hidden_states_layers"] = (
-            f"draft_config:{draft_ref}" if is_explicit_ids else f"derived(draft_config:{draft_ref})"
-        )
-        logger.info(f"{algo}: set aux_hidden_states_layers = {expected_layer_ids}")
-    else:
-        actual_layer_ids = [int(layer_id) for layer_id in aux_layers]
-        if actual_layer_ids != expected_layer_ids:
-            expected_label = (
-                "dflash_config.target_layer_ids" if is_dflash2 else "draft config target_layer_ids"
-            )
-            raise ValueError(
-                f"inference.aux_hidden_states_layers must match {expected_label} "
-                f"({actual_layer_ids} != {expected_layer_ids})."
-            )
+    if resolved_target_depth is not None:
+        draft_model_config.target_num_hidden_layers = resolved_target_depth
 
     _validate_draft_attention_schedule(draft_model_config, algo)
 
@@ -1161,7 +1309,13 @@ def _build_preflight_report(
                 "Model & Draft",
                 "draft.target_layer_ids",
                 expected_ids,
-                draft_src if is_explicit else f"derived({draft_src})",
+                (
+                    draft_src
+                    if is_explicit
+                    else f"derived({draft_src})"
+                    if expected_ids is not None
+                    else "deferred(target_model_path)"
+                ),
             )
             add(
                 "Model & Draft",
@@ -1319,6 +1473,7 @@ def resolve_and_validate_config(
     *,
     save_snapshot: bool = False,
     allow_target_autogenerate: bool = False,
+    allow_remote_target_config: bool = False,
 ) -> tuple[DictConfig, argparse.Namespace, PreflightReport]:
     """Resolve config, run all CPU-side launch validations, and build a report.
 
@@ -1405,8 +1560,14 @@ def resolve_and_validate_config(
 
     from torchspec.models.draft.dflash import DFlashConfig
 
+    dflash_warnings: list[str] = []
     if isinstance(draft_model_config, DFlashConfig):
-        derived_sources = validate_and_configure_dflash(flat_args, draft_model_config)
+        derived_sources = validate_and_configure_dflash(
+            flat_args,
+            draft_model_config,
+            allow_remote_target_config=allow_remote_target_config,
+            warnings=dflash_warnings,
+        )
         sources.update(derived_sources)
         if "inference.aux_hidden_states_layers" in derived_sources:
             config.inference.aux_hidden_states_layers = list(flat_args.aux_hidden_states_layers)
@@ -1423,7 +1584,8 @@ def resolve_and_validate_config(
     ):
         sources["inference.last_hidden_states_prenorm"] = "derived"
 
-    checkpoint_plan, warnings = validate_checkpoint_config(flat_args)
+    checkpoint_plan, checkpoint_warnings = validate_checkpoint_config(flat_args)
+    warnings = [*dflash_warnings, *checkpoint_warnings]
     if (
         "inference.last_hidden_states_prenorm" in offline_sources
         and raw_last_hs_prenorm is not None

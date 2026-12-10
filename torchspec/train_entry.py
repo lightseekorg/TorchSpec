@@ -131,6 +131,7 @@ def parse_config():
         cli_args=unknown if unknown else None,
         save_snapshot=not dry_run,
         allow_target_autogenerate=False,
+        allow_remote_target_config=not dry_run,
     )
 
     if args.validate_only:
@@ -182,7 +183,7 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
 
     Called before dataset loading to fail fast on misconfigurations.
     """
-    validate_and_configure_dflash(args, draft_model_config)
+    validate_and_configure_dflash(args, draft_model_config, allow_remote_target_config=True)
 
 
 def train_async_no_generation(args):
