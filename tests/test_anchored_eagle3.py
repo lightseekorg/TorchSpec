@@ -89,7 +89,7 @@ def _mla_draft():
     )
     config.draft_vocab_size = 128
     config.target_hidden_size = 64
-    return Eagle3DeepseekV2ForCausalLM(config, attention_backend="sdpa").cuda().float()
+    return Eagle3DeepseekV2ForCausalLM(config, attention_backend="sdpa").float()
 
 
 def _mask(anchors, keep, kv_len):
@@ -256,9 +256,11 @@ class TestMatchesDense(unittest.TestCase):
     anchor (an anchor needs ``loss_mask[a] & loss_mask[a + 1]``).
     """
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
     def _llama_draft(self, **overrides):
         config = AutoDraftModelConfig.from_dict(dict(_EAGLE3, **overrides))
-        return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32).cuda()
+        return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32)
 
     def test_per_depth_losses_match_dense(self):
         for name, make_draft in (("llama", self._llama_draft), ("mla", _mla_draft)):
@@ -292,29 +294,32 @@ class TestMatchesDense(unittest.TestCase):
                 AutoEagle3DraftModel.from_config(config, attention_backend=backend)
 
     def test_nope_rotates_by_identity(self):
-        rope = self._llama_draft(use_rope=False).midlayer.self_attn.rotary_emb
-        cos, sin = rope(torch.zeros(1, 1, 8, 16, device="cuda"), seq_len=8)
+        draft = self._llama_draft(use_rope=False).to(self.device)
+        rope = draft.midlayer.self_attn.rotary_emb
+        cos, sin = rope(torch.zeros(1, 1, 8, 16, device=self.device), seq_len=8)
         self.assertTrue(bool((cos == 1).all()) and bool((sin == 0).all()))
 
     def _assert_matches_dense(self, make_draft, loss_type="forward_kl"):
         torch.manual_seed(0)
         seq, hidden, supervised = 64, 64, 40
 
-        draft = make_draft()
+        draft = make_draft().to(self.device)
 
         # Supervise a prefix so that the anchor set is exactly {0 .. supervised - 2}:
         # num_anchors exceeds the candidate count, so sampling is deterministic.
-        loss_mask = torch.zeros(1, seq, device="cuda")
+        loss_mask = torch.zeros(1, seq, device=self.device)
         loss_mask[:, :supervised] = 1.0
         batch = dict(
-            input_ids=torch.randint(0, 128, (1, seq), device="cuda"),
-            attention_mask=torch.ones(1, seq, dtype=torch.long, device="cuda"),
+            input_ids=torch.randint(0, 128, (1, seq), device=self.device),
+            attention_mask=torch.ones(1, seq, dtype=torch.long, device=self.device),
             target=PrecomputedTarget(
-                target_p_padded=torch.softmax(torch.randn(1, seq + T, 128, device="cuda"), dim=-1),
-                coverage_padded=torch.rand(1, seq + T, device="cuda").clamp_min(0.1),
+                target_p_padded=torch.softmax(
+                    torch.randn(1, seq + T, 128, device=self.device), dim=-1
+                ),
+                coverage_padded=torch.rand(1, seq + T, device=self.device).clamp_min(0.1),
             ),
             loss_mask=loss_mask,
-            hidden_states=torch.randn(1, seq, hidden * 3, device="cuda"),
+            hidden_states=torch.randn(1, seq, hidden * 3, device=self.device),
         )
 
         # "sdpa" so the dense path builds the additive decoder mask its eager attention
