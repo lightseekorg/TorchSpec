@@ -607,10 +607,15 @@ class Eagle3Trainer(Trainer):
             "train/avg_alpha": avg_alpha_scalar,
             "train/simulated_acc_len": simulated_acc_len_value,
             "train/grad_norm": grad_norm_scalar,
+            "train/supervised_tokens": float(sum(acc_counts_values)),
             "train/global_step": metric_step,
             "train/lr": learning_rate,
             "train/step": metric_step,
         }
+        if int(getattr(self.args, "eagle3_num_anchors", 0)) > 0:
+            metrics["train/supervised_anchors"] = (
+                float(acc_counts_values[0]) if acc_counts_values else 0.0
+            )
 
         for i in range(num_depths):
             metrics[f"train/ploss_{i}"] = ploss_values[i]

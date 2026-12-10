@@ -1,0 +1,641 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""CPU-only regression tests and recipe positive controls for training preflight (#227)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from torchspec.config.preflight import (
+    resolve_and_validate_config,
+    validate_and_configure_dflash,
+)
+from torchspec.controller import loop
+from torchspec.models.dflash import DFlashModel
+from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+from torchspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
+from torchspec.models.dspark import DSparkModel
+from torchspec.train_entry import parse_config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Existing training recipes in configs/ with placeholder `???` values that must
+# be supplied by operators at launch time.
+_PLACEHOLDER_RECIPE_OVERRIDES: dict[str, list[str]] = {
+    "configs/sglang_kimi_k25_3node.yaml": [
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+    ],
+    "configs/vllm_kimi_k3_dflash2_mla_swa_gb300.yaml": [
+        "model.target_model_path=moonshotai/Kimi-K3",
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+        "dataset.eval_data_path=null",
+        "training.training_node_ips=[10.0.0.1,10.0.0.2]",
+        "inference.inference_node_ips=[10.0.0.3,10.0.0.4,10.0.0.5,10.0.0.6]",
+        "mooncake.device_name=mlx5_0",
+        "logging.wandb_project=preflight-test",
+        "logging.wandb_team=preflight-team",
+    ],
+    "configs/vllm_kimi_k3_dspark_stage1.yaml": [
+        "model.target_model_path=moonshotai/Kimi-K3",
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+        "dataset.eval_data_path=null",
+    ],
+    "configs/vllm_kimi_k3_eagle3.yaml": [
+        "model.target_model_path=moonshotai/Kimi-K3",
+        "model.initial_draft_model_path=null",
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+        "dataset.eval_data_path=null",
+    ],
+}
+
+# Non-runnable template or broken-reference configs excluded from direct positive control.
+_EXCLUDED_CONFIGS = {
+    "configs/default.yaml",  # bare defaults template (all core paths are ???)
+    "configs/tokenspeed_qwen3_8b.yaml",  # offline materialization config for offline.generate
+    "configs/sglang_qwen36_35b_dflash.yaml",  # references a draft JSON not checked into the repo
+}
+
+
+def _training_recipes() -> list[str]:
+    recipes = []
+    for path in sorted((ROOT / "configs").rglob("*.yaml")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel not in _EXCLUDED_CONFIGS:
+            recipes.append(rel)
+    return recipes
+
+
+def _make_dcp_checkpoint(
+    root: Path, *, step: int = 10, with_model: bool = True, with_optimizer: bool = True
+) -> Path:
+    iter_dir = root / f"iter_{step:07d}"
+    iter_dir.mkdir(parents=True, exist_ok=True)
+    if with_model:
+        (iter_dir / "model").mkdir(exist_ok=True)
+    if with_optimizer:
+        (iter_dir / "optimizer").mkdir(exist_ok=True)
+    (root / "latest_checkpointed_iteration.txt").write_text(f"{step}\n", encoding="utf-8")
+    return root
+
+
+def _make_serving_checkpoint(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    save_file({"weight": torch.zeros(2)}, str(root / "model.safetensors"))
+    return root
+
+
+def _make_small_dspark_draft(
+    *,
+    enable_confidence_head: bool = True,
+    confidence_head_with_markov: bool = True,
+    markov_rank: int = 8,
+) -> DSparkDraftModel:
+    cfg = DSparkConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=256,
+        rope_theta=10000.0,
+        num_target_layers=2,
+        target_hidden_size=32,
+        target_num_hidden_layers=12,
+        mask_token_id=63,
+        markov_rank=markov_rank,
+        enable_confidence_head=enable_confidence_head,
+        confidence_head_with_markov=confidence_head_with_markov,
+    )
+    draft = DSparkDraftModel(cfg).to(dtype=torch.float32)
+    draft.freeze_embedding()
+    return draft
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #1: DSpark/DFlash capture-layer mismatch (same length)
+# ---------------------------------------------------------------------------
+
+
+def test_dspark_rejects_mismatched_capture_layers_of_same_length(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        resolve_and_validate_config(
+            config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            cli_args=["inference.aux_hidden_states_layers=[3,15,31,47,60]"],
+        )
+
+
+def test_dspark_rejects_reordered_capture_layers_of_same_length(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        resolve_and_validate_config(
+            config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            cli_args=["inference.aux_hidden_states_layers=[59,47,31,15,3]"],
+        )
+
+
+def test_dspark_rejects_derived_capture_layer_mismatch_when_draft_omits_explicit_ids():
+    draft_cfg = DSparkConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=64,
+        num_target_layers=5,
+        target_hidden_size=32,
+        target_num_hidden_layers=36,
+        target_layer_ids=None,
+    )
+    args = SimpleNamespace(
+        inference_engine_type="vllm",
+        defer_tokenization=False,
+        dflash_block_size=7,
+        dspark_num_anchors=512,
+        dspark_num_target_layers=5,
+        min_loss_tokens=14,
+        # Same length (5), differs from build_target_layer_ids(5, 36) == [1, 9, 17, 25, 33]
+        aux_hidden_states_layers=[1, 9, 17, 25, 32],
+        store_last_hidden_states=True,
+    )
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        validate_and_configure_dflash(args, draft_cfg)
+
+
+def test_dflash_rejects_mismatched_capture_layers_of_same_length(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=["inference.aux_hidden_states_layers=[1,9,17,25,34]"],
+        )
+
+
+def test_dspark_rejects_num_target_layers_mismatch(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="dspark_num_target_layers"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["training.dspark_num_target_layers=4"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #2: missing training.load_path & warm-start vs recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("continual", ["false", "true"])
+def test_missing_load_path_is_rejected_for_resume_and_warm_start(tmp_path, monkeypatch, continual):
+    monkeypatch.chdir(ROOT)
+    missing = tmp_path / "does_not_exist"
+    with pytest.raises(ValueError, match="training.load_path does not exist"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[
+                f"training.load_path={missing}",
+                f"training.continual_training={continual}",
+            ],
+        )
+
+
+def test_load_path_without_tracker_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    empty = tmp_path / "empty_ckpt"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="latest_checkpointed_iteration.txt"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={empty}"],
+        )
+
+
+def test_load_path_pointing_at_serving_safetensors_suggests_initial_draft_path(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(ROOT)
+    serving_dir = _make_serving_checkpoint(tmp_path / "published_draft")
+    with pytest.raises(ValueError, match="initial_draft_model_path"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={serving_dir}"],
+        )
+
+
+def test_load_path_missing_model_dir_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    broken = _make_dcp_checkpoint(
+        tmp_path / "broken", step=4, with_model=False, with_optimizer=True
+    )
+    with pytest.raises(ValueError, match="Model checkpoint directory not found"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={broken}"],
+        )
+
+
+def test_failure_recovery_requires_optimizer_state_while_warm_start_does_not(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    model_only = _make_dcp_checkpoint(
+        tmp_path / "model_only_dcp", step=12, with_model=True, with_optimizer=False
+    )
+
+    # Failure recovery (continual_training=false) must fail when optimizer/ is absent.
+    with pytest.raises(ValueError, match="optimizer checkpoint"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[
+                f"training.load_path={model_only}",
+                "training.continual_training=false",
+            ],
+        )
+
+    # Weights-only warm start (continual_training=true) accepts model-only DCP checkpoints.
+    _, _, warm_report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[
+            f"training.load_path={model_only}",
+            "training.continual_training=true",
+        ],
+    )
+    assert warm_report.checkpoint.mode == "warm_start_continual"
+    assert warm_report.checkpoint.restores_optimizer is False
+    assert warm_report.checkpoint.iteration == 12
+    assert warm_report.checkpoint.resolved_path == str(model_only / "iter_0000012" / "model")
+
+    # Full DCP checkpoint with optimizer/ satisfies failure recovery.
+    full_dcp = _make_dcp_checkpoint(
+        tmp_path / "full_dcp", step=20, with_model=True, with_optimizer=True
+    )
+    _, _, resume_report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[
+            f"training.load_path={full_dcp}",
+            "training.continual_training=false",
+        ],
+    )
+    assert resume_report.checkpoint.mode == "resume"
+    assert resume_report.checkpoint.restores_optimizer is True
+    assert resume_report.checkpoint.iteration == 20
+    assert resume_report.checkpoint.resolved_optimizer_path == str(
+        full_dcp / "iter_0000020" / "optimizer"
+    )
+
+
+def test_serving_initial_draft_warm_start_is_distinct_from_resume(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    serving_dir = _make_serving_checkpoint(tmp_path / "published")
+
+    _, _, report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[f"model.initial_draft_model_path={serving_dir}"],
+    )
+    assert report.checkpoint.mode == "warm_start_initial_draft"
+    assert report.checkpoint.restores_optimizer is False
+    assert report.checkpoint.resolved_path == str(serving_dir / "model.safetensors")
+
+    with pytest.raises(ValueError, match="initial_draft_model_path"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"model.initial_draft_model_path={tmp_path / 'missing_draft'}"],
+        )
+
+
+def test_continual_training_without_load_path_is_rejected(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="continual_training=true requires training.load_path"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["training.continual_training=true"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #3: DSpark all-zero loss weights (preflight + CPU probe)
+# ---------------------------------------------------------------------------
+
+
+def test_dspark_rejects_all_zero_loss_weights_in_preflight(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="DSpark loss weight"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[
+                "training.dspark_ce_loss_alpha=0.0",
+                "training.dspark_l1_loss_alpha=0.0",
+                "training.dspark_confidence_head_alpha=0.0",
+            ],
+        )
+
+
+def test_dspark_rejects_negative_loss_weight_in_preflight(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="dspark_ce_loss_alpha"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["training.dspark_ce_loss_alpha=-0.1"],
+        )
+
+
+def test_dspark_rejects_confidence_only_weight_when_confidence_head_disabled():
+    draft = _make_small_dspark_draft(
+        enable_confidence_head=False,
+        confidence_head_with_markov=False,
+    )
+    with pytest.raises(ValueError, match="enable_confidence_head=False"):
+        DSparkModel(
+            draft_model=draft,
+            block_size=4,
+            num_anchors=4,
+            ce_loss_alpha=0.0,
+            l1_loss_alpha=0.0,
+            confidence_head_alpha=1.0,
+        )
+
+
+def test_dspark_model_rejects_all_zero_weights_and_nonzero_produces_finite_gradients():
+    draft = _make_small_dspark_draft()
+    with pytest.raises(ValueError, match="DSpark loss weight"):
+        DSparkModel(
+            draft_model=draft,
+            block_size=4,
+            num_anchors=6,
+            ce_loss_alpha=0.0,
+            l1_loss_alpha=0.0,
+            confidence_head_alpha=0.0,
+        )
+
+    # Positive CPU probe: valid weights produce finite loss and nonzero gradients.
+    torch.manual_seed(0)
+    model = DSparkModel(
+        draft_model=draft,
+        block_size=4,
+        num_anchors=6,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        confidence_head_alpha=1.0,
+    )
+    input_ids = torch.randint(0, 64, (2, 24))
+    hidden_states_list = [torch.randn(2, 24, 32), torch.randn(2, 24, 32)]
+    loss_mask = torch.ones(2, 24)
+    loss_mask[:, :2] = 0
+    lm_head_weight = torch.randn(64, 32)
+    last_hidden_states = torch.randn(2, 24, 32)
+
+    loss, _, _, _, count_pp, _, _ = model(
+        input_ids=input_ids,
+        hidden_states_list=hidden_states_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        last_hidden_states=last_hidden_states,
+    )
+    assert count_pp.sum().item() > 0
+    assert torch.isfinite(loss)
+    loss.backward()
+    grad_norms = [
+        p.grad.float().norm().item()
+        for p in model.draft_model.parameters()
+        if p.requires_grad and p.grad is not None
+    ]
+    assert grad_norms
+    assert all(torch.isfinite(torch.tensor(g)) for g in grad_norms)
+    assert any(g > 0.0 for g in grad_norms)
+
+
+def test_dspark_requires_store_last_hidden_states_when_l1_or_confidence_active(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="store_last_hidden_states"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["inference.store_last_hidden_states=false"],
+        )
+
+
+def test_dflash_model_rejects_all_zero_loss_weights():
+    cfg = DFlashConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=64,
+        num_target_layers=2,
+        target_hidden_size=32,
+        target_num_hidden_layers=12,
+        mask_token_id=63,
+    )
+    draft = DFlashDraftModel(cfg).to(dtype=torch.float32)
+    with pytest.raises(ValueError, match="DFlash loss weight"):
+        DFlashModel(
+            draft_model=draft, block_size=4, num_anchors=4, ce_loss_alpha=0.0, l1_loss_alpha=0.0
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #4: --print-config-only & --validate-only parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flag", ["--print-config-only", "--validate-only"])
+def test_print_and_validate_only_reject_dflash2_block_size_mismatch(monkeypatch, flag):
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "torchspec.train_entry",
+            "--config",
+            "configs/sglang_qwen3_8b_dflash2.yaml",
+            flag,
+            "training.dflash_block_size=16",
+        ],
+    )
+    with pytest.raises(ValueError, match="dflash_block_size"):
+        parse_config()
+
+
+def test_validate_only_reports_sources_and_avoids_snapshot_and_ray(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    out_dir = tmp_path / "preflight_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "torchspec.train_entry",
+            "--config",
+            "configs/sglang_qwen3_8b_dspark.yaml",
+            "--validate-only",
+            "--json",
+            f"output_dir={out_dir}",
+            "training.learning_rate=2.5e-4",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        parse_config()
+
+    assert exc_info.value.code == 0
+    assert not (out_dir / "config.yaml").exists()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["algorithm"] == "DSpark"
+    assert payload["checkpoint"]["mode"] == "scratch"
+    assert payload["checkpoint"]["restores_optimizer"] is False
+
+    entries = {item["key"]: item for item in payload["entries"]}
+    assert entries["training.learning_rate"]["value"] == 2.5e-4
+    assert entries["training.learning_rate"]["source"] == "cli"
+    assert entries["training.dflash_block_size"]["value"] == 7
+    assert (
+        entries["training.dflash_block_size"]["source"]
+        == "yaml:configs/sglang_qwen3_8b_dspark.yaml"
+    )
+    assert entries["training.placement_strategy"]["source"] == "default"
+    assert entries["inference.aux_hidden_states_layers"]["value"] == [1, 9, 17, 25, 33]
+    assert (
+        entries["inference.aux_hidden_states_layers"]["source"]
+        == "draft_config:torchspec/config/dspark_draft_config.json"
+    )
+    assert entries["training.global_batch_size"]["source"] == "derived"
+
+
+def test_validate_only_cli_runs_on_cpu_without_ray_init_or_mooncake(tmp_path):
+    """Subprocess check: --validate-only succeeds without importing mooncake or initializing Ray."""
+    out_dir = tmp_path / "out"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT)
+    probe = (
+        "import builtins, sys\n"
+        "orig_import = builtins.__import__\n"
+        "def guarded(name, *a, **kw):\n"
+        "    if name == 'mooncake' or name.startswith('mooncake.'):\n"
+        "        raise ImportError('mooncake blocked in CPU preflight test')\n"
+        "    return orig_import(name, *a, **kw)\n"
+        "builtins.__import__ = guarded\n"
+        "import ray\n"
+        "def forbid_ray_init(*a, **kw):\n"
+        "    raise AssertionError('ray.init must not run during --validate-only')\n"
+        "ray.init = forbid_ray_init\n"
+        "sys.argv = [\n"
+        "    'torchspec.train_entry',\n"
+        "    '--config', 'configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml',\n"
+        "    '--validate-only',\n"
+        f"    'output_dir={out_dir}',\n"
+        "]\n"
+        "from torchspec.train_entry import parse_config\n"
+        "parse_config()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Preflight validation PASSED." in proc.stdout
+    assert not (out_dir / "config.yaml").exists()
+
+
+# ---------------------------------------------------------------------------
+# Unresolved `???` placeholders & positive controls for existing recipes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("recipe", sorted(_PLACEHOLDER_RECIPE_OVERRIDES))
+def test_placeholder_recipes_fail_until_missing_keys_are_supplied(monkeypatch, recipe):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="Unresolved placeholder config key"):
+        resolve_and_validate_config(config_path=recipe)
+
+
+@pytest.mark.parametrize("recipe", _training_recipes())
+def test_existing_training_recipes_pass_preflight(monkeypatch, recipe):
+    """Positive controls across all runnable training recipes in configs/."""
+    monkeypatch.chdir(ROOT)
+    cli_args = _PLACEHOLDER_RECIPE_OVERRIDES.get(recipe)
+    _, flat_args, report = resolve_and_validate_config(config_path=recipe, cli_args=cli_args)
+    assert report.algorithm in {"Eagle3", "AnchoredEagle3", "DFlash", "DFlash2", "DSpark"}
+    assert report.checkpoint.mode == "scratch"
+    assert flat_args.global_batch_size > 0
+    assert "Preflight validation PASSED." in report.format_text()
+
+
+# ---------------------------------------------------------------------------
+# First-step health telemetry formatting
+# ---------------------------------------------------------------------------
+
+
+def test_write_training_metrics_includes_grad_norm_tokens_and_anchors():
+    with (
+        mock.patch("torchspec.controller.loop.logger.info") as mock_log,
+        mock.patch("torchspec.controller.loop.get_tb_writer", return_value=None),
+    ):
+        loop._write_training_metrics(
+            {
+                "train/avg_loss": 2.5,
+                "train/grad_norm": 0.75,
+                "train/supervised_tokens": 128.0,
+                "train/supervised_anchors": 32.0,
+            },
+            train_step=1,
+            inference_step=1,
+        )
+
+    mock_log.assert_called_once_with(
+        "TRAIN_STEP step=1 loss=2.500000 grad_norm=0.750000 supervised_tokens=128 anchors=32"
+    )
+
+
+def test_preflight_module_cli_exit_codes(monkeypatch, capsys):
+    from torchspec.config.preflight import main as preflight_main
+
+    monkeypatch.chdir(ROOT)
+    assert preflight_main(["--config", "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml"]) == 0
+    assert "Preflight validation PASSED." in capsys.readouterr().out
+
+    assert (
+        preflight_main(
+            [
+                "--config",
+                "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+                "training.dspark_ce_loss_alpha=0",
+                "training.dspark_l1_loss_alpha=0",
+                "training.dspark_confidence_head_alpha=0",
+            ]
+        )
+        == 1
+    )
+    assert "Preflight validation FAILED:" in capsys.readouterr().err
