@@ -42,6 +42,7 @@ from pathlib import Path
 import torch
 
 from torchspec.config import load_config
+from torchspec.models.dflash import _create_dflash_mask_mod
 from torchspec.models.draft.auto import AutoDraftModelConfig, AutoEagle3DraftModel
 from torchspec.models.draft.dflash import DFlashConfig
 from torchspec.models.draft.dspark import (
@@ -67,11 +68,13 @@ def _make_dspark_config(
     enable_confidence_head=True,
     confidence_head_with_markov=True,
     fc_norm=False,
+    num_hidden_layers=1,
+    **attention_config,
 ):
     return DSparkConfig(
         hidden_size=H,
         intermediate_size=256,
-        num_hidden_layers=1,
+        num_hidden_layers=num_hidden_layers,
         num_attention_heads=4,
         num_key_value_heads=2,
         vocab_size=V,
@@ -87,6 +90,7 @@ def _make_dspark_config(
         enable_confidence_head=enable_confidence_head,
         confidence_head_with_markov=confidence_head_with_markov,
         fc_norm=fc_norm,
+        **attention_config,
     )
 
 
@@ -190,6 +194,45 @@ class TestDSparkConfig(unittest.TestCase):
         m = DSparkDraftModel(cfg)
         self.assertIsNone(m.markov_head)
         self.assertIsNone(m.confidence_head)
+
+
+class TestDSparkAttentionMask(unittest.TestCase):
+    def test_mixed_attention_schedule_controls_each_layer_mask(self):
+        model = _make_dspark_model(
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            sliding_window=3,
+        )
+        for layer_id, visible_positions in enumerate(([3, 4, 5], list(range(8)))):
+            with self.subTest(layer_id=layer_id):
+                mask = _create_dflash_mask_mod(
+                    anchor_positions=torch.tensor([[4]]),
+                    block_keep_mask=torch.tensor([[True]]),
+                    ctx_len=4,
+                    block_size=model.block_size,
+                    **model._block_mask_options_for_layer(layer_id),
+                )
+                self.assertEqual(
+                    [kv_idx for kv_idx in range(8) if mask(0, 0, 1, kv_idx)],
+                    visible_positions,
+                )
+
+    def test_explicit_noncausal_sliding_attention_retains_window(self):
+        model = _make_dspark_model(
+            layer_types=["sliding_attention"], sliding_window=2048, is_causal=False
+        )
+        self.assertEqual(
+            model._block_mask_options_for_layer(0),
+            {"is_causal": False, "sliding_window": 2048},
+        )
+
+    def test_legacy_config_keeps_bidirectional_full_context(self):
+        model = _make_dspark_model(num_hidden_layers=2)
+        for layer_id in range(2):
+            with self.subTest(layer_id=layer_id):
+                options = model._block_mask_options_for_layer(layer_id)
+                self.assertFalse(options.get("is_causal", False))
+                self.assertIsNone(options.get("sliding_window"))
 
 
 class TestDSparkForward(unittest.TestCase):

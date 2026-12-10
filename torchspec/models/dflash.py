@@ -136,6 +136,7 @@ class DFlashModel(nn.Module):
             raise ValueError(f"dflash_dpace_alpha must be in [0, 1], got {dpace_alpha}")
 
         self.draft_model = draft_model
+        self.layer_block_mask_options: list[dict] | None = None
         self.block_size = block_size
         self.num_anchors = num_anchors
         self.loss_objective = loss_objective
@@ -206,8 +207,48 @@ class DFlashModel(nn.Module):
 
         return self.draft_model.embed_tokens(noise_ids)
 
+    def _configure_layer_block_masks(self, model_name: str) -> None:
+        config = self.draft_model.config
+        layer_types = list(getattr(config, "layer_types", []) or [])
+        if layer_types and len(layer_types) != config.num_hidden_layers:
+            raise ValueError(
+                f"{model_name} layer_types must contain one entry per draft layer, got "
+                f"{len(layer_types)} for {config.num_hidden_layers} layers"
+            )
+        attention_types = set(layer_types or ["full_attention"])
+        if not attention_types <= {"full_attention", "sliding_attention"}:
+            raise ValueError(f"Unsupported {model_name} layer types: {sorted(attention_types)}")
+
+        explicit_causality = getattr(config, "is_causal", None)
+        configured_window = getattr(config, "sliding_window", None)
+        if "sliding_attention" in attention_types:
+            if configured_window is None:
+                raise ValueError(
+                    f"{model_name} sliding_attention layers require an explicit positive "
+                    "sliding_window"
+                )
+            configured_window = int(configured_window)
+            if configured_window < 1:
+                raise ValueError(f"sliding_window must be positive, got {configured_window}")
+
+        self.layer_block_mask_options = []
+        for layer_type in layer_types or ["full_attention"] * config.num_hidden_layers:
+            uses_sliding_window = layer_type == "sliding_attention"
+            self.layer_block_mask_options.append(
+                {
+                    "is_causal": (
+                        uses_sliding_window
+                        if explicit_causality is None
+                        else bool(explicit_causality)
+                    ),
+                    "sliding_window": configured_window if uses_sliding_window else None,
+                }
+            )
+
     def _block_mask_options(self) -> dict:
-        return {}
+        if self.layer_block_mask_options is None:
+            return {}
+        return self.layer_block_mask_options[0]
 
     def _block_mask_options_for_layer(self, layer_id: int) -> dict:
         """Return the attention-mask options for one draft layer.
@@ -217,7 +258,8 @@ class DFlashModel(nn.Module):
         per-layer attention schedules without changing the public training
         wrapper API.
         """
-        del layer_id
+        if self.layer_block_mask_options is not None:
+            return self.layer_block_mask_options[layer_id]
         return self._block_mask_options()
 
     def _compute_logits(
