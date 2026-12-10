@@ -38,7 +38,7 @@ REFERENCE_MODELS: dict[str, str] = {
     "phi4-mini": "microsoft/Phi-4-mini-instruct",
     "qwen3-thinking": "Qwen/Qwen3-8B",
     "qwen3-instruct": "Qwen/Qwen3-8B",
-    "qwen3-next-thinking": "Qwen/Qwen3-8B",
+    "qwen3-next-thinking": "Qwen/Qwen3-Next-80B-A3B-Thinking",
     "kimi-k2-thinking": "moonshotai/Kimi-K2.5",
     "kimi-k2-instruct": "moonshotai/Kimi-K2.5",
     "kimi-k25-vlm": "moonshotai/Kimi-K2.5",

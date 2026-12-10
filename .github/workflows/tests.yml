@@ -134,12 +134,12 @@ jobs:
           uv pip install --system -e ".[dev]" pytest-html
 
       - name: Run CPU-safe test suite
-        # This is a CPU smoke tier; the following require a GPU/CUDA stack and
-        # are covered by the GPU tier instead:
+        # Keep backend import stubs in dedicated CPU invocations below.
         #
         #   Import-time pollution:
         #     test_placement_group   - stubs sys.modules["ray"] at import,
         #                              poisoning the process; run separately below.
+        #   Mooncake connector logic uses dependency stubs in its own process.
         #   Backends not installed here:
         #     test_vllm_engine, test_sgl_engine_factory
         #   Import torchspec.inference.engine -> mooncake store.so, which needs
@@ -153,6 +153,8 @@ jobs:
           pytest tests/ -q -p no:cacheprovider \
             --ignore=tests/tokenizer_contract \
             --ignore=tests/test_placement_group.py \
+            --ignore=tests/test_mooncake_async_publish.py \
+            --ignore=tests/test_mooncake_connector_finished.py \
             --ignore=tests/test_vllm_engine.py \
             --ignore=tests/test_sgl_engine_factory.py \
             --ignore=tests/test_connector_slot_mapping.py \
@@ -181,6 +183,14 @@ jobs:
           pytest tests/test_placement_group.py -q -p no:cacheprovider \
             --junit-xml=junit-isolated.xml \
             --html=report-isolated.html --self-contained-html
+
+      - name: Run Mooncake connector unit tests on CPU
+        if: always()
+        run: |
+          python -m pytest -q -p no:cacheprovider -p tests.mooncake_cpu_stubs \
+            tests/test_mooncake_async_publish.py tests/test_mooncake_connector_finished.py \
+            --junit-xml=junit-mooncake.xml \
+            --html=report-mooncake.html --self-contained-html
 
       - name: Upload HTML + JUnit reports
         if: always()
