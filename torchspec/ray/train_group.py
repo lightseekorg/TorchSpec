@@ -239,6 +239,10 @@ class RayTrainGroup:
         """Fire-and-forget disk save — returns refs the caller can optionally await."""
         return [actor.save_eval_cache.remote(cache_dir) for actor in self._actor_handlers]
 
+    def clear_eval_cache(self):
+        """Clear CPU-cached eval batches on every actor."""
+        return ray.get([actor.clear_eval_cache.remote() for actor in self._actor_handlers])
+
     def load_eval_cache(self, cache_dir: str):
         """Load eval batches from disk on every actor. Returns list of counts (0 = miss)."""
         return ray.get([actor.load_eval_cache.remote(cache_dir) for actor in self._actor_handlers])

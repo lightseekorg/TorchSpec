@@ -349,20 +349,20 @@ class Trainer(abc.ABC):
             fut.result()
             self._eval_cache_save_future = None
 
+    def clear_eval_cache(self) -> None:
+        self._wait_for_eval_cache_save()
+        self._eval_cache = []
+
     def load_eval_cache(self, cache_dir: str) -> int:
         # Safe guard to wait for eval cache save to complete.
         self._wait_for_eval_cache_save()
-        path = os.path.join(cache_dir, f"eval_rank_{self.cache_rank}.pt")
-        if not os.path.exists(path):
+        from torchspec.controller.eval import load_eval_cache_file
+
+        loaded = load_eval_cache_file(cache_dir, self.cache_rank, dp_rank=self.dp_rank)
+        if loaded is None:
+            self._eval_cache = []
             return 0
-        try:
-            self._eval_cache = torch.load(path, weights_only=False, mmap=True)
-        except Exception as e:
-            logger.warning(f"[Rank {self.dp_rank}] Corrupt eval cache at {path}, ignoring: {e}")
-            return 0
-        logger.info(
-            f"[Rank {self.dp_rank}] Loaded {len(self._eval_cache)} eval batches from {path}"
-        )
+        self._eval_cache = loaded
         return len(self._eval_cache)
 
     # ------------------------------------------------------------------
