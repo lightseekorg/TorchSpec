@@ -20,9 +20,9 @@
 
 """DSpark training model: DFlash training wrapper + Markov / L1 / confidence losses.
 
-Reuses :class:`DFlashModel`'s anchor sampling, block-causal FlexAttention mask,
-and MASK-token noise construction verbatim, then layers on the DSpark training
-objective:
+Reuses :class:`DFlashModel`'s anchor sampling, per-layer FlexAttention mask
+construction, and MASK-token noise generation, then layers on the DSpark
+training objective:
 
   - Markov-biased draft logits (teacher-forced previous token).
   - Cross-entropy against the ground-truth next tokens (hard labels).
@@ -72,6 +72,12 @@ class DSparkModel(DFlashModel):
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
+        config = self.draft_model.config
+        self._configure_layer_block_masks(
+            "DSpark",
+            full_attention_causal=bool(getattr(config, "full_attention_causal", False)),
+            sliding_attention_causal=not getattr(config, "sliding_window_non_causal", False),
+        )
 
     @property
     def uses_target_hidden_states(self) -> bool:

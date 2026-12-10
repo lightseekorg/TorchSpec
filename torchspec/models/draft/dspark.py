@@ -70,6 +70,13 @@ class DSparkConfig(DFlashConfig):
         confidence_head_with_markov: bool = True,
         **kwargs,
     ):
+        # Speculators stores the attention schedule inside its transformer config.
+        transformer_config = kwargs.get("transformer_layer_config")
+        if isinstance(transformer_config, dict):
+            for field in ("num_hidden_layers", "layer_types", "sliding_window", "is_causal"):
+                if field in transformer_config:
+                    kwargs.setdefault(field, transformer_config[field])
+
         super().__init__(**kwargs)
         self.markov_rank = markov_rank
         self.markov_head_type = markov_head_type
