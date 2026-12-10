@@ -32,7 +32,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchspec.config.preflight import validate_dflash_loss_weights
 from torchspec.models.ops.anchors import sample_anchor_positions
 from torchspec.models.ops.flex_attention import compile_friendly_create_block_mask
 
@@ -145,6 +144,8 @@ class DFlashModel(nn.Module):
         self.loss_decay_gamma = loss_decay_gamma
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
+        from torchspec.config.preflight import validate_dflash_loss_weights
+
         validate_dflash_loss_weights(
             self.ce_loss_alpha,
             self.l1_loss_alpha,

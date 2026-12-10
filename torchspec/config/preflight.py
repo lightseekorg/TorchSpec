@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf.errors import InterpolationToMissingValueError, MissingMandatoryValue
 
 from torchspec.config.train_config import (
     Config,
@@ -184,25 +185,151 @@ def _format_value(value: Any) -> str:
     return str(plain)
 
 
-def _walk_leaf_keys(node: Any, prefix: str = "") -> tuple[set[str], set[str]]:
-    """Return ``(present_leaf_keys, missing_leaf_keys)`` in an OmegaConf tree."""
+def _walk_node(
+    node: Any,
+    prefix: str,
+    *,
+    present: set[str],
+    replaced: set[str],
+    missing: set[str],
+    resolve_interpolations: bool = False,
+) -> None:
+    """Traverse dicts and lists in an OmegaConf tree without eager cross-layer resolution."""
+    if OmegaConf.is_dict(node):
+        for key in node.keys():
+            full = f"{prefix}.{key}" if prefix else str(key)
+            if not resolve_interpolations and OmegaConf.is_interpolation(node, key):
+                present.add(full)
+                replaced.add(full)
+                continue
+            if OmegaConf.is_missing(node, key):
+                missing.add(full)
+                continue
+            if OmegaConf.is_interpolation(node, key):
+                try:
+                    val = node[key]
+                except (MissingMandatoryValue, InterpolationToMissingValueError):
+                    missing.add(full)
+                    continue
+                present.add(full)
+                if OmegaConf.is_dict(val) or OmegaConf.is_list(val):
+                    if OmegaConf.is_list(val):
+                        replaced.add(full)
+                    _walk_node(
+                        val,
+                        full,
+                        present=present,
+                        replaced=replaced,
+                        missing=missing,
+                        resolve_interpolations=resolve_interpolations,
+                    )
+                else:
+                    replaced.add(full)
+                continue
+            val = node[key]
+            if OmegaConf.is_dict(val):
+                if len(val) > 0:
+                    _walk_node(
+                        val,
+                        full,
+                        present=present,
+                        replaced=replaced,
+                        missing=missing,
+                        resolve_interpolations=resolve_interpolations,
+                    )
+                else:
+                    present.add(full)
+            elif OmegaConf.is_list(val):
+                present.add(full)
+                replaced.add(full)
+                _walk_node(
+                    val,
+                    full,
+                    present=present,
+                    replaced=replaced,
+                    missing=missing,
+                    resolve_interpolations=resolve_interpolations,
+                )
+            else:
+                present.add(full)
+                replaced.add(full)
+    elif OmegaConf.is_list(node):
+        for idx in range(len(node)):
+            full = f"{prefix}[{idx}]"
+            if not resolve_interpolations and OmegaConf.is_interpolation(node, idx):
+                present.add(full)
+                replaced.add(full)
+                continue
+            if OmegaConf.is_missing(node, idx):
+                missing.add(full)
+                continue
+            if OmegaConf.is_interpolation(node, idx):
+                try:
+                    val = node[idx]
+                except (MissingMandatoryValue, InterpolationToMissingValueError):
+                    missing.add(full)
+                    continue
+                present.add(full)
+                if OmegaConf.is_dict(val) or OmegaConf.is_list(val):
+                    if OmegaConf.is_list(val):
+                        replaced.add(full)
+                    _walk_node(
+                        val,
+                        full,
+                        present=present,
+                        replaced=replaced,
+                        missing=missing,
+                        resolve_interpolations=resolve_interpolations,
+                    )
+                else:
+                    replaced.add(full)
+                continue
+            val = node[idx]
+            if OmegaConf.is_dict(val) or OmegaConf.is_list(val):
+                if OmegaConf.is_list(val):
+                    replaced.add(full)
+                _walk_node(
+                    val,
+                    full,
+                    present=present,
+                    replaced=replaced,
+                    missing=missing,
+                    resolve_interpolations=resolve_interpolations,
+                )
+            else:
+                present.add(full)
+                replaced.add(full)
+
+
+def _walk_leaf_keys(
+    node: Any,
+    prefix: str = "",
+    *,
+    resolve_interpolations: bool = False,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(present_keys, replaced_subtrees, missing_keys)`` in an OmegaConf tree."""
     present: set[str] = set()
+    replaced: set[str] = set()
     missing: set[str] = set()
-    if not OmegaConf.is_dict(node):
-        return present, missing
-    for key in node.keys():
-        full = f"{prefix}.{key}" if prefix else str(key)
-        if OmegaConf.is_missing(node, key):
-            missing.add(full)
-            continue
-        val = node[key]
-        if OmegaConf.is_dict(val) and len(val) > 0:
-            sub_present, sub_missing = _walk_leaf_keys(val, full)
-            present |= sub_present
-            missing |= sub_missing
-        else:
-            present.add(full)
-    return present, missing
+    _walk_node(
+        node,
+        prefix,
+        present=present,
+        replaced=replaced,
+        missing=missing,
+        resolve_interpolations=resolve_interpolations,
+    )
+    return present, replaced, missing
+
+
+def _clear_overridden(unresolved: set[str], replaced_keys: set[str]) -> set[str]:
+    """Drop placeholders superseded directly or via a replaced parent container."""
+    return {
+        key
+        for key in unresolved
+        if key not in replaced_keys
+        and not any(key.startswith(f"{p}.") or key.startswith(f"{p}[") for p in replaced_keys)
+    }
 
 
 def _find_unresolved_placeholders(
@@ -217,27 +344,24 @@ def _find_unresolved_placeholders(
     ``OmegaConf.merge(schema, file_config)`` silently keeps concrete dataclass
     defaults (such as ``""`` or ``None``) when a YAML file writes ``???`` over
     a typed schema field. Checking the raw layers catches those forgotten
-    placeholders before launch.
+    placeholders before launch while traversing both dicts and lists.
     """
     unresolved: set[str] = set()
     if base_config is not None:
-        base_present, base_missing = _walk_leaf_keys(base_config)
-        unresolved |= base_missing
-        unresolved -= base_present
+        _, base_replaced, base_missing = _walk_leaf_keys(base_config, resolve_interpolations=False)
+        unresolved = _clear_overridden(unresolved, base_replaced) | base_missing
 
     if config_path is not None:
         file_config = OmegaConf.load(config_path)
-        file_present, file_missing = _walk_leaf_keys(file_config)
-        unresolved -= file_present
-        unresolved |= file_missing
+        _, file_replaced, file_missing = _walk_leaf_keys(file_config, resolve_interpolations=False)
+        unresolved = _clear_overridden(unresolved, file_replaced) | file_missing
 
     if cli_args:
         cli_config = OmegaConf.from_dotlist(cli_args)
-        cli_present, cli_missing = _walk_leaf_keys(cli_config)
-        unresolved -= cli_present
-        unresolved |= cli_missing
+        _, cli_replaced, cli_missing = _walk_leaf_keys(cli_config, resolve_interpolations=False)
+        unresolved = _clear_overridden(unresolved, cli_replaced) | cli_missing
 
-    _, merged_missing = _walk_leaf_keys(merged_config)
+    _, _, merged_missing = _walk_leaf_keys(merged_config, resolve_interpolations=True)
     unresolved |= merged_missing
     return sorted(unresolved)
 
@@ -251,25 +375,25 @@ def collect_config_sources(
     """Record the highest-priority provenance source for each dotted config key."""
     sources: dict[str, str] = {}
 
-    schema_present, _ = _walk_leaf_keys(OmegaConf.structured(Config))
+    schema_present, _, _ = _walk_leaf_keys(OmegaConf.structured(Config))
     for key in schema_present:
         sources[key] = "default"
 
     if base_config is not None:
-        base_present, _ = _walk_leaf_keys(base_config)
+        base_present, _, _ = _walk_leaf_keys(base_config)
         for key in base_present:
             sources[key] = "base_config"
 
     if config_path is not None:
         file_config = OmegaConf.load(config_path)
-        file_present, _ = _walk_leaf_keys(file_config)
+        file_present, _, _ = _walk_leaf_keys(file_config)
         yaml_label = f"yaml:{config_path}"
         for key in file_present:
             sources[key] = yaml_label
 
     if cli_args:
         cli_config = OmegaConf.from_dotlist(cli_args)
-        cli_present, _ = _walk_leaf_keys(cli_config)
+        cli_present, _, _ = _walk_leaf_keys(cli_config)
         for key in cli_present:
             sources[key] = "cli"
 

@@ -601,13 +601,30 @@ class Eagle3Trainer(Trainer):
             cumulative *= acc
             simulated_acc_len_value += cumulative
 
+        sp_replication = 1
+        if (
+            getattr(self.args, "attention_backend", None) == "usp"
+            and int(getattr(self.args, "eagle3_num_anchors", 0)) == 0
+        ):
+            eagle3 = getattr(self, "eagle3", None)
+            usp_sp_group = getattr(eagle3, "_usp_sp_group", None)
+            if usp_sp_group is not None and dist.is_initialized():
+                sp_replication = max(int(dist.get_world_size(usp_sp_group)), 1)
+            elif eagle3 is None:
+                sp_size = getattr(self.args, "sp_size", None)
+                if sp_size is None:
+                    sp_size = int(getattr(self.args, "sp_ulysses_size", 1)) * int(
+                        getattr(self.args, "sp_ring_size", 1)
+                    )
+                sp_replication = max(int(sp_size), 1)
+
         metrics = {
             "train/avg_loss": weighted_avg_loss_value,
             "train/avg_acc": avg_acc_scalar,
             "train/avg_alpha": avg_alpha_scalar,
             "train/simulated_acc_len": simulated_acc_len_value,
             "train/grad_norm": grad_norm_scalar,
-            "train/supervised_tokens": float(sum(acc_counts_values)),
+            "train/supervised_tokens": float(sum(acc_counts_values)) / sp_replication,
             "train/global_step": metric_step,
             "train/lr": learning_rate,
             "train/step": metric_step,

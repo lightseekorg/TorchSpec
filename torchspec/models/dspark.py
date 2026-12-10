@@ -43,7 +43,6 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from torchspec.config.preflight import validate_dspark_loss_weights
 from torchspec.models.dflash import DFlashModel
 
 
@@ -73,6 +72,8 @@ class DSparkModel(DFlashModel):
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
+        from torchspec.config.preflight import validate_dspark_loss_weights
+
         validate_dspark_loss_weights(
             self.ce_loss_alpha,
             self.l1_loss_alpha,

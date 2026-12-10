@@ -639,3 +639,230 @@ def test_preflight_module_cli_exit_codes(monkeypatch, capsys):
         == 1
     )
     assert "Preflight validation FAILED:" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up regressions (interpolations, nested list ???, no CUDA init, USP counts)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_layer_cli_interpolation_resolves_without_error(monkeypatch):
+    """CLI interpolations referencing YAML/default keys must not fail before merge."""
+    monkeypatch.chdir(ROOT)
+    config, flat_args, report = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=["training.min_lr=${training.learning_rate}"],
+    )
+    assert config.training.min_lr == pytest.approx(config.training.learning_rate)
+    assert flat_args.min_lr == pytest.approx(flat_args.learning_rate)
+    assert report.sources["training.min_lr"] == "cli"
+
+    # An interpolation targeting an unresolved placeholder still raises a clean preflight error.
+    with pytest.raises(ValueError, match=r"Unresolved placeholder config key\(s\).*learning_rate"):
+        resolve_and_validate_config(
+            config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            cli_args=[
+                "training.learning_rate=???",
+                "training.min_lr=${training.learning_rate}",
+            ],
+        )
+
+
+def test_nested_list_and_selector_dict_placeholders_are_rejected_and_overridable(
+    tmp_path, monkeypatch
+):
+    """Unresolved `???` inside list-of-dict or list-of-scalar fields must fail preflight."""
+    monkeypatch.chdir(ROOT)
+    cfg_path = tmp_path / "custom_selector_missing.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "model:",
+                "  target_model_path: Qwen/Qwen3-8B",
+                "dataset:",
+                "  train_data_path: examples/data/sample_conversations.jsonl",
+                "training:",
+                "  placement_strategy: custom",
+                "  training_node_selectors:",
+                '    - "torchspec/node": ???',
+                "inference:",
+                "  inference_node_ips:",
+                "    - 10.0.0.1",
+                "    - ???",
+                "output_dir: ''",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"training_node_selectors\[0\]\.torchspec/node") as exc:
+        resolve_and_validate_config(config_path=str(cfg_path))
+    assert "inference.inference_node_ips[1]" in str(exc.value)
+
+    # Replacing the placeholder lists via CLI overrides clears those nested placeholders.
+    _, flat_args, report = resolve_and_validate_config(
+        config_path=str(cfg_path),
+        cli_args=[
+            'training.training_node_selectors=[{"torchspec/node":"trainer-0"}]',
+            "inference.inference_node_ips=[10.0.0.1,10.0.0.2]",
+        ],
+    )
+    assert list(flat_args.inference_node_ips) == ["10.0.0.1", "10.0.0.2"]
+    assert report.sources["training.training_node_selectors"] == "cli"
+
+
+@pytest.mark.parametrize(
+    "config_rel",
+    [
+        "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        "configs/ci/vllm_qwen3_8_27b_eagle3_2gpu_smoke.yaml",
+    ],
+)
+def test_validate_only_does_not_initialize_cuda_when_gpus_are_visible(tmp_path, config_rel):
+    """Subprocess check: --validate-only must never touch CUDA init even on GPU hosts."""
+    out_dir = tmp_path / "out"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT)
+    probe = (
+        "import runpy, sys, torch\n"
+        "def forbid_cuda(*a, **kw):\n"
+        "    raise AssertionError('CUDA initialization is forbidden during --validate-only')\n"
+        "torch.cuda.is_available = lambda: True\n"
+        "torch.cuda._lazy_init = forbid_cuda\n"
+        "torch.cuda.init = forbid_cuda\n"
+        "torch.cuda.get_device_capability = forbid_cuda\n"
+        "torch.cuda.current_device = forbid_cuda\n"
+        "sys.argv = [\n"
+        "    'torchspec.train_entry',\n"
+        f"    '--config', {config_rel!r},\n"
+        "    '--validate-only',\n"
+        f"    'output_dir={out_dir}',\n"
+        "]\n"
+        "try:\n"
+        "    runpy.run_module('torchspec.train_entry', run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    if exc.code != 0:\n"
+        "        raise SystemExit(exc.code)\n"
+        "import torchspec.models.draft.llama3_eagle\n"
+        "raise SystemExit(0)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Preflight validation PASSED." in proc.stdout
+    assert not (out_dir / "config.yaml").exists()
+
+
+def test_eagle3_supervised_tokens_removes_usp_sp_replication():
+    """Dense Eagle3 under USP must not multiply supervised_tokens by sp_size."""
+    import types
+
+    mooncake = types.ModuleType("mooncake")
+    mooncake.__path__ = []
+    mooncake_store = types.ModuleType("mooncake.store")
+    mooncake_store.MooncakeDistributedStore = type("MooncakeDistributedStore", (), {})
+    mooncake_store.ReplicateConfig = type("ReplicateConfig", (), {})
+    missing = object()
+    previous = {name: sys.modules.get(name, missing) for name in ("mooncake", "mooncake.store")}
+    sys.modules.update({"mooncake": mooncake, "mooncake.store": mooncake_store})
+    try:
+        from torchspec.training.eagle3_trainer import Eagle3Trainer
+
+        def _build(args):
+            trainer = object.__new__(Eagle3Trainer)
+            trainer.args = args
+            trainer._ploss_weights = (1.0, 1.0)
+            trainer._ploss_weight_sum = 2.0
+            return trainer
+
+        # Metric values layout: [vloss(2), correct(2), counts(2), alpha(2), grad_norm(1)]
+        # Under 4-way SP, global SUM over world ranks produces 4x the true counts (400, 320).
+        values = [1.0, 2.0, 200.0, 160.0, 400.0, 320.0, 200.0, 160.0, 0.5]
+        with mock.patch("torchspec.training.eagle3_trainer.dist.get_rank", return_value=0):
+            usp_dense = _build(
+                SimpleNamespace(
+                    attention_backend="usp",
+                    sp_size=4,
+                    eagle3_num_anchors=0,
+                )
+            )
+            usp_metrics = usp_dense._build_train_metrics(
+                values, num_depths=2, metric_step=1, learning_rate=1e-4
+            )
+            assert usp_metrics["train/supervised_tokens"] == pytest.approx((400.0 + 320.0) / 4.0)
+            assert usp_metrics["train/acc_0"] == pytest.approx(0.5)
+
+            # Live USP SP group world size takes precedence over args fallback.
+            usp_with_group = _build(
+                SimpleNamespace(
+                    attention_backend="usp",
+                    sp_size=4,
+                    eagle3_num_anchors=0,
+                )
+            )
+            usp_with_group.eagle3 = SimpleNamespace(_usp_sp_group=object())
+            with (
+                mock.patch(
+                    "torchspec.training.eagle3_trainer.dist.is_initialized", return_value=True
+                ),
+                mock.patch("torchspec.training.eagle3_trainer.dist.get_world_size", return_value=2),
+            ):
+                grouped_metrics = usp_with_group._build_train_metrics(
+                    values, num_depths=2, metric_step=1, learning_rate=1e-4
+                )
+            assert grouped_metrics["train/supervised_tokens"] == pytest.approx(
+                (400.0 + 320.0) / 2.0
+            )
+
+            # When eagle3._usp_sp_group is None (no SP all_reduce in forward), keep unscaled.
+            usp_no_group = _build(
+                SimpleNamespace(
+                    attention_backend="usp",
+                    sp_size=4,
+                    eagle3_num_anchors=0,
+                )
+            )
+            usp_no_group.eagle3 = SimpleNamespace(_usp_sp_group=None)
+            unreduced_metrics = usp_no_group._build_train_metrics(
+                values, num_depths=2, metric_step=1, learning_rate=1e-4
+            )
+            assert unreduced_metrics["train/supervised_tokens"] == pytest.approx(720.0)
+
+            # Non-USP dense Eagle3 keeps unscaled count.
+            sdpa_dense = _build(
+                SimpleNamespace(
+                    attention_backend="sdpa",
+                    sp_size=1,
+                    eagle3_num_anchors=0,
+                )
+            )
+            sdpa_metrics = sdpa_dense._build_train_metrics(
+                values, num_depths=2, metric_step=1, learning_rate=1e-4
+            )
+            assert sdpa_metrics["train/supervised_tokens"] == pytest.approx(720.0)
+
+            # Anchored Eagle3 does not SP-reduce counts and emits supervised_anchors.
+            anchored = _build(
+                SimpleNamespace(
+                    attention_backend="flex_attention",
+                    eagle3_num_anchors=64,
+                )
+            )
+            anchored_metrics = anchored._build_train_metrics(
+                values, num_depths=2, metric_step=1, learning_rate=1e-4
+            )
+            assert anchored_metrics["train/supervised_tokens"] == pytest.approx(720.0)
+            assert anchored_metrics["train/supervised_anchors"] == pytest.approx(400.0)
+    finally:
+        for name, module in previous.items():
+            if module is missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module

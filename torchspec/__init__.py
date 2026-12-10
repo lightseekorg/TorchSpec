@@ -20,26 +20,31 @@
 
 """TorchSpec - Torch native spec decode training framework."""
 
-from torchspec.models import Eagle3Model
-from torchspec.models.dflash import DFlashModel
-from torchspec.models.dflash2 import DFlash2Model
-from torchspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
-from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
-from torchspec.models.draft.dflash2 import DFlash2Config, DFlash2DraftModel
-from torchspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
-from torchspec.models.dspark import DSparkModel
+from importlib import import_module
 
-__all__ = [
-    "Eagle3Model",
-    "DFlashModel",
-    "DFlashConfig",
-    "DFlashDraftModel",
-    "DFlash2Model",
-    "DFlash2Config",
-    "DFlash2DraftModel",
-    "DSparkModel",
-    "DSparkConfig",
-    "DSparkDraftModel",
-    "AutoDraftModelConfig",
-    "AutoEagle3DraftModel",
-]
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "Eagle3Model": ("torchspec.models", "Eagle3Model"),
+    "DFlashModel": ("torchspec.models.dflash", "DFlashModel"),
+    "DFlashConfig": ("torchspec.models.draft.dflash", "DFlashConfig"),
+    "DFlashDraftModel": ("torchspec.models.draft.dflash", "DFlashDraftModel"),
+    "DFlash2Model": ("torchspec.models.dflash2", "DFlash2Model"),
+    "DFlash2Config": ("torchspec.models.draft.dflash2", "DFlash2Config"),
+    "DFlash2DraftModel": ("torchspec.models.draft.dflash2", "DFlash2DraftModel"),
+    "DSparkModel": ("torchspec.models.dspark", "DSparkModel"),
+    "DSparkConfig": ("torchspec.models.draft.dspark", "DSparkConfig"),
+    "DSparkDraftModel": ("torchspec.models.draft.dspark", "DSparkDraftModel"),
+    "AutoDraftModelConfig": ("torchspec.models.draft", "AutoDraftModelConfig"),
+    "AutoEagle3DraftModel": ("torchspec.models.draft", "AutoEagle3DraftModel"),
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        value = getattr(import_module(module_name), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = list(_LAZY_EXPORTS)
