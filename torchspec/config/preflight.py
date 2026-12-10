@@ -605,6 +605,38 @@ def _extract_num_hidden_layers(config_obj: Any) -> int | None:
     return int(raw) if raw is not None else None
 
 
+def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config: Any) -> bool:
+    """Return whether ``target_num_hidden_layers`` was explicitly declared on the draft config.
+
+    ``DFlashConfig.__init__`` defaults an omitted ``target_num_hidden_layers`` to ``36``,
+    whereas ``DFlashDraftModel.__init__`` ignores that default whenever explicit
+    ``target_layer_ids`` are supplied. Inspecting the source JSON distinguishes an
+    omitted default from an explicit ``target_num_hidden_layers: 36`` without adding
+    non-schema attributes to ``PretrainedConfig``.
+    """
+    from torchspec.models.draft.dflash2 import DFlash2Config
+
+    if isinstance(draft_model_config, DFlash2Config):
+        return True
+    if getattr(draft_model_config, "target_num_hidden_layers", None) is None:
+        return False
+
+    draft_config_path = getattr(args, "draft_model_config", None)
+    if draft_config_path and isinstance(draft_config_path, str):
+        path = Path(draft_config_path).expanduser()
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return (
+                        "target_num_hidden_layers" in raw
+                        and raw["target_num_hidden_layers"] is not None
+                    )
+            except Exception:
+                pass
+    return True
+
+
 def _resolve_target_num_hidden_layers(
     args: argparse.Namespace, *, local_files_only: bool = True
 ) -> int | None:
@@ -781,11 +813,19 @@ def validate_and_configure_dflash(
 
     explicit_ids = getattr(draft_model_config, "target_layer_ids", None)
     raw_target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
+    depth_is_explicit = _draft_target_depth_is_explicit(args, draft_model_config)
     resolved_target_depth: int | None = None
     if explicit_ids is None and raw_target_num_hidden is None:
         # Mirror DFlashTrainer.init_model() (inherited by DSparkTrainer): resolve
         # null target_num_hidden_layers from model.target_model_path instead of
         # falling back to a hardcoded 36-layer depth.
+        resolved_target_depth = _resolve_target_num_hidden_layers(
+            args, local_files_only=not allow_remote_target_config
+        )
+    elif explicit_ids is not None and not depth_is_explicit:
+        # When explicit target_layer_ids are provided and target_num_hidden_layers
+        # was omitted (defaulted to 36 by DFlashConfig) or null, resolve the actual
+        # target depth before enforcing an upper bound.
         resolved_target_depth = _resolve_target_num_hidden_layers(
             args, local_files_only=not allow_remote_target_config
         )
@@ -795,9 +835,16 @@ def validate_and_configure_dflash(
         default_num_target_layers=draft_num_target_layers,
         target_num_hidden_layers=resolved_target_depth,
     )
-    effective_target_num_hidden = (
-        int(raw_target_num_hidden) if raw_target_num_hidden is not None else resolved_target_depth
-    )
+    if explicit_ids is not None:
+        effective_target_num_hidden = (
+            int(raw_target_num_hidden) if depth_is_explicit else resolved_target_depth
+        )
+    else:
+        effective_target_num_hidden = (
+            int(raw_target_num_hidden)
+            if raw_target_num_hidden is not None
+            else resolved_target_depth
+        )
 
     if expected_layer_ids is not None:
         if not expected_layer_ids:
@@ -813,6 +860,19 @@ def validate_and_configure_dflash(
                 raise ValueError(
                     f"{algo} target_layer_ids must be in [0, {effective_target_num_hidden}), "
                     f"got {invalid_ids}."
+                )
+        else:
+            invalid_ids = [layer_id for layer_id in expected_layer_ids if layer_id < 0]
+            if invalid_ids:
+                raise ValueError(
+                    f"{algo} target_layer_ids must be non-negative, got {invalid_ids}."
+                )
+            if warnings is not None and is_explicit_ids:
+                warnings.append(
+                    f"{algo} draft config omits target_num_hidden_layers (or sets it to null), "
+                    f"and model.target_model_path={getattr(args, 'target_model_path', None)!r} "
+                    "could not be read locally; upper-bound validation for explicit "
+                    "target_layer_ids is deferred until launch."
                 )
 
         if draft_num_target_layers != len(expected_layer_ids):
@@ -1006,7 +1066,7 @@ def _validate_dcp_load_path(
     *,
     continual_training: bool,
     ckpt_step: int | None = None,
-) -> CheckpointPlan:
+) -> tuple[CheckpointPlan, list[str]]:
     """Strictly validate an explicitly configured ``training.load_path``."""
     root_path = Path(load_path).expanduser()
     if not root_path.exists():
@@ -1074,16 +1134,60 @@ def _validate_dcp_load_path(
                 "which does not exist. Set training.continual_training=true if you intend a "
                 "weights-only warm start with a fresh optimizer instead of resuming training state."
             )
-        return CheckpointPlan(
-            mode="resume",
-            restores_optimizer=True,
-            resolved_path=str(model_dir),
-            resolved_optimizer_path=str(optimizer_dir),
-            iteration=target_step,
-            details=(
-                f"failure recovery from DCP iteration {target_step} "
-                "(restores model, optimizer, lr_scheduler, and RNG state)"
+        lr_scheduler_dir = iter_dir / "lr_scheduler"
+        rng_path = iter_dir / "rng.pt"
+        has_lr_scheduler = lr_scheduler_dir.is_dir()
+        has_rng = rng_path.is_file()
+
+        restored = ["model", "optimizer"]
+        missing_labels: list[str] = []
+        missing_paths: list[str] = []
+        if has_lr_scheduler:
+            restored.append("lr_scheduler")
+        else:
+            missing_labels.append("lr_scheduler")
+            missing_paths.append(str(lr_scheduler_dir))
+        if has_rng:
+            restored.append("RNG state")
+        else:
+            missing_labels.append("RNG state")
+            missing_paths.append(str(rng_path))
+
+        if not missing_labels:
+            return (
+                CheckpointPlan(
+                    mode="resume",
+                    restores_optimizer=True,
+                    resolved_path=str(model_dir),
+                    resolved_optimizer_path=str(optimizer_dir),
+                    iteration=target_step,
+                    details=(
+                        f"failure recovery from DCP iteration {target_step} "
+                        "(restores model, optimizer, lr_scheduler, and RNG state)"
+                    ),
+                ),
+                [],
+            )
+
+        missing_desc = " and ".join(missing_labels)
+        restored_desc = ", ".join(restored)
+        return (
+            CheckpointPlan(
+                mode="resume",
+                restores_optimizer=True,
+                resolved_path=str(model_dir),
+                resolved_optimizer_path=str(optimizer_dir),
+                iteration=target_step,
+                details=(
+                    f"partial failure recovery from DCP iteration {target_step} "
+                    f"(restores {restored_desc}; missing {missing_desc} will start fresh)"
+                ),
             ),
+            [
+                f"Partial failure-recovery checkpoint at {iter_dir}: missing {missing_desc} "
+                f"({', '.join(missing_paths)}). checkpoint.load() will skip absent optional "
+                "components and start them fresh instead of restoring prior state."
+            ],
         )
 
     has_fp32_masters = optimizer_dir.is_dir() and (optimizer_dir / ".metadata").exists()
@@ -1092,16 +1196,19 @@ def _validate_dcp_load_path(
         if has_fp32_masters
         else "syncs fp32 master params from bf16 model weights (no optimizer/.metadata)"
     )
-    return CheckpointPlan(
-        mode="warm_start_continual",
-        restores_optimizer=False,
-        resolved_path=str(model_dir),
-        resolved_optimizer_path=str(optimizer_dir) if optimizer_dir.is_dir() else None,
-        iteration=target_step,
-        details=(
-            f"weights-only warm start from DCP iteration {target_step} "
-            f"(fresh optimizer, scheduler, and RNG; {master_note})"
+    return (
+        CheckpointPlan(
+            mode="warm_start_continual",
+            restores_optimizer=False,
+            resolved_path=str(model_dir),
+            resolved_optimizer_path=str(optimizer_dir) if optimizer_dir.is_dir() else None,
+            iteration=target_step,
+            details=(
+                f"weights-only warm start from DCP iteration {target_step} "
+                f"(fresh optimizer, scheduler, and RNG; {master_note})"
+            ),
         ),
+        [],
     )
 
 
@@ -1127,11 +1234,12 @@ def validate_checkpoint_config(args: argparse.Namespace) -> tuple[CheckpointPlan
         )
 
     if load_path:
-        plan = _validate_dcp_load_path(
+        plan, dcp_warnings = _validate_dcp_load_path(
             load_path,
             continual_training=continual_training,
             ckpt_step=ckpt_step,
         )
+        warnings.extend(dcp_warnings)
         if resolved_initial is not None:
             warnings.append(
                 f"Both model.initial_draft_model_path ({resolved_initial}) and "

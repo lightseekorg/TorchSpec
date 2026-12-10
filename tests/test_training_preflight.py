@@ -94,7 +94,13 @@ def _training_recipes() -> list[str]:
 
 
 def _make_dcp_checkpoint(
-    root: Path, *, step: int = 10, with_model: bool = True, with_optimizer: bool = True
+    root: Path,
+    *,
+    step: int = 10,
+    with_model: bool = True,
+    with_optimizer: bool = True,
+    with_lr_scheduler: bool = True,
+    with_rng: bool = True,
 ) -> Path:
     iter_dir = root / f"iter_{step:07d}"
     iter_dir.mkdir(parents=True, exist_ok=True)
@@ -102,6 +108,10 @@ def _make_dcp_checkpoint(
         (iter_dir / "model").mkdir(exist_ok=True)
     if with_optimizer:
         (iter_dir / "optimizer").mkdir(exist_ok=True)
+    if with_lr_scheduler:
+        (iter_dir / "lr_scheduler").mkdir(exist_ok=True)
+    if with_rng:
+        (iter_dir / "rng.pt").write_bytes(b"placeholder")
     (root / "latest_checkpointed_iteration.txt").write_text(f"{step}\n", encoding="utf-8")
     return root
 
@@ -644,6 +654,165 @@ def test_failure_recovery_requires_optimizer_state_while_warm_start_does_not(tmp
     assert resume_report.checkpoint.resolved_optimizer_path == str(
         full_dcp / "iter_0000020" / "optimizer"
     )
+    assert (
+        "restores model, optimizer, lr_scheduler, and RNG state" in resume_report.checkpoint.details
+    )
+    assert not any("Partial failure-recovery" in w for w in resume_report.warnings)
+
+
+@pytest.mark.parametrize(
+    ("with_lr_scheduler", "with_rng", "expected_missing", "expected_present"),
+    [
+        (False, True, ["lr_scheduler"], ["RNG state"]),
+        (True, False, ["RNG state"], ["lr_scheduler"]),
+        (False, False, ["lr_scheduler", "RNG state"], []),
+    ],
+)
+def test_partial_dcp_resume_warns_when_scheduler_or_rng_state_is_absent(
+    tmp_path, monkeypatch, with_lr_scheduler, with_rng, expected_missing, expected_present
+):
+    """Resume with missing lr_scheduler/ or rng.pt must report partial recovery and warn."""
+    monkeypatch.chdir(ROOT)
+    ckpt = _make_dcp_checkpoint(
+        tmp_path / "partial_dcp",
+        step=25,
+        with_model=True,
+        with_optimizer=True,
+        with_lr_scheduler=with_lr_scheduler,
+        with_rng=with_rng,
+    )
+    _, _, report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[
+            f"training.load_path={ckpt}",
+            "training.continual_training=false",
+        ],
+    )
+    assert report.checkpoint.mode == "resume"
+    assert report.checkpoint.restores_optimizer is True
+    assert report.checkpoint.details.startswith("partial failure recovery from DCP iteration 25")
+    for label in expected_missing:
+        assert "missing " in report.checkpoint.details and label in report.checkpoint.details
+        assert any("Partial failure-recovery" in w and label in w for w in report.warnings)
+    for label in expected_present:
+        assert label in report.checkpoint.details
+        assert not any(f"missing {label}" in w for w in report.warnings)
+
+
+@pytest.mark.parametrize(
+    ("recipe_rel", "draft_rel"),
+    [
+        (
+            "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            "configs/ci/qwen3_8_27b_dspark_draft.json",
+        ),
+        (
+            "configs/vllm_qwen3_8b_dflash.yaml",
+            "torchspec/config/dflash_draft_config.json",
+        ),
+    ],
+)
+def test_explicit_capture_ids_with_omitted_vs_explicit_target_depth(
+    tmp_path, monkeypatch, recipe_rel, draft_rel
+):
+    """Omitted target_num_hidden_layers must not falsely bound deeper explicit capture IDs to 36."""
+    monkeypatch.chdir(ROOT)
+    target_64 = tmp_path / "target_64l"
+    target_64.mkdir()
+    (target_64 / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 64}),
+        encoding="utf-8",
+    )
+
+    deep_ids = [3, 15, 31, 47, 59]
+    raw = json.loads((ROOT / draft_rel).read_text(encoding="utf-8"))
+    raw["target_layer_ids"] = deep_ids
+    raw.pop("target_num_hidden_layers", None)
+    omitted_path = tmp_path / f"omitted_depth_{Path(draft_rel).name}"
+    omitted_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # 1. Local 64-layer target resolves depth=64 -> valid deep IDs pass and normalize depth.
+    _, local_args, local_report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            f"model.target_model_path={target_64}",
+            f"model.draft_model_config={omitted_path}",
+            "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+        ],
+    )
+    assert local_args.draft_model_config_obj.target_num_hidden_layers == 64
+    assert list(local_args.aux_hidden_states_layers) == deep_ids
+    assert not any("upper-bound validation" in w for w in local_report.warnings)
+
+    # Out-of-range ID against resolved 64-layer target still fails fast.
+    raw_oob = dict(raw, target_layer_ids=[3, 15, 31, 47, 64])
+    oob_path = tmp_path / f"oob_depth_{Path(draft_rel).name}"
+    oob_path.write_text(json.dumps(raw_oob), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"must be in \[0, 64\), got \[64\]"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.target_model_path={target_64}",
+                f"model.draft_model_config={oob_path}",
+                "inference.aux_hidden_states_layers=[3,15,31,47,64]",
+            ],
+        )
+
+    # 2. Offline uncached Hub ID with omitted depth defers upper bound with a warning (no false 36).
+    _, offline_args, offline_report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            "model.target_model_path=example-org/nonexistent-uncached-64l-model",
+            f"model.draft_model_config={omitted_path}",
+            "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+        ],
+    )
+    assert list(offline_args.aux_hidden_states_layers) == deep_ids
+    assert any("upper-bound validation" in w for w in offline_report.warnings)
+
+    # Negative capture IDs are still rejected when target depth is deferred offline.
+    raw_neg = dict(raw, target_layer_ids=[-1, 15, 31, 47, 59])
+    neg_path = tmp_path / f"neg_depth_{Path(draft_rel).name}"
+    neg_path.write_text(json.dumps(raw_neg), encoding="utf-8")
+    with pytest.raises(ValueError, match="must be non-negative"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                "model.target_model_path=example-org/nonexistent-uncached-64l-model",
+                f"model.draft_model_config={neg_path}",
+                "inference.aux_hidden_states_layers=[-1,15,31,47,59]",
+            ],
+        )
+
+    # 3. Normal launch path (allow_remote_target_config=True) resolves remote depth via AutoConfig.
+    with mock.patch(
+        "transformers.AutoConfig.from_pretrained",
+        return_value=SimpleNamespace(num_hidden_layers=64),
+    ):
+        _, launch_args, _ = resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                "model.target_model_path=example-org/nonexistent-uncached-64l-model",
+                f"model.draft_model_config={omitted_path}",
+                "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+            ],
+            allow_remote_target_config=True,
+        )
+    assert launch_args.draft_model_config_obj.target_num_hidden_layers == 64
+
+    # 4. Explicit target_num_hidden_layers=36 in JSON still rejects IDs >= 36.
+    raw_explicit_36 = dict(raw, target_num_hidden_layers=36)
+    explicit_36_path = tmp_path / f"explicit_36_{Path(draft_rel).name}"
+    explicit_36_path.write_text(json.dumps(raw_explicit_36), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"must be in \[0, 36\), got \[47, 59\]"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.target_model_path={target_64}",
+                f"model.draft_model_config={explicit_36_path}",
+                "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+            ],
+        )
 
 
 def test_serving_initial_draft_warm_start_is_distinct_from_resume(tmp_path, monkeypatch):
