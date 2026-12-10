@@ -31,7 +31,7 @@ import ray
 import wandb
 from tqdm import tqdm
 
-from torchspec.data.parse import KimiK25Parser
+from torchspec.data.parse import THINKING_POLICY_CACHE_VERSION, KimiK25Parser
 from torchspec.data.renderers.smg import SMG_MIN_BINDING_VERSION, effective_renderer
 from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.models.ops.loss_mask import DYNAMIC_LOSS_MASK_CACHE_VERSION
@@ -196,6 +196,8 @@ def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSet
         if getattr(args, "dynamic_loss_mask", False):
             cache_policy += f"|dynamic-mask={DYNAMIC_LOSS_MASK_CACHE_VERSION}"
         if not offline:
+            if getattr(args, "last_turn_loss_only", False) == "auto":
+                cache_policy += f"|thinking-policy={THINKING_POLICY_CACHE_VERSION}"
             renderer = effective_renderer(args)
             template_name = getattr(args, "chat_template", None)
             if renderer in ("smg", "smg-kimi-k3"):

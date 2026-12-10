@@ -741,3 +741,26 @@ class TestKimiK25MultiTurnDroppedOpener:
         assert first.startswith("<think></think>a1")
         assert "r1" not in first
         assert last.startswith("<think>r2</think>a2")
+
+    def test_mid_text_balanced_think_tag_not_corrupted(self, mock_tokenizer, kimi_template):
+        from torchspec.data.parse import has_unbalanced_thinking_tags
+
+        parser = KimiK25Parser(mock_tokenizer, kimi_template)
+        conv = [
+            {"role": "user", "content": "Show empty think tag"},
+            {"role": "assistant", "content": "Literal tag: <think></think> done."},
+        ]
+        formatted = parser.format(conv)
+        assert has_unbalanced_thinking_tags(formatted) is False
+        assert "Literal tag: <think></think> done." in formatted
+
+    def test_ensure_pad_token_preserves_zero_pad_token_id(self, mock_tokenizer, kimi_template):
+        mock_tokenizer.pad_token_id = 0
+        mock_tokenizer.unk_token_id = 3
+        parser = KimiK25Parser(mock_tokenizer, kimi_template)
+        parser._ensure_pad_token()
+        assert mock_tokenizer.pad_token_id == 0
+
+        mock_tokenizer.pad_token_id = None
+        parser._ensure_pad_token()
+        assert mock_tokenizer.pad_token_id == 3

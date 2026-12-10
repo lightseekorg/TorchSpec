@@ -31,6 +31,7 @@ from omegaconf import OmegaConf
 from tqdm import tqdm
 
 from torchspec.data.parse import (
+    THINKING_POLICY_CACHE_VERSION,
     KimiK25Parser,
     create_parser,
     has_thinking_content,
@@ -461,6 +462,8 @@ def load_conversation_dataset(args):
         f"-defer={defer_tokenization}-decode={train_with_decode}"
         f"-mlt={min_loss_tokens_val}"
     )
+    if last_turn_loss_only_flag == "auto":
+        cache_params += f"-thinking-policy={THINKING_POLICY_CACHE_VERSION}"
     if renderer_name in ("smg", "smg-kimi-k3"):
         cache_params += f"-smg={smg_fingerprint}-{json.dumps(smg_options, sort_keys=True)}"
         if renderer_name == "smg":
