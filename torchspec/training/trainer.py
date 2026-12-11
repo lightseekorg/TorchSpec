@@ -349,21 +349,35 @@ class Trainer(abc.ABC):
             fut.result()
             self._eval_cache_save_future = None
 
+    def clear_eval_cache(self) -> None:
+        """Wait for any pending save before dropping the cached eval batches."""
+        self._wait_for_eval_cache_save()
+        self._eval_cache = []
+
     def load_eval_cache(self, cache_dir: str) -> int:
         # Safe guard to wait for eval cache save to complete.
         self._wait_for_eval_cache_save()
+        prefill_only = not getattr(self.args, "train_with_decode", False)
+        if prefill_only:
+            self._eval_cache = []
+
         path = os.path.join(cache_dir, f"eval_rank_{self.cache_rank}.pt")
         if not os.path.exists(path):
             return 0
         try:
-            self._eval_cache = torch.load(path, weights_only=False, mmap=True)
-        except Exception as e:
-            logger.warning(f"[Rank {self.dp_rank}] Corrupt eval cache at {path}, ignoring: {e}")
+            loaded = torch.load(path, weights_only=False, mmap=True)
+        except Exception as exc:
+            logger.warning("[Rank %s] Corrupt eval cache at %s: %s", self.dp_rank, path, exc)
             return 0
-        logger.info(
-            f"[Rank {self.dp_rank}] Loaded {len(self._eval_cache)} eval batches from {path}"
-        )
-        return len(self._eval_cache)
+        if prefill_only and (
+            not isinstance(loaded, list) or any(not isinstance(batch, dict) for batch in loaded)
+        ):
+            logger.warning("[Rank %s] Invalid eval batch list at %s", self.dp_rank, path)
+            return 0
+
+        self._eval_cache = loaded
+        logger.info("[Rank %s] Loaded %s eval batches from %s", self.dp_rank, len(loaded), path)
+        return len(loaded)
 
     # ------------------------------------------------------------------
     # Training loop

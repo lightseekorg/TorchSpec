@@ -30,10 +30,13 @@ from pathlib import Path
 
 import ray
 import wandb
+from omegaconf import OmegaConf
 from tqdm import tqdm
 
 from torchspec.data.parse import THINKING_POLICY_CACHE_VERSION, KimiK25Parser
-from torchspec.data.renderers.smg import SMG_MIN_BINDING_VERSION, effective_renderer
+from torchspec.data.renderers import RENDERER_REGISTRY
+from torchspec.data.renderers.smg import SMG_MIN_BINDING_VERSION, SmgRenderer, effective_renderer
+from torchspec.data.renderers.smg_k3 import SmgK3Renderer
 from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.models.ops.loss_mask import DYNAMIC_LOSS_MASK_CACHE_VERSION
 from torchspec.training.checkpoint import _read_checkpoint_metadata, _write_checkpoint_metadata
@@ -43,6 +46,7 @@ EVAL_CACHE_IDLE_TIMEOUT = 300.0
 _BEST_SCORE_KEY = "eval/simulated_acc_len"
 _BEST_TRACKER = "best_checkpointed_iteration.txt"
 _BEST_METADATA = "best_meta.json"
+_LOCAL_DATASET_SUFFIXES = (".json", ".jsonl", ".parquet", ".arrow")
 
 
 @dataclass
@@ -205,6 +209,194 @@ def run_eval(step: int, train_group, eval_enabled: bool) -> dict:
     return eval_metrics
 
 
+def _eval_source_fingerprint(data_source: str, *, offline: bool) -> list | None:
+    if not data_source:
+        return None
+    expanded = os.path.expanduser(data_source)
+    if os.path.isfile(expanded):
+        st = os.stat(expanded)
+        return ["file", st.st_size, st.st_mtime_ns]
+    if os.path.isdir(expanded):
+        root = Path(expanded)
+        if offline:
+            entries = []
+            for name in ("dataset.json", "manifest.jsonl"):
+                file_path = root / name
+                if file_path.is_file():
+                    st = file_path.stat()
+                    entries.append([name, st.st_size, st.st_mtime_ns])
+            return ["offline_dir", entries]
+        entries = []
+        for file_path in sorted(root.rglob("*")):
+            if file_path.is_file() and file_path.suffix.lower() in _LOCAL_DATASET_SUFFIXES:
+                st = file_path.stat()
+                entries.append([file_path.relative_to(root).as_posix(), st.st_size, st.st_mtime_ns])
+        return ["dir", entries]
+    return None
+
+
+def _resolve_eval_last_hidden_states_prenorm(
+    args, data_source: str, *, offline: bool
+) -> bool | None:
+    value = getattr(args, "last_hidden_states_prenorm", None)
+    if value is not None:
+        return bool(value)
+    if offline and data_source:
+        dataset_json = Path(os.path.expanduser(data_source)) / "dataset.json"
+        if dataset_json.is_file():
+            try:
+                metadata = json.loads(dataset_json.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                metadata = {}
+            recorded = metadata.get("last_hidden_states_prenorm")
+            if recorded is not None:
+                return bool(recorded)
+        return None
+    return getattr(args, "inference_engine_type", None) == "vllm"
+
+
+def _to_plain_json(value):
+    if OmegaConf.is_config(value):
+        return OmegaConf.to_container(value, resolve=True)
+    if isinstance(value, dict):
+        return {k: _to_plain_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_json(v) for v in value]
+    return value
+
+
+def _normalize_smg_template_kwargs(raw) -> dict:
+    if not raw:
+        return {}
+    plain = _to_plain_json(raw)
+    return dict(plain) if isinstance(plain, dict) else {}
+
+
+def _legacy_eval_cache_key(args) -> str:
+    """Preserve the existing cache identity for runs that train with decode."""
+    offline = getattr(args, "inference_engine_type", None) == "offline"
+    data_source = (
+        getattr(args, "offline_data_path", "") if offline else getattr(args, "eval_data_path", "")
+    )
+    # Cached eval batches already contain the rendered IDs and loss masks.
+    cache_policy = ""
+    if getattr(args, "dynamic_loss_mask", False):
+        cache_policy += f"|dynamic-mask={DYNAMIC_LOSS_MASK_CACHE_VERSION}"
+    if not offline:
+        if getattr(args, "last_turn_loss_only", False) == "auto":
+            cache_policy += f"|thinking-policy={THINKING_POLICY_CACHE_VERSION}"
+        renderer = effective_renderer(args)
+        template_name = getattr(args, "chat_template", None)
+        if renderer in ("smg", "smg-kimi-k3"):
+            cache_policy += f"|{renderer}-binding={SMG_MIN_BINDING_VERSION}"
+        elif renderer is None and template_name:
+            template = TEMPLATE_REGISTRY.get(template_name)
+            if template.parser_type == "kimi-k25":
+                cache_policy += f"|kimi-k25-parser={KimiK25Parser.CACHE_VERSION}"
+    aux_hidden_states_layers = getattr(args, "aux_hidden_states_layers", None)
+    if aux_hidden_states_layers is not None:
+        # Hydra exposes YAML sequences as OmegaConf ListConfig objects,
+        # which json.dumps cannot serialize directly.
+        aux_hidden_states_layers = list(aux_hidden_states_layers)
+    return hashlib.md5(
+        f"{data_source}|"
+        f"{getattr(args, 'target_model_path', '')}|"
+        f"{getattr(args, 'max_seq_length', 0)}|"
+        f"{json.dumps(aux_hidden_states_layers, separators=(',', ':'))}"
+        f"{cache_policy}".encode()
+    ).hexdigest()[:12]
+
+
+def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
+    """Identify the prefill inputs that shape each rank's cached eval batches."""
+    inference_engine_type = getattr(args, "inference_engine_type", None)
+    offline = inference_engine_type == "offline"
+    data_source = (
+        getattr(args, "offline_data_path", "") if offline else getattr(args, "eval_data_path", "")
+    ) or ""
+    aux_hidden_states_layers = getattr(args, "aux_hidden_states_layers", None)
+    if aux_hidden_states_layers is not None:
+        # Hydra exposes YAML sequences as OmegaConf ListConfig objects,
+        # which json.dumps cannot serialize directly.
+        aux_hidden_states_layers = list(aux_hidden_states_layers)
+
+    store_last_hidden_states = bool(getattr(args, "store_last_hidden_states", True))
+    dynamic_loss_mask = bool(getattr(args, "dynamic_loss_mask", False))
+    last_turn_loss_only = getattr(args, "last_turn_loss_only", False)
+    usp_enabled = getattr(args, "attention_backend", None) == "usp"
+
+    payload: dict = {
+        "version": 2,
+        "data_source": data_source,
+        "source_fingerprint": _eval_source_fingerprint(data_source, offline=offline),
+        "inference_engine_type": inference_engine_type,
+        "target_model_path": getattr(args, "target_model_path", ""),
+        "max_seq_length": getattr(args, "max_seq_length", 0),
+        "aux_hidden_states_layers": aux_hidden_states_layers,
+        "dp_size": int(args.dp_size),
+        "world_size": int(getattr(args, "world_size", args.dp_size)),
+        "eval_dataset_size": int(eval_dataset_size),
+        "usp_enabled": usp_enabled,
+        "store_last_hidden_states": store_last_hidden_states,
+        "dynamic_loss_mask": dynamic_loss_mask,
+        "last_turn_loss_only": last_turn_loss_only,
+        "min_loss_tokens": int(getattr(args, "min_loss_tokens", 0)),
+    }
+    if usp_enabled:
+        payload["sp_ulysses_size"] = int(getattr(args, "sp_ulysses_size", 1))
+        payload["sp_ring_size"] = int(getattr(args, "sp_ring_size", 1))
+        payload["ttt_length"] = int(getattr(args, "ttt_length", 1))
+    if store_last_hidden_states:
+        payload["last_hidden_states_prenorm"] = _resolve_eval_last_hidden_states_prenorm(
+            args, data_source, offline=offline
+        )
+    if dynamic_loss_mask:
+        payload["dynamic_loss_mask_version"] = DYNAMIC_LOSS_MASK_CACHE_VERSION
+    if last_turn_loss_only == "auto":
+        payload["thinking_policy_version"] = THINKING_POLICY_CACHE_VERSION
+
+    if not offline or dynamic_loss_mask:
+        renderer = effective_renderer(args)
+        template_name = getattr(args, "chat_template", None)
+        payload["renderer"] = renderer
+        payload["chat_template"] = template_name
+        if renderer == "smg-kimi-k3":
+            payload["renderer_version"] = {
+                "version": SmgK3Renderer.CACHE_VERSION,
+                "binding": SMG_MIN_BINDING_VERSION,
+            }
+        elif renderer == "smg":
+            payload["renderer_version"] = {
+                "version": SmgRenderer.CACHE_VERSION,
+                "binding": SMG_MIN_BINDING_VERSION,
+            }
+        elif renderer and renderer in RENDERER_REGISTRY.get_all_renderer_names():
+            payload["renderer_version"] = RENDERER_REGISTRY.cache_version(renderer)
+
+        if renderer in ("smg", "smg-kimi-k3"):
+            payload["smg_revision"] = getattr(args, "smg_revision", None)
+            payload["smg_template_kwargs"] = _normalize_smg_template_kwargs(
+                getattr(args, "smg_template_kwargs", None)
+            )
+            payload["smg_include_end_token"] = bool(getattr(args, "smg_include_end_token", True))
+            payload["smg_render_instant"] = getattr(args, "smg_render_instant", None)
+            if renderer == "smg" and template_name:
+                payload["smg_supervision"] = TEMPLATE_REGISTRY.get(template_name).model_dump_json()
+        elif renderer is None and template_name:
+            template = TEMPLATE_REGISTRY.get(template_name)
+            payload["template_spec"] = template.model_dump_json()
+            if template.parser_type == "kimi-k25":
+                payload["kimi_k25_parser_version"] = KimiK25Parser.CACHE_VERSION
+
+    if not offline:
+        payload["prompt_key"] = getattr(args, "eval_prompt_key", None) or getattr(
+            args, "prompt_key", "text"
+        )
+        payload["defer_tokenization"] = bool(getattr(args, "defer_tokenization", False))
+    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.md5(serialized.encode()).hexdigest()[:12]
+
+
 def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSetupState:
     """Prepare eval runtime settings and optionally load/submit eval cache input."""
     eval_interval = args.eval_interval
@@ -226,44 +418,40 @@ def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSet
 
     if eval_enabled:
         cache_dir = os.path.abspath(getattr(args, "cache_dir", "./cache"))
-        offline = getattr(args, "inference_engine_type", None) == "offline"
-        data_source = (
-            getattr(args, "offline_data_path", "")
-            if offline
-            else getattr(args, "eval_data_path", "")
+        prefill_only = not getattr(args, "train_with_decode", False)
+        cache_key = (
+            _build_eval_cache_key(args, eval_dataset_size)
+            if prefill_only
+            else _legacy_eval_cache_key(args)
         )
-        # Cached eval batches already contain the rendered IDs and loss masks.
-        cache_policy = ""
-        if getattr(args, "dynamic_loss_mask", False):
-            cache_policy += f"|dynamic-mask={DYNAMIC_LOSS_MASK_CACHE_VERSION}"
-        if not offline:
-            if getattr(args, "last_turn_loss_only", False) == "auto":
-                cache_policy += f"|thinking-policy={THINKING_POLICY_CACHE_VERSION}"
-            renderer = effective_renderer(args)
-            template_name = getattr(args, "chat_template", None)
-            if renderer in ("smg", "smg-kimi-k3"):
-                cache_policy += f"|{renderer}-binding={SMG_MIN_BINDING_VERSION}"
-            elif renderer is None and template_name:
-                template = TEMPLATE_REGISTRY.get(template_name)
-                if template.parser_type == "kimi-k25":
-                    cache_policy += f"|kimi-k25-parser={KimiK25Parser.CACHE_VERSION}"
-        aux_hidden_states_layers = getattr(args, "aux_hidden_states_layers", None)
-        if aux_hidden_states_layers is not None:
-            # Hydra exposes YAML sequences as OmegaConf ListConfig objects,
-            # which json.dumps cannot serialize directly.
-            aux_hidden_states_layers = list(aux_hidden_states_layers)
-        cache_key = hashlib.md5(
-            f"{data_source}|"
-            f"{getattr(args, 'target_model_path', '')}|"
-            f"{getattr(args, 'max_seq_length', 0)}|"
-            f"{json.dumps(aux_hidden_states_layers, separators=(',', ':'))}"
-            f"{cache_policy}".encode()
-        ).hexdigest()[:12]
         eval_cache_path = os.path.join(cache_dir, "eval_cache", cache_key)
 
         loaded = train_group.load_eval_cache(eval_cache_path)
-        if all(n > 0 for n in loaded):
-            eval_cache_loaded = True
+        if prefill_only:
+            # The controller truncates eval to complete DP batches. USP peers
+            # also cache one copy per training rank for each dispatched batch.
+            expected_per_rank, remainder = divmod(eval_dataset_size, args.dp_size)
+            expected_ranks = getattr(args, "world_size", args.dp_size)
+            eval_cache_loaded = (
+                remainder == 0
+                and expected_per_rank > 0
+                and len(loaded) == expected_ranks
+                and all(count == expected_per_rank for count in loaded)
+            )
+            if not eval_cache_loaded and any(count > 0 for count in loaded):
+                logger.warning(
+                    "Eval: incomplete cache at %s (loaded=%s, expected=%s batches on %s ranks). "
+                    "Clearing cached batches before regeneration.",
+                    eval_cache_path,
+                    loaded,
+                    expected_per_rank,
+                    expected_ranks,
+                )
+                train_group.clear_eval_cache()
+        else:
+            eval_cache_loaded = all(n > 0 for n in loaded)
+
+        if eval_cache_loaded:
             logger.info(
                 f"Eval: loaded cached tensors from {eval_cache_path} ({loaded[0]} batches per rank)"
             )
