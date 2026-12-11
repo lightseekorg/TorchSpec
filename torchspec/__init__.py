@@ -21,6 +21,7 @@
 """TorchSpec - Torch native spec decode training framework."""
 
 from importlib import import_module
+from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Eagle3Model": ("torchspec.models", "Eagle3Model"),
@@ -38,7 +39,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     if name in _LAZY_EXPORTS:
         module_name, attr_name = _LAZY_EXPORTS[name]
         value = getattr(import_module(module_name), attr_name)

@@ -36,6 +36,11 @@ python -m torchspec.train_entry \
   <LAUNCH_OVERRIDES>...
 ```
 
+Replace the placeholders with the planned launch arguments.
+
+- `<PATH_TO_CONFIG_YAML>` is the exact YAML file passed to the launcher.
+- `<LAUNCH_OVERRIDES>` is the complete list of CLI dotlist overrides.
+
 Add `--json` when you want machine-readable output. The command runs on CPU
 only, does not write `output_dir/config.yaml`, and exits before Ray
 initialization or GPU allocation.
@@ -105,6 +110,14 @@ Each emitted step logs:
 ```text
 TRAIN_STEP step=<STEP> loss=<LOSS> grad_norm=<GRAD_NORM> supervised_tokens=<TOKEN_COUNT> [anchors=<ANCHOR_COUNT>]
 ```
+
+Read the reported values for the first effective optimizer step.
+
+- `<STEP>` is the training step number.
+- `<LOSS>` is the training loss.
+- `<GRAD_NORM>` is the gradient norm.
+- `<TOKEN_COUNT>` is the supervised-token count.
+- `<ANCHOR_COUNT>` is the supervised-anchor count for objectives that report it.
 
 Important runtime details when checking step 1:
 

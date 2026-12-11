@@ -27,7 +27,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -35,6 +35,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 from safetensors.torch import save_file
 
+from torchspec.config.preflight import main as preflight_main
 from torchspec.config.preflight import (
     resolve_and_validate_config,
     validate_and_configure_dflash,
@@ -1268,8 +1269,6 @@ def test_write_training_metrics_distinguishes_small_positive_grad_norm_from_zero
 
 
 def test_preflight_module_cli_exit_codes(monkeypatch, capsys):
-    from torchspec.config.preflight import main as preflight_main
-
     monkeypatch.chdir(ROOT)
     assert preflight_main(["--config", "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml"]) == 0
     assert "Preflight validation PASSED." in capsys.readouterr().out
@@ -1410,11 +1409,9 @@ def test_validate_only_does_not_initialize_cuda_when_gpus_are_visible(tmp_path, 
 
 def test_eagle3_supervised_tokens_removes_usp_sp_replication():
     """Dense Eagle3 under USP must not multiply supervised_tokens by sp_size."""
-    import types
-
-    mooncake = types.ModuleType("mooncake")
+    mooncake = ModuleType("mooncake")
     mooncake.__path__ = []
-    mooncake_store = types.ModuleType("mooncake.store")
+    mooncake_store = ModuleType("mooncake.store")
     mooncake_store.MooncakeDistributedStore = type("MooncakeDistributedStore", (), {})
     mooncake_store.ReplicateConfig = type("ReplicateConfig", (), {})
     missing = object()
