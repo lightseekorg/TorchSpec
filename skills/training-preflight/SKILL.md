@@ -81,7 +81,7 @@ Submit the job using the exact same `--config` and overrides (dropping
 
 ### Track startup and locate rank-0 `TrainerActor` logs
 
-Refer to `docs/debugging_ray_jobs.md` for startup phases and `RAY_TEMP_DIR`
+See [Debugging Ray jobs in TorchSpec](../../docs/debugging_ray_jobs.md) for startup phases and `RAY_TEMP_DIR`
 paths. Confirm rank-0 `TrainerActor` initialization in the driver log or worker
 stderr:
 
@@ -158,7 +158,7 @@ report these exact items backed by the observed preflight and log output:
 | `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens` |
 | `TRAIN_STEP` shows `grad_norm=0` with `supervised_tokens > 0` | Objective produced zero gradient or trainable parameters are frozen | Inspect active loss weights, trainable parameter count in `TrainerActor` logs, and `save_debug_train_data` |
 | `TRAIN_STEP` shows `loss=nan`/`inf` or `grad_norm=nan`/`inf` | Numerical instability, unnormalized pre-norm hidden states, or bad LR/init | Check `inference.last_hidden_states_prenorm`, `model.norm_key`, `training.learning_rate`, and `max_grad_norm` |
-| No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | Check `docs/debugging_ray_jobs.md` and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
+| No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | See [Debugging Ray jobs in TorchSpec](../../docs/debugging_ray_jobs.md) and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
 
 ## Conditions that flag an unhealthy run
 

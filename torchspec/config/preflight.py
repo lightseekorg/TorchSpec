@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import pickle
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -708,67 +709,54 @@ def _validate_draft_attention_schedule(draft_model_config: Any, algo: str) -> No
             raise ValueError(f"sliding_window must be positive, got {sliding_window}")
 
 
-def validate_and_configure_dflash(
+def _resolve_dflash_target_depths(
     args: argparse.Namespace,
     draft_model_config: Any,
     *,
-    allow_remote_target_config: bool = False,
-    warnings: list[str] | None = None,
+    algo: str,
+    fetch_target_config: bool,
+) -> tuple[int | None, int | None]:
+    """Return the draft-declared and target-resolved decoder depths."""
+    raw_target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
+    depth_is_explicit = _draft_target_depth_is_explicit(args, draft_model_config)
+    declared_depth = (
+        int(raw_target_num_hidden)
+        if depth_is_explicit and raw_target_num_hidden is not None
+        else None
+    )
+    target_path = getattr(args, "target_model_path", None)
+    resolved_target_depth = _resolve_target_num_hidden_layers(
+        args, local_files_only=not fetch_target_config
+    )
+    if resolved_target_depth is None and fetch_target_config and target_path:
+        raise ValueError(
+            f"Could not resolve {algo} target model depth from model.target_model_path="
+            f"{target_path!r}. Supply a readable target config before launching training."
+        )
+    if (
+        declared_depth is not None
+        and resolved_target_depth is not None
+        and declared_depth != resolved_target_depth
+    ):
+        raise ValueError(
+            f"{algo} draft config target_num_hidden_layers={declared_depth} does not match "
+            f"target model depth {resolved_target_depth} from {target_path!r}."
+        )
+    return declared_depth, resolved_target_depth
+
+
+def _configure_dflash_capture(
+    args: argparse.Namespace,
+    draft_model_config: Any,
+    *,
+    algo: str,
+    engine_type: str,
+    allow_remote_target_config: bool,
+    warnings: list[str] | None,
 ) -> dict[str, str]:
-    """Validate DFlash/DFlash2/DSpark config and auto-set aux layer IDs.
-
-    Returns a mapping of config keys whose values were populated/derived by this
-    step to their provenance source labels.
-    """
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
-
-    if not isinstance(draft_model_config, DFlashConfig):
-        return {}
-
+    """Validate and resolve draft capture layers and label their provenance."""
     derived_sources: dict[str, str] = {}
-    is_dflash2 = isinstance(draft_model_config, DFlash2Config)
-    is_dspark = isinstance(draft_model_config, DSparkConfig)
-    algo = "DFlash2" if is_dflash2 else "DSpark" if is_dspark else "DFlash"
-
-    if is_dflash2 and getattr(args, "attention_backend", None) == "usp":
-        raise ValueError("DFlash2 does not support training.attention_backend=usp.")
-
-    engine_type = getattr(args, "inference_engine_type", "hf")
-    if engine_type not in ("vllm", "sgl", "trtllm", "offline"):
-        raise NotImplementedError(
-            f"{algo} supports inference_engine_type in "
-            f"('vllm', 'sgl', 'trtllm', 'offline'), got '{engine_type}'."
-        )
-    if getattr(args, "defer_tokenization", False):
-        raise NotImplementedError(f"{algo} does not support defer_tokenization=True.")
-
-    block_size = int(getattr(args, "dflash_block_size", 7 if is_dspark else 16))
-    min_block_size = 1 if is_dspark else 2
-    if block_size < min_block_size:
-        raise ValueError(
-            f"{algo} requires training.dflash_block_size >= {min_block_size}, got {block_size}."
-        )
-    if is_dflash2 and block_size != draft_model_config.block_size:
-        raise ValueError(
-            "training.dflash_block_size must match dflash_config.block_size "
-            f"({block_size} != {draft_model_config.block_size})."
-        )
-
-    num_anchors_key = "dspark_num_anchors" if is_dspark else "dflash_num_anchors"
-    num_anchors = int(getattr(args, num_anchors_key, 512))
-    if num_anchors <= 0:
-        raise ValueError(f"training.{num_anchors_key} must be positive, got {num_anchors}.")
-
-    min_loss = getattr(args, "min_loss_tokens", 0)
-    if min_loss < 2 * block_size:
-        raise ValueError(
-            f"{algo} requires dataset.min_loss_tokens >= 2 * training.dflash_block_size "
-            f"({min_loss} < {2 * block_size}). Set dataset.min_loss_tokens={2 * block_size}."
-        )
-
-    num_target_attr = "dspark_num_target_layers" if is_dspark else "dflash_num_target_layers"
+    num_target_attr = "dspark_num_target_layers" if algo == "DSpark" else "dflash_num_target_layers"
     raw_configured_num_target = getattr(args, num_target_attr, None)
     raw_draft_num_target = getattr(draft_model_config, "num_target_layers", None)
     draft_num_target_was_null = raw_draft_num_target is None
@@ -788,32 +776,13 @@ def validate_and_configure_dflash(
             f"got {draft_num_target_layers}."
         )
 
-    raw_target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
-    depth_is_explicit = _draft_target_depth_is_explicit(args, draft_model_config)
-    declared_depth = (
-        int(raw_target_num_hidden)
-        if depth_is_explicit and raw_target_num_hidden is not None
-        else None
+    declared_depth, resolved_target_depth = _resolve_dflash_target_depths(
+        args,
+        draft_model_config,
+        algo=algo,
+        fetch_target_config=allow_remote_target_config and engine_type != "offline",
     )
     target_path = getattr(args, "target_model_path", None)
-    fetch_target_config = allow_remote_target_config and engine_type != "offline"
-    resolved_target_depth = _resolve_target_num_hidden_layers(
-        args, local_files_only=not fetch_target_config
-    )
-    if resolved_target_depth is None and fetch_target_config and target_path:
-        raise ValueError(
-            f"Could not resolve {algo} target model depth from model.target_model_path="
-            f"{target_path!r}. Supply a readable target config before launching training."
-        )
-    if (
-        declared_depth is not None
-        and resolved_target_depth is not None
-        and declared_depth != resolved_target_depth
-    ):
-        raise ValueError(
-            f"{algo} draft config target_num_hidden_layers={declared_depth} does not match "
-            f"target model depth {resolved_target_depth} from {target_path!r}."
-        )
     effective_target_num_hidden = (
         declared_depth if resolved_target_depth is None else resolved_target_depth
     )
@@ -879,7 +848,7 @@ def validate_and_configure_dflash(
     configured_num_target_layers = int(
         draft_num_target_layers if raw_configured_num_target is None else raw_configured_num_target
     )
-    if is_dspark:
+    if algo == "DSpark":
         if configured_num_target_layers != draft_num_target_layers:
             raise ValueError(
                 "training.dspark_num_target_layers must match the draft config's "
@@ -889,7 +858,7 @@ def validate_and_configure_dflash(
         if configured_num_target_layers != draft_num_target_layers:
             field_desc = (
                 "dflash_config.target_layer_ids"
-                if is_dflash2
+                if algo == "DFlash2"
                 else "the draft config's num_target_layers"
             )
             raise ValueError(
@@ -925,7 +894,7 @@ def validate_and_configure_dflash(
             if actual_layer_ids != expected_layer_ids:
                 expected_label = (
                     "dflash_config.target_layer_ids"
-                    if is_dflash2
+                    if algo == "DFlash2"
                     else "draft config target_layer_ids"
                 )
                 raise ValueError(
@@ -957,10 +926,15 @@ def validate_and_configure_dflash(
         draft_model_config.num_target_layers = draft_num_target_layers
     draft_model_config.target_num_hidden_layers = effective_target_num_hidden
 
-    _validate_draft_attention_schedule(draft_model_config, algo)
+    return derived_sources
 
+
+def _validate_dflash_family_objective(
+    args: argparse.Namespace, draft_model_config: Any, *, algo: str
+) -> None:
+    """Validate the selected loss and its hidden-state requirements."""
     store_last_hidden_states = bool(getattr(args, "store_last_hidden_states", True))
-    if is_dspark:
+    if algo == "DSpark":
         enable_confidence_head = bool(getattr(draft_model_config, "enable_confidence_head", False))
         confidence_head_with_markov = bool(
             getattr(draft_model_config, "confidence_head_with_markov", True)
@@ -988,38 +962,117 @@ def validate_and_configure_dflash(
                 "DSpark L1/confidence losses require target last_hidden_states; set "
                 "inference.store_last_hidden_states=true in the run config."
             )
-    else:
-        loss_objective = str(getattr(args, "dflash_loss_objective", "decay")).lower()
-        if loss_objective not in _VALID_DFLASH_LOSS_OBJECTIVES:
-            valid = ", ".join(sorted(_VALID_DFLASH_LOSS_OBJECTIVES))
-            raise ValueError(
-                f"Unknown DFlash loss objective {loss_objective!r}; expected one of {valid}"
-            )
-        dpace_alpha = float(getattr(args, "dflash_dpace_alpha", 0.5))
-        if not 0.0 <= dpace_alpha <= 1.0:
-            raise ValueError(f"dflash_dpace_alpha must be in [0, 1], got {dpace_alpha}")
+        return
 
-        ce_alpha = float(getattr(args, "dflash_ce_loss_alpha", 1.0))
-        l1_alpha = float(getattr(args, "dflash_l1_loss_alpha", 0.0))
-        validate_dflash_loss_weights(
-            ce_alpha,
-            l1_alpha,
-            require_positive_total=not is_dflash2,
+    loss_objective = str(getattr(args, "dflash_loss_objective", "decay")).lower()
+    if loss_objective not in _VALID_DFLASH_LOSS_OBJECTIVES:
+        valid = ", ".join(sorted(_VALID_DFLASH_LOSS_OBJECTIVES))
+        raise ValueError(
+            f"Unknown DFlash loss objective {loss_objective!r}; expected one of {valid}"
         )
-        if is_dflash2:
-            selector_alpha = float(getattr(args, "dflash2_selector_loss_alpha", 1.0))
-            if not math.isfinite(selector_alpha) or selector_alpha <= 0.0:
-                raise ValueError(
-                    f"dflash2_selector_loss_alpha must be positive, got {selector_alpha}"
-                )
-        if l1_alpha > 0.0 and not store_last_hidden_states:
-            raise ValueError(
-                "DFlash L1 distillation (dflash_l1_loss_alpha > 0) requires target "
-                "last_hidden_states; set inference.store_last_hidden_states=true in the "
-                "run config."
-            )
+    dpace_alpha = float(getattr(args, "dflash_dpace_alpha", 0.5))
+    if not 0.0 <= dpace_alpha <= 1.0:
+        raise ValueError(f"dflash_dpace_alpha must be in [0, 1], got {dpace_alpha}")
 
-    return derived_sources
+    ce_alpha = float(getattr(args, "dflash_ce_loss_alpha", 1.0))
+    l1_alpha = float(getattr(args, "dflash_l1_loss_alpha", 0.0))
+    validate_dflash_loss_weights(
+        ce_alpha,
+        l1_alpha,
+        require_positive_total=algo != "DFlash2",
+    )
+    if algo == "DFlash2":
+        selector_alpha = float(getattr(args, "dflash2_selector_loss_alpha", 1.0))
+        if not math.isfinite(selector_alpha) or selector_alpha <= 0.0:
+            raise ValueError(f"dflash2_selector_loss_alpha must be positive, got {selector_alpha}")
+    if l1_alpha > 0.0 and not store_last_hidden_states:
+        raise ValueError(
+            "DFlash L1 distillation (dflash_l1_loss_alpha > 0) requires target "
+            "last_hidden_states; set inference.store_last_hidden_states=true in the "
+            "run config."
+        )
+
+
+def validate_and_configure_dflash(
+    args: argparse.Namespace,
+    draft_model_config: Any,
+    *,
+    allow_remote_target_config: bool = False,
+    warnings: list[str] | None = None,
+) -> dict[str, str]:
+    """Validate DFlash/DFlash2/DSpark config and auto-set aux layer IDs.
+
+    Args:
+        args: Flattened launch settings, updated with derived capture layer IDs.
+        draft_model_config: Draft configuration, updated with normalized target depth and count.
+        allow_remote_target_config: Permit online target config reads during validation.
+        warnings: Optional list that receives deferred validation warnings.
+
+    Returns:
+        The source labels for any inference settings derived during validation.
+
+    Raises:
+        ValueError: The draft, capture, or loss settings are inconsistent.
+        NotImplementedError: The inference engine or tokenization mode is unsupported.
+    """
+    from torchspec.models.draft.dflash import DFlashConfig
+    from torchspec.models.draft.dflash2 import DFlash2Config
+    from torchspec.models.draft.dspark import DSparkConfig
+
+    if not isinstance(draft_model_config, DFlashConfig):
+        return {}
+
+    is_dflash2 = isinstance(draft_model_config, DFlash2Config)
+    is_dspark = isinstance(draft_model_config, DSparkConfig)
+    algo = "DFlash2" if is_dflash2 else "DSpark" if is_dspark else "DFlash"
+
+    if is_dflash2 and getattr(args, "attention_backend", None) == "usp":
+        raise ValueError("DFlash2 does not support training.attention_backend=usp.")
+
+    engine_type = getattr(args, "inference_engine_type", "hf")
+    if engine_type not in ("vllm", "sgl", "trtllm", "offline"):
+        raise NotImplementedError(
+            f"{algo} supports inference_engine_type in "
+            f"('vllm', 'sgl', 'trtllm', 'offline'), got '{engine_type}'."
+        )
+    if getattr(args, "defer_tokenization", False):
+        raise NotImplementedError(f"{algo} does not support defer_tokenization=True.")
+
+    block_size = int(getattr(args, "dflash_block_size", 7 if is_dspark else 16))
+    min_block_size = 1 if is_dspark else 2
+    if block_size < min_block_size:
+        raise ValueError(
+            f"{algo} requires training.dflash_block_size >= {min_block_size}, got {block_size}."
+        )
+    if is_dflash2 and block_size != draft_model_config.block_size:
+        raise ValueError(
+            "training.dflash_block_size must match dflash_config.block_size "
+            f"({block_size} != {draft_model_config.block_size})."
+        )
+
+    num_anchors_key = "dspark_num_anchors" if is_dspark else "dflash_num_anchors"
+    num_anchors = int(getattr(args, num_anchors_key, 512))
+    if num_anchors <= 0:
+        raise ValueError(f"training.{num_anchors_key} must be positive, got {num_anchors}.")
+
+    min_loss = getattr(args, "min_loss_tokens", 0)
+    if min_loss < 2 * block_size:
+        raise ValueError(
+            f"{algo} requires dataset.min_loss_tokens >= 2 * training.dflash_block_size "
+            f"({min_loss} < {2 * block_size}). Set dataset.min_loss_tokens={2 * block_size}."
+        )
+
+    sources = _configure_dflash_capture(
+        args,
+        draft_model_config,
+        algo=algo,
+        engine_type=engine_type,
+        allow_remote_target_config=allow_remote_target_config,
+        warnings=warnings,
+    )
+    _validate_draft_attention_schedule(draft_model_config, algo)
+    _validate_dflash_family_objective(args, draft_model_config, algo=algo)
+    return sources
 
 
 def validate_eagle3_config(args: argparse.Namespace) -> None:
@@ -1068,11 +1121,12 @@ def _validate_dcp_files(directory: Path) -> None:
 
 
 def _validate_rng_file(path: Path) -> None:
+    """Verify a saved RNG file and its CPU generator states."""
     import torch
 
     try:
         rng = torch.load(path, map_location="cpu", weights_only=True)
-    except Exception as exc:
+    except (OSError, EOFError, pickle.UnpicklingError, RuntimeError) as exc:
         raise ValueError(f"Cannot read checkpoint RNG state at {path}: {exc}") from exc
 
     if not isinstance(rng, dict) or not isinstance(rng.get("other_ranks", {}), dict):
@@ -1639,6 +1693,12 @@ def resolve_and_validate_config(
 
     Returns:
         The merged configuration, flattened launch arguments, and preflight report.
+
+    Raises:
+        ValueError: The configuration has unresolved placeholders, incompatible
+            settings, or invalid checkpoint artifacts.
+        FileNotFoundError: A required config, checkpoint, or replay artifact is missing.
+        NotImplementedError: The selected engine or training configuration is unsupported.
     """
     sources = collect_config_sources(
         config_path=config_path,

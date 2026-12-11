@@ -714,6 +714,19 @@ def test_preflight_rejects_incomplete_checkpoint_artifacts(tmp_path, monkeypatch
         )
 
 
+def test_preflight_propagates_unexpected_checkpoint_load_errors(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    root = _make_dcp_checkpoint(tmp_path / "checkpoint")
+    with (
+        mock.patch("torch.load", side_effect=AssertionError("unexpected reader failure")),
+        pytest.raises(AssertionError, match="unexpected reader failure"),
+    ):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={root}"],
+        )
+
+
 def test_normal_cli_warns_before_launch_for_missing_resume_rng(tmp_path, monkeypatch):
     monkeypatch.chdir(ROOT)
     root = _make_dcp_checkpoint(tmp_path / "checkpoint", with_rng=False)
@@ -1407,107 +1420,74 @@ def test_validate_only_does_not_initialize_cuda_when_gpus_are_visible(tmp_path, 
     assert not (out_dir / "config.yaml").exists()
 
 
-def test_eagle3_supervised_tokens_removes_usp_sp_replication():
-    """Dense Eagle3 under USP must not multiply supervised_tokens by sp_size."""
+@pytest.fixture
+def eagle3_metric_trainer(monkeypatch):
+    """Build the metrics code path with a CPU-only Mooncake import stub."""
     mooncake = ModuleType("mooncake")
     mooncake.__path__ = []
     mooncake_store = ModuleType("mooncake.store")
     mooncake_store.MooncakeDistributedStore = type("MooncakeDistributedStore", (), {})
     mooncake_store.ReplicateConfig = type("ReplicateConfig", (), {})
-    missing = object()
-    previous = {name: sys.modules.get(name, missing) for name in ("mooncake", "mooncake.store")}
-    sys.modules.update({"mooncake": mooncake, "mooncake.store": mooncake_store})
-    try:
+    with monkeypatch.context() as imports:
+        imports.setitem(sys.modules, "mooncake", mooncake)
+        imports.setitem(sys.modules, "mooncake.store", mooncake_store)
         from torchspec.training.eagle3_trainer import Eagle3Trainer
 
-        def _build(args):
-            trainer = object.__new__(Eagle3Trainer)
-            trainer.args = args
-            trainer._ploss_weights = (1.0, 1.0)
-            trainer._ploss_weight_sum = 2.0
-            return trainer
+    monkeypatch.setattr("torchspec.training.eagle3_trainer.dist.get_rank", lambda: 0)
+    trainer = object.__new__(Eagle3Trainer)
+    trainer.args = SimpleNamespace(attention_backend="usp", sp_size=4, eagle3_num_anchors=0)
+    trainer._ploss_weights = (1.0, 1.0)
+    trainer._ploss_weight_sum = 2.0
+    return trainer
 
-        # Metric values layout: [vloss(2), correct(2), counts(2), alpha(2), grad_norm(1)]
-        # Under 4-way SP, global SUM over world ranks produces 4x the true counts (400, 320).
-        values = [1.0, 2.0, 200.0, 160.0, 400.0, 320.0, 200.0, 160.0, 0.5]
-        with mock.patch("torchspec.training.eagle3_trainer.dist.get_rank", return_value=0):
-            usp_dense = _build(
-                SimpleNamespace(
-                    attention_backend="usp",
-                    sp_size=4,
-                    eagle3_num_anchors=0,
-                )
-            )
-            usp_metrics = usp_dense._build_train_metrics(
-                values, num_depths=2, metric_step=1, learning_rate=1e-4
-            )
-            assert usp_metrics["train/supervised_tokens"] == pytest.approx((400.0 + 320.0) / 4.0)
-            assert usp_metrics["train/acc_0"] == pytest.approx(0.5)
 
-            # Live USP SP group world size takes precedence over args fallback.
-            usp_with_group = _build(
-                SimpleNamespace(
-                    attention_backend="usp",
-                    sp_size=4,
-                    eagle3_num_anchors=0,
-                )
-            )
-            usp_with_group.eagle3 = SimpleNamespace(_usp_sp_group=object())
-            with (
-                mock.patch(
-                    "torchspec.training.eagle3_trainer.dist.is_initialized", return_value=True
-                ),
-                mock.patch("torchspec.training.eagle3_trainer.dist.get_world_size", return_value=2),
-            ):
-                grouped_metrics = usp_with_group._build_train_metrics(
-                    values, num_depths=2, metric_step=1, learning_rate=1e-4
-                )
-            assert grouped_metrics["train/supervised_tokens"] == pytest.approx(
-                (400.0 + 320.0) / 2.0
-            )
+def _eagle3_train_metrics(trainer):
+    """Compute metrics for two depths with 400 and 320 globally summed loss positions."""
+    # Packed values are vloss, correct, counts, alpha, then grad norm.
+    values = [1.0, 2.0, 200.0, 160.0, 400.0, 320.0, 200.0, 160.0, 0.5]
+    return trainer._build_train_metrics(values, num_depths=2, metric_step=1, learning_rate=1e-4)
 
-            # When eagle3._usp_sp_group is None (no SP all_reduce in forward), keep unscaled.
-            usp_no_group = _build(
-                SimpleNamespace(
-                    attention_backend="usp",
-                    sp_size=4,
-                    eagle3_num_anchors=0,
-                )
-            )
-            usp_no_group.eagle3 = SimpleNamespace(_usp_sp_group=None)
-            unreduced_metrics = usp_no_group._build_train_metrics(
-                values, num_depths=2, metric_step=1, learning_rate=1e-4
-            )
-            assert unreduced_metrics["train/supervised_tokens"] == pytest.approx(720.0)
 
-            # Non-USP dense Eagle3 keeps unscaled count.
-            sdpa_dense = _build(
-                SimpleNamespace(
-                    attention_backend="sdpa",
-                    sp_size=1,
-                    eagle3_num_anchors=0,
-                )
-            )
-            sdpa_metrics = sdpa_dense._build_train_metrics(
-                values, num_depths=2, metric_step=1, learning_rate=1e-4
-            )
-            assert sdpa_metrics["train/supervised_tokens"] == pytest.approx(720.0)
+def test_eagle3_supervised_tokens_uses_configured_usp_size(eagle3_metric_trainer):
+    metrics = _eagle3_train_metrics(eagle3_metric_trainer)
 
-            # Anchored Eagle3 does not SP-reduce counts and emits supervised_anchors.
-            anchored = _build(
-                SimpleNamespace(
-                    attention_backend="flex_attention",
-                    eagle3_num_anchors=64,
-                )
-            )
-            anchored_metrics = anchored._build_train_metrics(
-                values, num_depths=2, metric_step=1, learning_rate=1e-4
-            )
-            assert anchored_metrics["train/supervised_tokens"] == pytest.approx(720.0)
-            assert anchored_metrics["train/supervised_anchors"] == pytest.approx(400.0)
-    finally:
-        for name, module in previous.items():
-            if module is missing:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
+    assert metrics["train/supervised_tokens"] == pytest.approx(180.0)
+    assert metrics["train/acc_0"] == pytest.approx(0.5)
+
+
+def test_eagle3_supervised_tokens_prefers_live_usp_group(eagle3_metric_trainer, monkeypatch):
+    eagle3_metric_trainer.eagle3 = SimpleNamespace(_usp_sp_group=object())
+    monkeypatch.setattr("torchspec.training.eagle3_trainer.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("torchspec.training.eagle3_trainer.dist.get_world_size", lambda group: 2)
+
+    assert _eagle3_train_metrics(eagle3_metric_trainer)["train/supervised_tokens"] == pytest.approx(
+        360.0
+    )
+
+
+def test_eagle3_supervised_tokens_uses_full_count_without_group(eagle3_metric_trainer):
+    eagle3_metric_trainer.eagle3 = SimpleNamespace(_usp_sp_group=None)
+
+    assert _eagle3_train_metrics(eagle3_metric_trainer)["train/supervised_tokens"] == pytest.approx(
+        720.0
+    )
+
+
+def test_eagle3_sdpa_supervised_tokens_uses_full_count(eagle3_metric_trainer):
+    eagle3_metric_trainer.args = SimpleNamespace(
+        attention_backend="sdpa", sp_size=1, eagle3_num_anchors=0
+    )
+
+    assert _eagle3_train_metrics(eagle3_metric_trainer)["train/supervised_tokens"] == pytest.approx(
+        720.0
+    )
+
+
+def test_anchored_eagle3_reports_full_token_and_anchor_counts(eagle3_metric_trainer):
+    eagle3_metric_trainer.args = SimpleNamespace(
+        attention_backend="flex_attention", eagle3_num_anchors=64
+    )
+    metrics = _eagle3_train_metrics(eagle3_metric_trainer)
+
+    assert metrics["train/supervised_tokens"] == pytest.approx(720.0)
+    assert metrics["train/supervised_anchors"] == pytest.approx(400.0)
