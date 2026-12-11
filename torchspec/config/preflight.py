@@ -1404,8 +1404,6 @@ def _build_preflight_report(
     from torchspec.models.draft.dspark import DSparkConfig
 
     algorithm = _algorithm_name(flat_args, draft_model_config)
-    src = lambda key, fallback="derived": sources.get(key, fallback)  # noqa: E731
-
     entries: list[PreflightEntry] = []
 
     def add(section: str, key: str, value: Any, source: str | None = None) -> None:
@@ -1414,7 +1412,7 @@ def _build_preflight_report(
                 section=section,
                 key=key,
                 value=value,
-                source=source if source is not None else src(key),
+                source=source if source is not None else sources.get(key, "derived"),
             )
         )
 
@@ -1616,6 +1614,20 @@ def resolve_and_validate_config(
 
     This is the single shared path used by normal training launches,
     ``--validate-only``, and ``--print-config-only``.
+
+    Args:
+        config_path: Optional YAML file applied after the schema and base config.
+        cli_args: CLI dotlist overrides applied after the YAML.
+        base_config: Optional overrides to the schema defaults.
+        save_snapshot: Save the validated configuration to ``output_dir/config.yaml``
+            when an output directory is configured.
+        allow_target_autogenerate: Derive a draft config from the target model
+            when the caller supplies no draft config.
+        allow_remote_target_config: Allow remote reads of the target config for
+            online DFlash-family validation. Otherwise use local files or cache.
+
+    Returns:
+        The merged configuration, flattened launch arguments, and preflight report.
     """
     sources = collect_config_sources(
         config_path=config_path,

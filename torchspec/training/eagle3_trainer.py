@@ -601,6 +601,10 @@ class Eagle3Trainer(Trainer):
             cumulative *= acc
             simulated_acc_len_value += cumulative
 
+        # Dense Eagle3 reduces token counts within each USP group before the
+        # trainer sums across ranks. Remove that replication using the live
+        # group size, with the configured size as a fallback before model init.
+        # Anchored Eagle3 returns rank-local token counts.
         sp_replication = 1
         if (
             getattr(self.args, "attention_backend", None) == "usp"
