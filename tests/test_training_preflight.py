@@ -440,40 +440,55 @@ def test_null_target_depth_resolves_from_target_model_before_deriving_capture_la
         )
 
 
-def test_null_target_depth_offline_uncached_defers_and_launch_resolves_remote(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("omit_depth", [False, True], ids=["null-depth", "omitted-depth"])
+@pytest.mark.parametrize(
+    "explicit_capture", [False, True], ids=["auto-capture", "explicit-capture"]
+)
+def test_unknown_target_depth_offline_uncached_defers_and_launch_resolves_remote(
+    tmp_path, monkeypatch, omit_depth, explicit_capture
 ):
-    """Offline preflight defers without fabricating 36; launch path resolves via AutoConfig."""
+    """Offline preflight defers capture derivation until it can resolve the target depth."""
     monkeypatch.chdir(ROOT)
     raw = json.loads(
         (ROOT / "torchspec/config/dflash_draft_config.json").read_text(encoding="utf-8")
     )
-    raw["target_layer_ids"] = None
-    raw["target_num_hidden_layers"] = None
-    draft_path = tmp_path / "dflash_null_depth_remote.json"
+    raw.pop("target_layer_ids", None)
+    if omit_depth:
+        raw.pop("target_num_hidden_layers", None)
+    else:
+        raw["target_num_hidden_layers"] = None
+    draft_path = tmp_path / "draft.json"
     draft_path.write_text(json.dumps(raw), encoding="utf-8")
 
-    # Offline dry-run with an uncached Hub ID must not falsely reject valid 32-layer capture IDs.
+    overrides = [
+        "model.target_model_path=example-org/nonexistent-uncached-32l-model",
+        f"model.draft_model_config={draft_path}",
+    ]
+    capture_override = (
+        "inference.aux_hidden_states_layers=[1,8,15,22,29]"
+        if explicit_capture
+        else "inference.aux_hidden_states_layers=[]"
+    )
     _, offline_args, offline_report = resolve_and_validate_config(
         config_path="configs/vllm_qwen3_8b_dflash.yaml",
-        cli_args=[
-            "model.target_model_path=example-org/nonexistent-uncached-32l-model",
-            f"model.draft_model_config={draft_path}",
-            "inference.aux_hidden_states_layers=[1,8,15,22,29]",
-        ],
+        cli_args=[*overrides, capture_override],
     )
-    assert list(offline_args.aux_hidden_states_layers) == [1, 8, 15, 22, 29]
+    assert list(offline_args.aux_hidden_states_layers) == (
+        [1, 8, 15, 22, 29] if explicit_capture else []
+    )
     assert offline_report.get("draft.target_layer_ids").value is None
     assert offline_report.get("draft.target_layer_ids").source == "deferred(target_model_path)"
-    assert any("target_num_hidden_layers=null" in w for w in offline_report.warnings)
+    assert any(
+        "capture-layer derivation and equality check are deferred" in w
+        for w in offline_report.warnings
+    )
 
     # Count mismatches are still rejected even when target depth is deferred offline.
     with pytest.raises(ValueError, match="aux_hidden_states_layers length"):
         resolve_and_validate_config(
             config_path="configs/vllm_qwen3_8b_dflash.yaml",
             cli_args=[
-                "model.target_model_path=example-org/nonexistent-uncached-32l-model",
-                f"model.draft_model_config={draft_path}",
+                *overrides,
                 "inference.aux_hidden_states_layers=[1,8,15,22]",
             ],
         )
@@ -485,14 +500,11 @@ def test_null_target_depth_offline_uncached_defers_and_launch_resolves_remote(
     ):
         _, launch_args, launch_report = resolve_and_validate_config(
             config_path="configs/vllm_qwen3_8b_dflash.yaml",
-            cli_args=[
-                "model.target_model_path=example-org/nonexistent-uncached-32l-model",
-                f"model.draft_model_config={draft_path}",
-                "inference.aux_hidden_states_layers=[1,8,15,22,29]",
-            ],
+            cli_args=[*overrides, capture_override],
             allow_remote_target_config=True,
         )
     assert launch_args.draft_model_config_obj.target_num_hidden_layers == 32
+    assert list(launch_args.aux_hidden_states_layers) == [1, 8, 15, 22, 29]
     assert launch_report.get("draft.target_layer_ids").value == [1, 8, 15, 22, 29]
 
 
@@ -1234,7 +1246,9 @@ def test_write_training_metrics_includes_grad_norm_tokens_and_anchors():
             inference_step=1,
         )
 
-    mock_log.assert_called_once_with(
+    mock_log.assert_called_once()
+    pattern, *args = mock_log.call_args.args
+    assert pattern % tuple(args) == (
         "TRAIN_STEP step=1 loss=2.500000 grad_norm=0.75 supervised_tokens=128 anchors=32"
     )
 
@@ -1248,7 +1262,8 @@ def test_write_training_metrics_distinguishes_small_positive_grad_norm_from_zero
             {"train/avg_loss": 2.5, "train/grad_norm": 1e-7}, train_step=1, inference_step=1
         )
 
-    value = mock_log.call_args.args[0].split("grad_norm=", 1)[1].split()[0]
+    pattern, *args = mock_log.call_args.args
+    value = (pattern % tuple(args)).split("grad_norm=", 1)[1].split()[0]
     assert float(value) == pytest.approx(1e-7)
 
 

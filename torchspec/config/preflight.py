@@ -616,7 +616,7 @@ def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config
                         "target_num_hidden_layers" in raw
                         and raw["target_num_hidden_layers"] is not None
                     )
-            except Exception:
+            except (OSError, UnicodeError, json.JSONDecodeError):
                 pass
     return True
 
@@ -649,13 +649,13 @@ def _resolve_target_num_hidden_layers(
 def expected_dflash_target_layer_ids(
     draft_model_config: Any,
     *,
+    target_num_hidden_layers: int | None,
     default_num_target_layers: int = 5,
-    target_num_hidden_layers: int | None = None,
 ) -> tuple[list[int] | None, bool]:
     """Return ``(layer_ids, is_explicit)`` expected by a DFlash-family draft config.
 
-    Returns ``(None, False)`` when ``target_layer_ids`` is absent and
-    ``target_num_hidden_layers`` is ``None`` without a resolved target depth.
+    Use the target depth established by preflight. Return ``(None, False)``
+    when the draft supplies neither explicit IDs nor a usable target depth.
     """
     from torchspec.models.draft.dflash import build_target_layer_ids
 
@@ -667,8 +667,6 @@ def expected_dflash_target_layer_ids(
     num_target = int(default_num_target_layers if raw_num_target is None else raw_num_target)
     if num_target <= 0:
         raise ValueError(f"num_target_layers must be positive, got {num_target}.")
-    if target_num_hidden_layers is None:
-        target_num_hidden_layers = getattr(draft_model_config, "target_num_hidden_layers", None)
     if target_num_hidden_layers is None:
         return None, False
     target_num_hidden = int(target_num_hidden_layers)
@@ -911,7 +909,7 @@ def validate_and_configure_dflash(
             else:
                 aux_source = f"derived(draft_config:{draft_ref})"
             derived_sources["inference.aux_hidden_states_layers"] = aux_source
-            logger.info(f"{algo}: set aux_hidden_states_layers = {expected_layer_ids}")
+            logger.info("%s: set aux_hidden_states_layers = %s", algo, expected_layer_ids)
         else:
             if actual_layer_ids != expected_layer_ids:
                 expected_label = (
@@ -938,16 +936,15 @@ def validate_and_configure_dflash(
                 )
         if warnings is not None:
             warnings.append(
-                f"{algo} draft config omits target_layer_ids and sets "
-                "target_num_hidden_layers=null, and model.target_model_path="
+                f"{algo} draft config provides neither target_layer_ids nor a target depth, "
+                "and model.target_model_path="
                 f"{getattr(args, 'target_model_path', None)!r} could not be read locally; "
                 "exact capture-layer derivation and equality check are deferred until launch."
             )
 
     if draft_num_target_was_null:
         draft_model_config.num_target_layers = draft_num_target_layers
-    if resolved_target_depth is not None:
-        draft_model_config.target_num_hidden_layers = resolved_target_depth
+    draft_model_config.target_num_hidden_layers = effective_target_num_hidden
 
     _validate_draft_attention_schedule(draft_model_config, algo)
 
@@ -1397,6 +1394,11 @@ def _build_preflight_report(
     checkpoint_plan: CheckpointPlan,
     warnings: list[str],
 ) -> PreflightReport:
+    """Build a grouped report from the resolved config and validated launch arguments.
+
+    Label each value with its source or derivation. Include the checkpoint plan
+    and carry forward warnings about partial or deferred validation.
+    """
     from torchspec.models.draft.dflash import DFlashConfig
     from torchspec.models.draft.dflash2 import DFlash2Config
     from torchspec.models.draft.dspark import DSparkConfig
@@ -1436,7 +1438,10 @@ def _build_preflight_report(
             draft_src,
         )
         if isinstance(draft_model_config, DFlashConfig):
-            expected_ids, is_explicit = expected_dflash_target_layer_ids(draft_model_config)
+            expected_ids, is_explicit = expected_dflash_target_layer_ids(
+                draft_model_config,
+                target_num_hidden_layers=draft_model_config.target_num_hidden_layers,
+            )
             add(
                 "Model & Draft",
                 "draft.target_layer_ids",

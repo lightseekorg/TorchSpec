@@ -1,6 +1,6 @@
 ---
 name: training-preflight
-description: Use before launching or verifying any TorchSpec training run (Eagle3, DFlash, DFlash2, DSpark) — runs the CPU-only `--validate-only` preflight with the exact launch arguments and follows the submitted job through its first effective optimizer step to confirm checkpoint source, supervised tokens/anchors, and finite loss and gradients.
+description: Use before launching or verifying a TorchSpec prefill training run (Eagle3, DFlash, DFlash2, DSpark) — runs the CPU-only `--validate-only` preflight with the exact launch arguments and follows the submitted job through its first effective optimizer step to confirm checkpoint source, supervised tokens/anchors, and finite loss and gradients.
 ---
 
 # Training Preflight & First-Step Health Check
@@ -11,8 +11,8 @@ Valid YAML can still launch an expensive multi-GPU TorchSpec job with silent or
 late-failing mismatches across the draft model, inference capture layers, loss
 objective, dataset filtering, or checkpoint recovery mode.
 
-Run this two-phase check with the **exact** config and CLI overrides intended
-for the launch:
+Run this three-phase check with the **exact** config and CLI overrides intended
+for the launch.
 
 1. **CPU-only preflight (`--validate-only`)** — runs the same resolution and
    validation path as `torchspec.train_entry` before Ray initialization or GPU
@@ -20,6 +20,8 @@ for the launch:
 2. **First-step health check** — follows the launched job through its first
    effective optimizer step and verifies observed checkpoint source, supervised
    tokens/anchors, and finite loss/gradients from the actual logs.
+3. **First-step health report** — records the preflight result, the checkpoint
+   state that was loaded, and the metrics observed at the first effective step.
 
 ## Phase 1 — CPU-Only Preflight
 
