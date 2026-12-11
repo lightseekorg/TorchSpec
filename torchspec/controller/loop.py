@@ -30,6 +30,7 @@ import ray
 import wandb
 from tqdm import tqdm
 
+from torchspec.controller import eval as eval_utils
 from torchspec.controller.eval import (
     generate_eval_cache,
     run_eval,
@@ -103,36 +104,36 @@ def _is_save_interval_step(step: int, interval: int) -> bool:
     return interval > 0 and step % interval == 0
 
 
-def _cleanup_old_checkpoints(checkpoint_dir: str | None, max_checkpoints: int) -> None:
-    """Delete old checkpoints, keeping only the most recent `max_checkpoints`.
-
-    Checkpoint directories are named ``iter_NNNNNNN`` where N is the step number.
-    The ``latest_checkpointed_iteration.txt`` and ``best_*`` files are preserved.
-    """
+def _cleanup_old_checkpoints(
+    checkpoint_dir: str | None, max_checkpoints: int, current_best: float = -float("inf")
+) -> float:
+    """Keep the most recent checkpoints and return the best score among them."""
     if not checkpoint_dir or max_checkpoints <= 0:
-        return
+        return current_best
 
     base_dir = Path(checkpoint_dir).expanduser()
     if not base_dir.exists():
-        return
+        return current_best
 
-    # Find all iter_* directories, sorted by step number
+    # Checkpoint save uses seven digits, expanding only for larger iteration numbers.
     iter_dirs = sorted(
-        (d for d in base_dir.iterdir() if d.is_dir() and re.match(r"iter_\d+", d.name)),
-        key=lambda d: int(re.search(r"\d+", d.name).group()),
+        (
+            d
+            for d in base_dir.iterdir()
+            if re.fullmatch(r"iter_(?:[0-9]{7}|[1-9][0-9]{7,})", d.name) and d.is_dir()
+        ),
+        key=lambda d: int(d.name.removeprefix("iter_")),
     )
 
-    if len(iter_dirs) <= max_checkpoints:
-        return
-
-    # Delete oldest checkpoints, keep the newest max_checkpoints
-    to_delete = iter_dirs[: len(iter_dirs) - max_checkpoints]
-    for old_dir in to_delete:
+    # Publish the new best before deleting the checkpoint the old pointer may name.
+    best_score = eval_utils.refresh_best_checkpoint(base_dir, iter_dirs[-max_checkpoints:])
+    for old_dir in iter_dirs[:-max_checkpoints]:
         logger.info(f"Removing old checkpoint: {old_dir}")
         try:
             shutil.rmtree(old_dir)
         except OSError as e:
             logger.warning(f"Failed to remove old checkpoint {old_dir}: {e}")
+    return best_score
 
 
 def _safe_training_cleanup(
@@ -432,9 +433,9 @@ def training_loop(
                 best_eval_score = update_checkpoint_eval_meta(
                     args.checkpoint_dir, completed_steps, eval_metrics, best_eval_score
                 )
-                max_ckpts = getattr(args, "max_checkpoints", 0)
-                if max_ckpts > 0:
-                    _cleanup_old_checkpoints(args.checkpoint_dir, max_ckpts)
+                best_eval_score = _cleanup_old_checkpoints(
+                    args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
+                )
 
             _maybe_sync_draft_weights(args, completed_steps, train_group, inference_engines)
 
@@ -460,9 +461,9 @@ def training_loop(
                     best_eval_score = update_checkpoint_eval_meta(
                         args.checkpoint_dir, completed_steps, eval_metrics, best_eval_score
                     )
-                    max_ckpts = getattr(args, "max_checkpoints", 0)
-                    if max_ckpts > 0:
-                        _cleanup_old_checkpoints(args.checkpoint_dir, max_ckpts)
+                    best_eval_score = _cleanup_old_checkpoints(
+                        args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
+                    )
 
                 if completed_steps < num_steps:
                     current_epoch += 1
@@ -502,9 +503,9 @@ def training_loop(
         best_eval_score = update_checkpoint_eval_meta(
             args.checkpoint_dir, completed_steps, eval_metrics, best_eval_score
         )
-        max_ckpts = getattr(args, "max_checkpoints", 0)
-        if max_ckpts > 0:
-            _cleanup_old_checkpoints(args.checkpoint_dir, max_ckpts)
+        _cleanup_old_checkpoints(
+            args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
+        )
 
     final_status = ray.get(controller.get_full_status.remote())
     logger.info(
