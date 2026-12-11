@@ -3,7 +3,7 @@ name: training-preflight
 description: Use before launching or verifying a TorchSpec prefill training run (Eagle3, DFlash, DFlash2, DSpark) — runs the CPU-only `--validate-only` preflight with the exact launch arguments and follows the submitted job through its first effective optimizer step to confirm checkpoint source, supervised tokens/anchors, and finite loss and gradients.
 ---
 
-# Training Preflight & First-Step Health Check
+# Training preflight and first-step health check
 
 ## Overview
 
@@ -23,7 +23,7 @@ for the launch.
 3. **First-step health report** — records the preflight result, the checkpoint
    state that was loaded, and the metrics observed at the first effective step.
 
-## Phase 1 — CPU-Only Preflight
+## CPU-only preflight
 
 Run preflight with the exact config file and every CLI dotlist override that
 will be passed to the real launch (do not omit overrides or substitute another
@@ -53,7 +53,7 @@ Inspect the reported effective values and their provenance tags (`[default]`,
 | Loss objective | Active loss weights are non-zero (`dspark_*_alpha`, `dflash_*_alpha`, `dflash2_selector_loss_alpha`, or `ploss_weights`); `dataset.min_loss_tokens >= 2 * dflash_block_size` for DFlash/DFlash2/DSpark |
 | Checkpoint & recovery mode | `checkpoint.mode` and `checkpoint.restores_optimizer` match intent (see table below) |
 
-### Warm Start vs. Failure Recovery
+### Warm start vs. failure recovery
 
 Never confuse weights-only warm starts with failure recovery:
 
@@ -68,13 +68,13 @@ Preflight checks the DCP file layout and reads the CPU RNG artifact. Confirm tha
 the trainer actually loaded the components the report found. Normal startup
 logs a warning when the scheduler or RNG state is absent.
 
-## Phase 2 — Launch and Follow Through the First Effective Optimizer Step
+## Launch and follow through the first effective optimizer step
 
 Submit the job using the exact same `--config` and overrides (dropping
 `--validate-only` / `--json`), capturing both stdout and stderr to a log file
 (for example `running_logs/<run>.log` or a launch-specific log).
 
-### 1. Track startup and locate rank-0 `TrainerActor` logs
+### Track startup and locate rank-0 `TrainerActor` logs
 
 Refer to `docs/debugging_ray_jobs.md` for startup phases and `RAY_TEMP_DIR`
 paths. Confirm rank-0 `TrainerActor` initialization in the driver log or worker
@@ -92,7 +92,7 @@ Cross-check the observed lines against the preflight `checkpoint.mode`:
 - `resume`: must show **both** `Loaded model from <iter>/model` **and** `Loaded optimizer from <iter>/optimizer`.
 - `scratch`: must show none of the checkpoint load lines above.
 
-### 2. Wait for the first effective optimizer step
+### Wait for the first effective optimizer step
 
 Watch the driver log for `TRAIN_STEP`:
 
@@ -120,7 +120,7 @@ Important runtime details when checking step 1:
   step with non-finite `grad_norm` or `loss` is **not** an effective optimizer
   step.
 
-## Phase 3 — Required First-Step Health Report
+## First-step health report
 
 Once the first effective optimizer step is observed (or if startup fails),
 report these exact items backed by the observed preflight and log output:
@@ -135,7 +135,7 @@ report these exact items backed by the observed preflight and log output:
 4. **Loss and gradient finiteness**: observed `step`, `loss` (finite), and
    `grad_norm` (finite and `> 0`). Confirm the optimizer step was effective.
 
-## Debugging Table
+## Debugging table
 
 | Symptom | Likely cause | Action |
 |---|---|---|
@@ -147,7 +147,7 @@ report these exact items backed by the observed preflight and log output:
 | `TRAIN_STEP` shows `loss=nan`/`inf` or `grad_norm=nan`/`inf` | Numerical instability, unnormalized pre-norm hidden states, or bad LR/init | Check `inference.last_hidden_states_prenorm`, `model.norm_key`, `training.learning_rate`, and `max_grad_norm` |
 | No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | Check `docs/debugging_ray_jobs.md` and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
 
-## Red Flags — Do Not Declare Healthy
+## Conditions that flag an unhealthy run
 
 - Launching without running `--validate-only` on the exact final CLI overrides.
 - Declaring a run healthy before observing the first effective `TRAIN_STEP` line.
