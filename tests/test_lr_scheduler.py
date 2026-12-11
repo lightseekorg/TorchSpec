@@ -229,6 +229,91 @@ def test_resolve_wsd_decay_params_handles_default_training_config_for_dflash_and
     )
 
 
+@pytest.mark.parametrize("num_train_steps", [1, 2, 3, 4])
+@pytest.mark.parametrize("prefer_dflash_keys", [True, False])
+def test_short_wsd_runs_with_positive_default_ratio_clamp_to_one_decay_step(
+    num_train_steps: int, prefer_dflash_keys: bool
+):
+    from torchspec.controller.setup import auto_calculate_training_steps
+
+    cfg = TrainingConfig(lr_decay_style="WSD", num_train_steps=num_train_steps)
+    args = SimpleNamespace(
+        global_batch_size=2,
+        per_dp_rank_batch_size=2,
+        dp_size=1,
+        draft_accumulation_steps=1,
+        num_train_steps=cfg.num_train_steps,
+        lr_total_steps=cfg.lr_total_steps,
+        num_epochs=cfg.num_epochs,
+        lr_decay_style=cfg.lr_decay_style,
+        wsd_decay_ratio=cfg.wsd_decay_ratio,
+        wsd_decay_style=cfg.wsd_decay_style,
+        lr_wsd_decay_ratio=cfg.lr_wsd_decay_ratio,
+        lr_wsd_decay_style=cfg.lr_wsd_decay_style,
+        warmup_ratio=cfg.warmup_ratio,
+    )
+    auto_calculate_training_steps(args, dataset_size=8)
+    assert args.lr_total_steps == num_train_steps
+
+    wsd_steps, wsd_style = lr_mod.resolve_wsd_decay_params(
+        args, total_steps=args.lr_total_steps, prefer_dflash_keys=prefer_dflash_keys
+    )
+    assert (wsd_steps, wsd_style) == (1, "cosine")
+
+    opt = _make_optimizer(lr=cfg.learning_rate)
+    sched = LRSchedulerWithWarmup(
+        opt,
+        max_lr=cfg.learning_rate,
+        total_steps=args.lr_total_steps,
+        warmup_steps=int(args.warmup_ratio * args.lr_total_steps),
+        min_lr=0.0,
+        decay_style="WSD",
+        wsd_decay_steps=wsd_steps,
+        wsd_decay_style=wsd_style,
+    )
+    assert _step_to(sched, num_train_steps) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    ("ratio", "total_steps"),
+    [(0.0, 4), (0.0, 100), (-0.05, 4), (-0.2, 100), (1.5, 10)],
+)
+def test_wsd_zero_negative_or_oversized_ratio_still_rejected(ratio: float, total_steps: int):
+    cfg = TrainingConfig(
+        lr_decay_style="WSD",
+        wsd_decay_ratio=ratio,
+        lr_wsd_decay_ratio=ratio,
+    )
+    for prefer_dflash_keys in (True, False):
+        wsd_steps, wsd_style = lr_mod.resolve_wsd_decay_params(
+            cfg, total_steps=total_steps, prefer_dflash_keys=prefer_dflash_keys
+        )
+        opt = _make_optimizer(lr=cfg.learning_rate)
+        with pytest.raises(ValueError, match="wsd_decay_steps"):
+            LRSchedulerWithWarmup(
+                opt,
+                max_lr=cfg.learning_rate,
+                total_steps=total_steps,
+                warmup_steps=0,
+                decay_style="WSD",
+                wsd_decay_steps=wsd_steps,
+                wsd_decay_style=wsd_style,
+            )
+
+
+@pytest.mark.parametrize("bad_ratio", [float("nan"), float("inf"), -float("inf"), True])
+def test_resolve_wsd_decay_params_rejects_non_finite_or_bool_ratio(bad_ratio):
+    ns = SimpleNamespace(
+        lr_decay_style="WSD",
+        wsd_decay_ratio=bad_ratio,
+        lr_wsd_decay_ratio=bad_ratio,
+        wsd_decay_style="cosine",
+        lr_wsd_decay_style="cosine",
+    )
+    with pytest.raises(ValueError, match="wsd_decay_ratio"):
+        lr_mod.resolve_wsd_decay_params(ns, total_steps=10, prefer_dflash_keys=True)
+
+
 def test_get_lr_scheduler_from_args_wsd_defaults_style_and_cosine_helper():
     opt = _make_optimizer(lr=2e-3)
     args = SimpleNamespace(

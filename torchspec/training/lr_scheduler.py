@@ -279,7 +279,7 @@ def resolve_wsd_decay_params(
     Using explicit ``None`` fallbacks prevents ``wsd_decay_style=None`` from
     shadowing the default or ``lr_wsd_decay_style`` and crashing late in training.
     """
-    if getattr(args, "lr_decay_style", "cosine") != "WSD" or not total_steps:
+    if getattr(args, "lr_decay_style", "cosine") != "WSD" or not total_steps or total_steps <= 0:
         return None, None
 
     if prefer_dflash_keys:
@@ -295,9 +295,17 @@ def resolve_wsd_decay_params(
 
     if wsd_ratio is None:
         wsd_ratio = 0.2
+    if isinstance(wsd_ratio, bool) or not math.isfinite(float(wsd_ratio)):
+        raise ValueError(f"wsd_decay_ratio must be a finite number, got {wsd_ratio!r}")
+    wsd_ratio_f = float(wsd_ratio)
     if wsd_style is None:
         wsd_style = "cosine"
-    return int(wsd_ratio * total_steps), wsd_style
+    wsd_decay_steps = int(wsd_ratio_f * total_steps)
+    if wsd_ratio_f > 0.0:
+        # Short runs (e.g. 1-4 steps with default 0.2 ratio) floor to 0; keep positive ratios valid
+        # while still letting zero, negative, or oversized ratios fail validation.
+        wsd_decay_steps = max(1, wsd_decay_steps)
+    return wsd_decay_steps, wsd_style
 
 
 def get_lr_scheduler_from_args(args, optimizer: torch.optim.Optimizer) -> LRSchedulerWithWarmup:
