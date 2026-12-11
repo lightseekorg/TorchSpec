@@ -20,6 +20,8 @@
 
 """Unified learning rate schedulers for torchspec training."""
 
+from __future__ import annotations
+
 import math
 from typing import Literal, Optional
 
@@ -30,6 +32,20 @@ from torchspec.utils.logging import logger
 
 DecayStyle = Literal["constant", "linear", "cosine", "inverse-square-root", "WSD"]
 WSDDecayStyle = Literal["linear", "cosine", "exponential", "minus_sqrt"]
+
+VALID_DECAY_STYLES: tuple[str, ...] = (
+    "constant",
+    "linear",
+    "cosine",
+    "inverse-square-root",
+    "WSD",
+)
+VALID_WSD_DECAY_STYLES: tuple[str, ...] = (
+    "linear",
+    "cosine",
+    "exponential",
+    "minus_sqrt",
+)
 
 
 class LRSchedulerWithWarmup(LRScheduler):
@@ -73,14 +89,44 @@ class LRSchedulerWithWarmup(LRScheduler):
         self.wsd_decay_steps = wsd_decay_steps
         self.wsd_decay_style = wsd_decay_style
 
-        assert self.min_lr >= 0.0
-        assert self.max_lr >= self.min_lr
-        assert self.init_lr <= self.max_lr
-        assert self.total_steps > 0
-        assert self.warmup_steps < self.total_steps
+        if self.decay_style not in VALID_DECAY_STYLES:
+            raise ValueError(
+                f"Unknown decay style: {self.decay_style!r}; "
+                f"expected one of {', '.join(VALID_DECAY_STYLES)}"
+            )
+        if not math.isfinite(self.min_lr) or self.min_lr < 0.0:
+            raise ValueError(f"min_lr must be finite and >= 0, got {self.min_lr}")
+        if not math.isfinite(self.max_lr) or self.max_lr < self.min_lr:
+            raise ValueError(
+                f"max_lr must be finite and >= min_lr ({self.min_lr}), got {self.max_lr}"
+            )
+        if not math.isfinite(self.init_lr) or self.init_lr < 0.0 or self.init_lr > self.max_lr:
+            raise ValueError(
+                f"init_lr must be finite and in [0, max_lr] ([0, {self.max_lr}]), got {self.init_lr}"
+            )
+        if self.total_steps <= 0:
+            raise ValueError(f"total_steps must be positive, got {self.total_steps}")
+        if self.warmup_steps < 0 or self.warmup_steps >= self.total_steps:
+            raise ValueError(
+                f"warmup_steps must be in [0, total_steps) ([0, {self.total_steps})), "
+                f"got {self.warmup_steps}"
+            )
 
         if self.decay_style == "WSD":
-            assert self.wsd_decay_steps is not None, "WSD decay requires wsd_decay_steps"
+            if self.wsd_decay_steps is None:
+                raise ValueError("WSD decay requires wsd_decay_steps")
+            self.wsd_decay_steps = int(self.wsd_decay_steps)
+            max_wsd_steps = self.total_steps - self.warmup_steps
+            if self.wsd_decay_steps <= 0 or self.wsd_decay_steps > max_wsd_steps:
+                raise ValueError(
+                    f"wsd_decay_steps must be in [1, total_steps - warmup_steps] "
+                    f"([1, {max_wsd_steps}]), got {self.wsd_decay_steps}"
+                )
+            if self.wsd_decay_style not in VALID_WSD_DECAY_STYLES:
+                raise ValueError(
+                    f"Unknown WSD decay style: {self.wsd_decay_style!r}; "
+                    f"expected one of {', '.join(VALID_WSD_DECAY_STYLES)}"
+                )
 
         super().__init__(optimizer, last_epoch)
 
@@ -220,6 +266,40 @@ def get_lr_scheduler(
     )
 
 
+def resolve_wsd_decay_params(
+    args,
+    total_steps: Optional[int],
+    *,
+    prefer_dflash_keys: bool = False,
+) -> tuple[Optional[int], Optional[str]]:
+    """Resolve ``(wsd_decay_steps, wsd_decay_style)`` for WSD schedules.
+
+    ``TrainingConfig`` exposes both ``lr_wsd_decay_*`` (default ``"cosine"``) and
+    DFlash-specific ``wsd_decay_*`` (with ``wsd_decay_style=None`` by default).
+    Using explicit ``None`` fallbacks prevents ``wsd_decay_style=None`` from
+    shadowing the default or ``lr_wsd_decay_style`` and crashing late in training.
+    """
+    if getattr(args, "lr_decay_style", "cosine") != "WSD" or not total_steps:
+        return None, None
+
+    if prefer_dflash_keys:
+        wsd_ratio = getattr(args, "wsd_decay_ratio", None)
+        if wsd_ratio is None:
+            wsd_ratio = getattr(args, "lr_wsd_decay_ratio", None)
+        wsd_style = getattr(args, "wsd_decay_style", None)
+        if wsd_style is None:
+            wsd_style = getattr(args, "lr_wsd_decay_style", None)
+    else:
+        wsd_ratio = getattr(args, "lr_wsd_decay_ratio", None)
+        wsd_style = getattr(args, "lr_wsd_decay_style", None)
+
+    if wsd_ratio is None:
+        wsd_ratio = 0.2
+    if wsd_style is None:
+        wsd_style = "cosine"
+    return int(wsd_ratio * total_steps), wsd_style
+
+
 def get_lr_scheduler_from_args(args, optimizer: torch.optim.Optimizer) -> LRSchedulerWithWarmup:
     """Create scheduler from training args namespace (for FSDP actor compatibility).
 
@@ -246,7 +326,11 @@ def get_lr_scheduler_from_args(args, optimizer: torch.optim.Optimizer) -> LRSche
     else:
         warmup_steps = getattr(args, "lr_warmup_iters", 0)
 
+    decay_style = getattr(args, "lr_decay_style", "cosine")
     wsd_decay_steps = getattr(args, "lr_wsd_decay_iters", None)
+    wsd_decay_style = getattr(args, "lr_wsd_decay_style", None)
+    if decay_style == "WSD" and wsd_decay_style is None:
+        wsd_decay_style = "cosine"
 
     return LRSchedulerWithWarmup(
         optimizer,
@@ -255,7 +339,7 @@ def get_lr_scheduler_from_args(args, optimizer: torch.optim.Optimizer) -> LRSche
         warmup_steps=warmup_steps,
         min_lr=getattr(args, "min_lr", 0.0),
         init_lr=getattr(args, "lr_warmup_init", 0.0),
-        decay_style=getattr(args, "lr_decay_style", "cosine"),
+        decay_style=decay_style,
         wsd_decay_steps=wsd_decay_steps,
-        wsd_decay_style=getattr(args, "lr_wsd_decay_style", None),
+        wsd_decay_style=wsd_decay_style,
     )
