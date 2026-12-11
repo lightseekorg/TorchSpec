@@ -189,3 +189,21 @@ def test_model_only_checkpoint_requires_continual_training(cpu_checkpoint_dir):
     fresh.args.continual_training = False
     with pytest.raises(RuntimeError, match="No optimizer checkpoint"):
         checkpoint.load(fresh)
+
+
+def test_model_restore_failure_cannot_start_training_from_scratch(tmp_path):
+    model_dir = tmp_path / "iter_0000001" / "model"
+    model_dir.mkdir(parents=True)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+    actor = SimpleNamespace(
+        args=SimpleNamespace(load_path=tmp_path),
+        model=torch.nn.Linear(1, 1),
+    )
+
+    with (
+        patch.object(checkpoint.dcp, "load", side_effect=OSError("shard became unreadable")),
+        pytest.raises(
+            RuntimeError, match="Failed to load model checkpoint.*shard became unreadable"
+        ),
+    ):
+        checkpoint.load(actor)

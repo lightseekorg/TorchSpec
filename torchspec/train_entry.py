@@ -21,6 +21,7 @@
 """Training entry point for Eagle3 speculative decoding."""
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -33,30 +34,17 @@ from collections import namedtuple
 from contextlib import contextmanager
 from typing import Any, Generator
 
-import ray
-import torch
 from omegaconf import OmegaConf
-from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from torchspec import AutoDraftModelConfig
-from torchspec.config.train_config import config_to_flat_args, load_config
-from torchspec.config.utils import generate_draft_model_config
-from torchspec.controller import (
-    AsyncTrainingController,
-    auto_calculate_training_steps,
-    build_mooncake_config,
-    run_training_loop,
-    setup_async_training_with_engines,
+from torchspec.config.preflight import (
+    resolve_and_validate_config,
+    resolve_batch_size,
+    resolve_draft_model_config,
+    validate_and_configure_dflash,
+    validate_checkpoint_config,
+    validate_usp_args,
 )
-from torchspec.inference.factory import prepare_inference_engines
-from torchspec.ray.placement_group import (
-    allocate_train_group,
-    create_placement_groups,
-)
-from torchspec.training.trainer_actor import TrainerActor
-from torchspec.transfer.mooncake.utils import launch_mooncake_master
-from torchspec.utils.env import get_torchspec_env_vars
-from torchspec.utils.logging import init_tracking, logger
+from torchspec.utils.logging import logger
 
 _Phase = namedtuple("_Phase", ["name", "duration", "is_async", "blocked"])
 
@@ -82,6 +70,8 @@ class _InitTimer:
 
     def wait(self, name: str, refs) -> Any:
         """Wrap ray.get for async phases. Returns the result."""
+        import ray
+
         if name not in self._pending:
             raise ValueError(f"No async phase '{name}' was started via begin_async()")
         t_before = time.time()
@@ -105,7 +95,7 @@ class _InitTimer:
 
 
 def parse_config():
-    """Parse YAML config and convert to flat args.
+    """Parse YAML config, run launch validation, and convert to flat args.
 
     Supports configs with sections matching the Config dataclass:
     model, dataset, training, debug, inference, logging, mooncake, decode.
@@ -117,51 +107,46 @@ def parse_config():
     parser = argparse.ArgumentParser(description="Eagle3 speculative decoding training")
     parser.add_argument("--config", "-c", type=str, required=True, help="Path to YAML config")
     parser.add_argument(
-        "--print-config-only", action="store_true", help="Print resolved config and exit"
+        "--print-config-only",
+        action="store_true",
+        help="Validate and print resolved config, then exit",
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Run CPU-only config preflight validation, report effective values/sources, and exit",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="preflight_json",
+        help="Emit the --validate-only preflight report as JSON",
     )
 
     args, unknown = parser.parse_known_args()
+    dry_run = args.validate_only or args.print_config_only
 
-    config = load_config(
-        config_path=args.config, cli_args=unknown if unknown else None, save_snapshot=True
+    config, flat_args, report = resolve_and_validate_config(
+        config_path=args.config,
+        cli_args=unknown if unknown else None,
+        save_snapshot=not dry_run,
+        allow_target_autogenerate=False,
+        allow_remote_target_config=not dry_run,
     )
 
+    if args.validate_only:
+        if args.preflight_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(report.format_text())
+        sys.exit(0)
+
     logger.info("Resolved config:\n%s", OmegaConf.to_yaml(config))
+    for warning in report.warnings:
+        logger.warning("%s", warning)
 
     if args.print_config_only:
         sys.exit(0)
-
-    flat_args = config_to_flat_args(config)
-
-    flat_args.rank = 0
-    flat_args.world_size = flat_args.training_num_nodes * flat_args.training_num_gpus_per_node
-
-    defaults = {
-        "colocate": False,
-        "dp_size": None,
-        "save_debug_train_data": None,
-    }
-    for key, value in defaults.items():
-        if not hasattr(flat_args, key) or getattr(flat_args, key) is None:
-            setattr(flat_args, key, value)
-
-    _resolve_batch_size(flat_args)
-    _validate_usp_args(flat_args)
-
-    if (
-        getattr(flat_args, "inference_engine_type", None) == "offline"
-        and getattr(flat_args, "max_sample_pool_size", 0) <= 0
-    ):
-        flat_args.max_sample_pool_size = max(
-            flat_args.global_batch_size,
-            getattr(flat_args, "inference_batch_size", 1)
-            * getattr(flat_args, "offline_num_engines", 1)
-            * 2,
-        )
-        logger.info(
-            "Offline replay set max_sample_pool_size=%d for bounded Mooncake staging",
-            flat_args.max_sample_pool_size,
-        )
 
     return flat_args
 
@@ -183,79 +168,16 @@ def _maybe_create_scratch_draft(args, train_group):
 
 def _resolve_batch_size(args):
     """Derive dp_size, per_dp_rank_batch_size, dispatch_batch_size, and global_batch_size."""
-    world_size = args.training_num_nodes * args.training_num_gpus_per_node
-    if getattr(args, "attention_backend", None) == "usp":
-        sp_size = getattr(args, "sp_ulysses_size", 1) * getattr(args, "sp_ring_size", 1)
-        if sp_size <= 0:
-            raise ValueError(f"USP requires positive sp_size, got {sp_size}")
-        if world_size % sp_size != 0:
-            raise ValueError(
-                f"world_size ({world_size}) must be divisible by USP sp_size ({sp_size})"
-            )
-        dp_size = getattr(args, "dp_size", None) or (world_size // sp_size)
-        if dp_size * sp_size != world_size:
-            raise ValueError(
-                f"dp_size ({dp_size}) * sp_size ({sp_size}) must equal world_size ({world_size})"
-            )
-        args.dp_size = dp_size
-        args.sp_size = sp_size
-        args.per_dp_rank_batch_size = 1
-    else:
-        dp_size = getattr(args, "dp_size", None) or world_size
-        args.dp_size = dp_size
-        sp_size = getattr(args, "sp_size", None)
-        if sp_size is not None and sp_size != 1:
-            raise NotImplementedError(
-                f"Sequence parallel is not yet supported (got sp_size={sp_size})"
-            )
-        sp_size = sp_size or 1
-        args.per_dp_rank_batch_size = args.micro_batch_size * sp_size
-
-    accumulation_steps = getattr(args, "draft_accumulation_steps", 1)
-    args.global_batch_size = args.per_dp_rank_batch_size * dp_size * accumulation_steps
+    resolve_batch_size(args)
 
 
 def _validate_usp_args(args) -> None:
-    if getattr(args, "attention_backend", None) != "usp":
-        return
-
-    sp_size = getattr(args, "sp_size", None)
-    if sp_size is None:
-        sp_size = getattr(args, "sp_ulysses_size", 1) * getattr(args, "sp_ring_size", 1)
-    if sp_size <= 1:
-        raise NotImplementedError(f"USP requires sp_size > 1, got {sp_size}")
-
-    inference_engine_type = getattr(args, "inference_engine_type", "sgl")
-    if inference_engine_type != "sgl":
-        raise ValueError(
-            f"USP currently only supports inference_engine_type=sgl, got {inference_engine_type}"
-        )
-
-    fsdp_strategy = getattr(args, "fsdp_strategy", "REPLICATE").upper()
-    if fsdp_strategy != "REPLICATE":
-        raise NotImplementedError(
-            f"USP currently only supports fsdp_strategy=REPLICATE, got {fsdp_strategy}"
-        )
-
-    micro_batch_size = getattr(args, "micro_batch_size", 1)
-    if micro_batch_size != 1:
-        raise NotImplementedError(
-            f"USP currently only supports micro_batch_size=1, got {micro_batch_size}"
-        )
+    validate_usp_args(args)
 
 
 def _get_draft_model_config(args):
     """Resolve draft model config from args or auto-generate from target model."""
-
-    draft_config_path = getattr(args, "draft_model_config", None)
-    if draft_config_path is not None:
-        return AutoDraftModelConfig.from_file(draft_config_path)
-
-    config_dict = generate_draft_model_config(
-        target_model_path=args.target_model_path,
-        cache_dir=getattr(args, "model_download_dir", None),
-    )
-    return AutoDraftModelConfig.from_dict(config_dict)
+    return resolve_draft_model_config(args, allow_target_autogenerate=True)
 
 
 def _validate_and_configure_dflash(args, draft_model_config) -> None:
@@ -263,64 +185,7 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
 
     Called before dataset loading to fail fast on misconfigurations.
     """
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
-
-    if not isinstance(draft_model_config, DFlashConfig):
-        return
-
-    is_dflash2 = isinstance(draft_model_config, DFlash2Config)
-    is_dspark = isinstance(draft_model_config, DSparkConfig)
-    algo = "DFlash2" if is_dflash2 else "DSpark" if is_dspark else "DFlash"
-
-    if is_dflash2 and getattr(args, "attention_backend", None) == "usp":
-        raise ValueError("DFlash2 does not support training.attention_backend=usp.")
-
-    engine_type = getattr(args, "inference_engine_type", "hf")
-    if engine_type not in ("vllm", "sgl", "trtllm", "offline"):
-        raise NotImplementedError(
-            f"{algo} supports inference_engine_type in "
-            f"('vllm', 'sgl', 'trtllm', 'offline'), got '{engine_type}'."
-        )
-    if getattr(args, "defer_tokenization", False):
-        raise NotImplementedError(f"{algo} does not support defer_tokenization=True.")
-    block_size = getattr(args, "dflash_block_size", 16)
-    if is_dflash2 and block_size != draft_model_config.block_size:
-        raise ValueError(
-            "training.dflash_block_size must match dflash_config.block_size "
-            f"({block_size} != {draft_model_config.block_size})."
-        )
-    num_target_layers = getattr(args, "dflash_num_target_layers", 5)
-    if is_dflash2 and num_target_layers != draft_model_config.num_target_layers:
-        raise ValueError(
-            "training.dflash_num_target_layers must match the number of "
-            f"dflash_config.target_layer_ids ({num_target_layers} != "
-            f"{draft_model_config.num_target_layers})."
-        )
-    min_loss = getattr(args, "min_loss_tokens", 0)
-    if min_loss < 2 * block_size:
-        raise ValueError(
-            f"{algo} requires dataset.min_loss_tokens >= 2 * training.dflash_block_size "
-            f"({min_loss} < {2 * block_size}). Set dataset.min_loss_tokens={2 * block_size}."
-        )
-
-    target_layer_ids = getattr(draft_model_config, "target_layer_ids", None)
-    if not getattr(args, "aux_hidden_states_layers", None):
-        from torchspec.models.draft.dflash import build_target_layer_ids
-
-        if target_layer_ids is None:
-            num_target = getattr(draft_model_config, "num_target_layers", 5)
-            target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", 36)
-            target_layer_ids = build_target_layer_ids(num_target, target_num_hidden)
-        args.aux_hidden_states_layers = target_layer_ids
-        logger.info(f"{algo}: set aux_hidden_states_layers = {target_layer_ids}")
-    elif is_dflash2 and list(args.aux_hidden_states_layers) != list(target_layer_ids):
-        raise ValueError(
-            "inference.aux_hidden_states_layers must match "
-            f"dflash_config.target_layer_ids ({list(args.aux_hidden_states_layers)} != "
-            f"{list(target_layer_ids)})."
-        )
+    validate_and_configure_dflash(args, draft_model_config, allow_remote_target_config=True)
 
 
 def train_async_no_generation(args):
@@ -330,6 +195,27 @@ def train_async_no_generation(args):
     with speculative decoding. Uses distributed Ray actors with placement groups.
     Engines store tensors in mooncake and return keys to AsyncInferenceManager.
     """
+    import ray
+    import torch
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    from torchspec.controller import (
+        AsyncTrainingController,
+        auto_calculate_training_steps,
+        build_mooncake_config,
+        run_training_loop,
+        setup_async_training_with_engines,
+    )
+    from torchspec.inference.factory import prepare_inference_engines
+    from torchspec.ray.placement_group import (
+        allocate_train_group,
+        create_placement_groups,
+    )
+    from torchspec.training.trainer_actor import TrainerActor
+    from torchspec.transfer.mooncake.utils import launch_mooncake_master
+    from torchspec.utils.env import get_torchspec_env_vars
+    from torchspec.utils.logging import init_tracking
+
     if (
         getattr(args, "train_with_decode", False)
         and getattr(args, "inference_engine_type", "sgl") != "sgl"
@@ -345,6 +231,14 @@ def train_async_no_generation(args):
         offline_dataset = OfflineDataset(args.offline_data_path)
         configure_offline_args(offline_dataset, args)
 
+    # Resolve & validate draft model config and checkpoint settings before tracking or Ray actors.
+    draft_model_config = getattr(args, "draft_model_config_obj", None)
+    if draft_model_config is None:
+        draft_model_config = _get_draft_model_config(args)
+        args.draft_model_config_obj = draft_model_config
+    _validate_and_configure_dflash(args, draft_model_config)
+    validate_checkpoint_config(args)
+
     init_tracking(args)
     timer = _InitTimer()
 
@@ -355,13 +249,6 @@ def train_async_no_generation(args):
             runtime_env={"env_vars": get_torchspec_env_vars()},
             scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=driver_node_id, soft=False),
         ).remote(args, args.dp_size)
-
-    # [1.5] Parse draft config + DFlash validation (before any async work)
-    with timer.phase("Parse draft model config"):
-        draft_model_config = _get_draft_model_config(args)
-        args.draft_model_config_obj = draft_model_config
-
-        _validate_and_configure_dflash(args, draft_model_config)
 
     # [2] Kick off dataset loading on controller (async — runs on actor while driver continues)
     timer.begin_async("Dataset loading")

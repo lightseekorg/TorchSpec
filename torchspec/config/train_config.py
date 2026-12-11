@@ -223,6 +223,7 @@ _ALWAYS_LOCAL_PATH_KEYS = (
     "model_download_dir",
     "inference.offline.data_path",
     "model.initial_draft_model_path",
+    "training.load_path",
 )
 _DATA_PATH_KEYS = ("dataset.train_data_path", "dataset.eval_data_path")
 
