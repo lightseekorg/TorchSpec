@@ -31,9 +31,9 @@ config):
 
 ```bash
 python -m torchspec.train_entry \
-  --config <path/to/config.yaml> \
+  --config <PATH_TO_CONFIG_YAML> \
   --validate-only \
-  <launch overrides...>
+  <LAUNCH_OVERRIDES>...
 ```
 
 Add `--json` when you want machine-readable output. The command runs on CPU
@@ -60,9 +60,9 @@ Never confuse weights-only warm starts with failure recovery:
 | Intent | Config knobs | `checkpoint.mode` | `restores_optimizer` |
 |---|---|---|---|
 | Fresh training | Both paths `null` | `scratch` | `false` |
-| Weights-only warm start (published serving draft) | `model.initial_draft_model_path=<dir or model.safetensors>` | `warm_start_initial_draft` | `false` |
-| Weights-only warm start (DCP checkpoint, fresh optimizer/LR/RNG) | `training.load_path=<ckpt_root>` + `training.continual_training=true` | `warm_start_continual` | `false` |
-| Failure recovery / resume (restores model + optimizer + scheduler + RNG) | `training.load_path=<ckpt_root>` + `training.continual_training=false` | `resume` | `true` |
+| Weights-only warm start (published serving draft) | `model.initial_draft_model_path=<MODEL_PATH>` (directory or `model.safetensors`) | `warm_start_initial_draft` | `false` |
+| Weights-only warm start (DCP checkpoint, fresh optimizer/LR/RNG) | `training.load_path=<CHECKPOINT_ROOT>` + `training.continual_training=true` | `warm_start_continual` | `false` |
+| Failure recovery / resume (restores model + optimizer + scheduler + RNG) | `training.load_path=<CHECKPOINT_ROOT>` + `training.continual_training=false` | `resume` | `true` |
 
 Preflight checks the DCP file layout and reads the CPU RNG artifact. Confirm that
 the trainer actually loaded the components the report found. Normal startup
@@ -72,7 +72,7 @@ logs a warning when the scheduler or RNG state is absent.
 
 Submit the job using the exact same `--config` and overrides (dropping
 `--validate-only` / `--json`), capturing both stdout and stderr to a log file
-(for example `running_logs/<run>.log` or a launch-specific log).
+(for example `running_logs/<RUN>.log` or a launch-specific log).
 
 ### Track startup and locate rank-0 `TrainerActor` logs
 
@@ -82,14 +82,14 @@ stderr:
 
 ```bash
 grep -E "Loaded [0-9]+ initial draft tensors|Loaded initial draft weights|Loaded model from|Loaded optimizer from|Loaded LR scheduler from|Loaded fp32 master params|Synced optimizer fp32 master params|Draft model:|DFlash draft model:" \
-  <driver_log> "$RAY_TEMP_DIR"/session_latest/logs/worker-*.err
+  "<DRIVER_LOG>" "$RAY_TEMP_DIR"/session_latest/logs/worker-*.err
 ```
 
 Cross-check the observed lines against the preflight `checkpoint.mode`:
 
-- `warm_start_initial_draft`: must show `Loaded <N> initial draft tensors from <path>` (and no `Loaded optimizer from`).
-- `warm_start_continual`: must show `Loaded model from <iter>/model` and either `Loaded fp32 master params from <iter>/optimizer` or `Synced optimizer fp32 master params from bf16 model weights`, with **no** `Loaded optimizer from`.
-- `resume`: must show **both** `Loaded model from <iter>/model` **and** `Loaded optimizer from <iter>/optimizer`.
+- `warm_start_initial_draft`: must show `Loaded <N> initial draft tensors from <MODEL_PATH>` (and no `Loaded optimizer from`).
+- `warm_start_continual`: must show `Loaded model from <ITERATION>/model` and either `Loaded fp32 master params from <ITERATION>/optimizer` or `Synced optimizer fp32 master params from bf16 model weights`, with **no** `Loaded optimizer from`.
+- `resume`: must show **both** `Loaded model from <ITERATION>/model` **and** `Loaded optimizer from <ITERATION>/optimizer`.
 - `scratch`: must show none of the checkpoint load lines above.
 
 ### Wait for the first effective optimizer step
@@ -97,13 +97,13 @@ Cross-check the observed lines against the preflight `checkpoint.mode`:
 Watch the driver log for `TRAIN_STEP`:
 
 ```bash
-grep -E "TRAIN_STEP |COMPUTE_BREAKDOWN |TIMING step=|Traceback|RayActorError" <driver_log>
+grep -E "TRAIN_STEP |COMPUTE_BREAKDOWN |TIMING step=|Traceback|RayActorError" "<DRIVER_LOG>"
 ```
 
 Each emitted step logs:
 
 ```text
-TRAIN_STEP step=<N> loss=<float> grad_norm=<float> supervised_tokens=<int> [anchors=<int>]
+TRAIN_STEP step=<STEP> loss=<LOSS> grad_norm=<GRAD_NORM> supervised_tokens=<TOKEN_COUNT> [anchors=<ANCHOR_COUNT>]
 ```
 
 Important runtime details when checking step 1:
