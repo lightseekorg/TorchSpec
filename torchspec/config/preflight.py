@@ -464,6 +464,17 @@ def resolve_batch_size(args: argparse.Namespace) -> None:
 
 
 def validate_usp_args(args: argparse.Namespace) -> None:
+    """Check supported USP launch settings and skip other attention backends.
+
+    Args:
+        args: Flattened launch settings, including the sequence-parallel size.
+
+    Raises:
+        ValueError: USP is paired with an inference engine other than SGLang.
+        NotImplementedError: The sequence-parallel size is at most one, the
+            FSDP strategy differs from REPLICATE, or the micro-batch size differs
+            from one.
+    """
     if getattr(args, "attention_backend", None) != "usp":
         return
 
