@@ -22,6 +22,7 @@
 
 import hashlib
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -39,6 +40,9 @@ from torchspec.training.checkpoint import _read_checkpoint_metadata, _write_chec
 from torchspec.utils.logging import logger
 
 EVAL_CACHE_IDLE_TIMEOUT = 300.0
+_BEST_SCORE_KEY = "eval/simulated_acc_len"
+_BEST_TRACKER = "best_checkpointed_iteration.txt"
+_BEST_METADATA = "best_meta.json"
 
 
 @dataclass
@@ -67,6 +71,35 @@ def _check_idle_timeout(
         )
 
 
+def _write_best_checkpoint(base_dir: Path, iteration: int, metadata: dict) -> None:
+    _write_checkpoint_metadata(base_dir / _BEST_METADATA, metadata)
+    tracker = base_dir / _BEST_TRACKER
+    pending = tracker.with_suffix(".tmp")
+    pending.write_text(str(iteration))
+    pending.replace(tracker)
+
+
+def refresh_best_checkpoint(base_dir: Path, retained: list[Path]) -> float:
+    """Select the best scored checkpoint in the retention window."""
+    best_score = -math.inf
+    best = None
+    for checkpoint_dir in retained:
+        if not (checkpoint_dir / "model" / ".metadata").is_file():
+            continue
+        metadata = _read_checkpoint_metadata(checkpoint_dir / "meta.json")
+        score = metadata.get(_BEST_SCORE_KEY) if isinstance(metadata, dict) else None
+        if isinstance(score, (int, float)) and math.isfinite(score) and score > best_score:
+            best_score = score
+            best = (int(checkpoint_dir.name.removeprefix("iter_")), metadata)
+
+    if best is None:
+        (base_dir / _BEST_METADATA).unlink(missing_ok=True)
+        (base_dir / _BEST_TRACKER).unlink(missing_ok=True)
+    else:
+        _write_best_checkpoint(base_dir, *best)
+    return best_score
+
+
 def update_checkpoint_eval_meta(
     checkpoint_dir: str | None,
     step: int,
@@ -86,16 +119,15 @@ def update_checkpoint_eval_meta(
         logger.warning(f"Checkpoint meta.json not found at {meta_path}, skipping eval meta update")
         return current_best
 
-    for key in ("eval/avg_loss", "eval/avg_acc", "eval/simulated_acc_len"):
+    for key in ("eval/avg_loss", "eval/avg_acc", _BEST_SCORE_KEY):
         if key in eval_metrics:
             metadata[key] = eval_metrics[key]
     _write_checkpoint_metadata(meta_path, metadata)
 
-    score = eval_metrics.get("eval/simulated_acc_len")
-    if score is not None and score > current_best:
+    score = eval_metrics.get(_BEST_SCORE_KEY)
+    if score is not None and math.isfinite(score) and score > current_best:
         current_best = score
-        (base_dir / "best_checkpointed_iteration.txt").write_text(str(step_id))
-        _write_checkpoint_metadata(base_dir / "best_meta.json", metadata)
+        _write_best_checkpoint(base_dir, step_id, metadata)
         logger.info(f"New best checkpoint: iter_{step_id:07d} (simulated_acc_len={score:.2f})")
 
     return current_best
@@ -176,11 +208,11 @@ def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSet
 
     best_eval_score = -float("inf")
     if eval_enabled and args.checkpoint_dir:
-        best_meta_path = Path(args.checkpoint_dir).expanduser() / "best_meta.json"
+        best_meta_path = Path(args.checkpoint_dir).expanduser() / _BEST_METADATA
         if best_meta_path.exists():
             existing = _read_checkpoint_metadata(best_meta_path)
-            if "eval/simulated_acc_len" in existing:
-                best_eval_score = existing["eval/simulated_acc_len"]
+            if _BEST_SCORE_KEY in existing:
+                best_eval_score = existing[_BEST_SCORE_KEY]
                 logger.info(f"Resumed best eval score: {best_eval_score:.2f}")
 
     if eval_enabled:

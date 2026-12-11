@@ -1,11 +1,91 @@
+import json
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import torch
+import torch.distributed.checkpoint as dcp
 from omegaconf import OmegaConf
 
 from torchspec.controller import eval as eval_utils
 from torchspec.controller import loop
+from torchspec.training.checkpoint import resolve_resume_model_dir
+
+
+def _write_checkpoint(root, iteration, score=None):
+    checkpoint = root / f"iter_{iteration:07d}"
+    dcp.save(
+        {"weight": torch.tensor([iteration])}, checkpoint_id=checkpoint / "model", no_dist=True
+    )
+    metadata = {"iteration": iteration}
+    if score is not None:
+        metadata["eval/simulated_acc_len"] = score
+    (checkpoint / "meta.json").write_text(json.dumps(metadata))
+
+
+def test_checkpoint_rotation_reselects_best_retained_checkpoint(tmp_path):
+    _write_checkpoint(tmp_path, 1, 0.9)
+    _write_checkpoint(tmp_path, 2, 0.5)
+    _write_checkpoint(tmp_path, 3, 0.4)
+    latest = tmp_path / "latest_checkpointed_iteration.txt"
+    latest.write_text("3")
+    best_tracker = tmp_path / "best_checkpointed_iteration.txt"
+    best_tracker.write_text("1")
+    best_meta = tmp_path / "best_meta.json"
+    best_meta.write_text((tmp_path / "iter_0000001" / "meta.json").read_text())
+
+    score = loop._cleanup_old_checkpoints(str(tmp_path), 2)
+
+    assert sorted(path.name for path in tmp_path.iterdir() if path.is_dir()) == [
+        "iter_0000002",
+        "iter_0000003",
+    ]
+    latest_model = resolve_resume_model_dir(SimpleNamespace(load_path=str(tmp_path)))
+    assert latest_model == tmp_path / "iter_0000003" / "model"
+    state = {"weight": torch.zeros(1, dtype=torch.long)}
+    dcp.load(state, checkpoint_id=latest_model, no_dist=True)
+    assert state["weight"].tolist() == [3]
+    assert best_tracker.read_text() == "2"
+    assert json.loads(best_meta.read_text()) == {"iteration": 2, "eval/simulated_acc_len": 0.5}
+    assert score == 0.5
+
+    _write_checkpoint(tmp_path, 4)
+    eval_utils.update_checkpoint_eval_meta(str(tmp_path), 3, {"eval/simulated_acc_len": 0.6}, score)
+    assert best_tracker.read_text() == "4"
+
+
+def test_checkpoint_rotation_clears_best_when_no_retained_checkpoint_has_a_score(tmp_path):
+    _write_checkpoint(tmp_path, 1, 0.9)
+    _write_checkpoint(tmp_path, 2)
+    _write_checkpoint(tmp_path, 3, float("nan"))
+    best_tracker = tmp_path / "best_checkpointed_iteration.txt"
+    best_tracker.write_text("1")
+    best_meta = tmp_path / "best_meta.json"
+    best_meta.write_text((tmp_path / "iter_0000001" / "meta.json").read_text())
+
+    score = loop._cleanup_old_checkpoints(str(tmp_path), 2)
+
+    assert not best_tracker.exists()
+    assert not best_meta.exists()
+    assert score == -float("inf")
+
+
+def test_checkpoint_rotation_does_not_delete_best_if_metadata_update_fails(tmp_path):
+    _write_checkpoint(tmp_path, 1, 0.9)
+    _write_checkpoint(tmp_path, 2, 0.5)
+    best_tracker = tmp_path / "best_checkpointed_iteration.txt"
+    best_tracker.write_text("1")
+
+    with (
+        mock.patch.object(
+            eval_utils, "_write_checkpoint_metadata", side_effect=OSError("disk full")
+        ),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        loop._cleanup_old_checkpoints(str(tmp_path), 1)
+
+    assert best_tracker.read_text() == "1"
+    assert (tmp_path / "iter_0000001" / "model" / ".metadata").is_file()
 
 
 def test_write_training_metrics_logs_each_step_loss():
