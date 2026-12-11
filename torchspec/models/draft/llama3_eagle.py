@@ -246,9 +246,17 @@ try:
 except ImportError:
     _has_cute_dsl = False
 
-# Detect SM major version once at import time.
+# Detect SM major version lazily on first CUDA use so CPU-only imports and
+# preflight validation do not trigger CUDA lazy initialization.
 # SM90 (H100/H200) requires block_sparse_tensors in _flash_attn_bwd with mask_mod.
-_cuda_sm_major: int = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+_cuda_sm_major: int | None = None
+
+
+def _get_cuda_sm_major() -> int:
+    global _cuda_sm_major
+    if _cuda_sm_major is None:
+        _cuda_sm_major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+    return _cuda_sm_major
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -778,7 +786,7 @@ def get_eagle3_mask_mode() -> str:
 
 def _effective_mask_mode() -> str:
     """Return the effective mask mode, accounting for SM90 override."""
-    if _cuda_sm_major == 9:
+    if _get_cuda_sm_major() == 9:
         return "closure"
     return _EAGLE3_MASK_MODE
 
@@ -1105,7 +1113,7 @@ def _fa4_block_size() -> tuple:
     due to subtile_factor=2 (q_stage=2, two M-tiles per CTA).
     SM90 (Hopper) uses 128 x 128.
     """
-    if _cuda_sm_major >= 10:
+    if _get_cuda_sm_major() >= 10:
         return (256, 128)
     return (128, 128)
 
@@ -2333,7 +2341,7 @@ def warmup_flash_attention_masked(
 
     print_with_rank(
         f"Warming up flash_attn cute DSL kernels "
-        f"({len(buckets)} Q_LEN bucket(s): {buckets}, mode={mode}, sm_major={_cuda_sm_major})..."
+        f"({len(buckets)} Q_LEN bucket(s): {buckets}, mode={mode}, sm_major={_get_cuda_sm_major()})..."
     )
 
     for warmup_q_len in buckets:
