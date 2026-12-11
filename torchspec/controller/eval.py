@@ -72,6 +72,7 @@ def _check_idle_timeout(
 
 
 def _write_best_checkpoint(base_dir: Path, iteration: int, metadata: dict) -> None:
+    """Write best-checkpoint metadata before publishing the iteration pointer."""
     _write_checkpoint_metadata(base_dir / _BEST_METADATA, metadata)
     tracker = base_dir / _BEST_TRACKER
     pending = tracker.with_suffix(".tmp")
@@ -80,7 +81,15 @@ def _write_best_checkpoint(base_dir: Path, iteration: int, metadata: dict) -> No
 
 
 def refresh_best_checkpoint(base_dir: Path, retained: list[Path]) -> float:
-    """Select the best scored checkpoint in the retention window."""
+    """Publish the best scored checkpoint in the retention window.
+
+    Args:
+        base_dir: Directory that holds the best-checkpoint pointer and metadata.
+        retained: Checkpoint directories that will survive rotation.
+
+    Returns:
+        The highest finite retained score, or negative infinity if no score qualifies.
+    """
     best_score = -math.inf
     best = None
     for checkpoint_dir in retained:

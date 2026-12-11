@@ -30,9 +30,9 @@ import ray
 import wandb
 from tqdm import tqdm
 
+from torchspec.controller import eval as eval_utils
 from torchspec.controller.eval import (
     generate_eval_cache,
-    refresh_best_checkpoint,
     run_eval,
     setup_eval,
     update_checkpoint_eval_meta,
@@ -126,7 +126,7 @@ def _cleanup_old_checkpoints(
     )
 
     # Publish the new best before deleting the checkpoint the old pointer may name.
-    best_score = refresh_best_checkpoint(base_dir, iter_dirs[-max_checkpoints:])
+    best_score = eval_utils.refresh_best_checkpoint(base_dir, iter_dirs[-max_checkpoints:])
     for old_dir in iter_dirs[:-max_checkpoints]:
         logger.info(f"Removing old checkpoint: {old_dir}")
         try:

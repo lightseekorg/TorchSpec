@@ -9,7 +9,7 @@ from omegaconf import OmegaConf
 
 from torchspec.controller import eval as eval_utils
 from torchspec.controller import loop
-from torchspec.training.checkpoint import resolve_resume_model_dir
+from torchspec.training import checkpoint
 
 
 def _write_checkpoint(root, iteration, score=None):
@@ -40,7 +40,7 @@ def test_checkpoint_rotation_reselects_best_retained_checkpoint(tmp_path):
         "iter_0000002",
         "iter_0000003",
     ]
-    latest_model = resolve_resume_model_dir(SimpleNamespace(load_path=str(tmp_path)))
+    latest_model = checkpoint.resolve_resume_model_dir(SimpleNamespace(load_path=str(tmp_path)))
     assert latest_model == tmp_path / "iter_0000003" / "model"
     state = {"weight": torch.zeros(1, dtype=torch.long)}
     dcp.load(state, checkpoint_id=latest_model, no_dist=True)
