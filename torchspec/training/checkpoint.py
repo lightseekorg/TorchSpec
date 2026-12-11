@@ -401,9 +401,8 @@ def load(actor: Any) -> dict[str, Any] | None:
     try:
         dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
         logger.info(f"Loaded model from {model_dir}")
-    except Exception as e:
-        logger.error(f"Failed to load model from {model_dir}: {e}")
-        return None
+    except (Exception, dcp.CheckpointException) as e:
+        raise RuntimeError(f"Failed to load model checkpoint from {model_dir}: {e}") from e
 
     continual_training = getattr(actor.args, "continual_training", False)
 

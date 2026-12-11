@@ -22,13 +22,13 @@
 
 import hashlib
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import ray
-import torch
 import wandb
 from omegaconf import OmegaConf
 from tqdm import tqdm
@@ -43,24 +43,10 @@ from torchspec.training.checkpoint import _read_checkpoint_metadata, _write_chec
 from torchspec.utils.logging import logger
 
 EVAL_CACHE_IDLE_TIMEOUT = 300.0
+_BEST_SCORE_KEY = "eval/simulated_acc_len"
+_BEST_TRACKER = "best_checkpointed_iteration.txt"
+_BEST_METADATA = "best_meta.json"
 _LOCAL_DATASET_SUFFIXES = (".json", ".jsonl", ".parquet", ".arrow")
-
-
-def load_eval_cache_file(cache_dir: str, rank: int, *, dp_rank: int | None = None) -> list | None:
-    """Load one rank's cached eval batch list, returning None if missing or corrupt."""
-    path = os.path.join(cache_dir, f"eval_rank_{rank}.pt")
-    if not os.path.exists(path):
-        return None
-    log_rank = rank if dp_rank is None else dp_rank
-    try:
-        loaded = torch.load(path, weights_only=False, mmap=True)
-        if not isinstance(loaded, list):
-            raise TypeError(f"Expected list of eval batches, got {type(loaded).__name__}")
-    except Exception as e:
-        logger.warning(f"[Rank {log_rank}] Corrupt eval cache at {path}, ignoring: {e}")
-        return None
-    logger.info(f"[Rank {log_rank}] Loaded {len(loaded)} eval batches from {path}")
-    return loaded
 
 
 @dataclass
@@ -89,6 +75,44 @@ def _check_idle_timeout(
         )
 
 
+def _write_best_checkpoint(base_dir: Path, iteration: int, metadata: dict) -> None:
+    """Write best-checkpoint metadata before publishing the iteration pointer."""
+    _write_checkpoint_metadata(base_dir / _BEST_METADATA, metadata)
+    tracker = base_dir / _BEST_TRACKER
+    pending = tracker.with_suffix(".tmp")
+    pending.write_text(str(iteration))
+    pending.replace(tracker)
+
+
+def refresh_best_checkpoint(base_dir: Path, retained: list[Path]) -> float:
+    """Publish the best scored checkpoint in the retention window.
+
+    Args:
+        base_dir: Directory that holds the best-checkpoint pointer and metadata.
+        retained: Checkpoint directories that will survive rotation.
+
+    Returns:
+        The highest finite retained score, or negative infinity if no score qualifies.
+    """
+    best_score = -math.inf
+    best = None
+    for checkpoint_dir in retained:
+        if not (checkpoint_dir / "model" / ".metadata").is_file():
+            continue
+        metadata = _read_checkpoint_metadata(checkpoint_dir / "meta.json")
+        score = metadata.get(_BEST_SCORE_KEY) if isinstance(metadata, dict) else None
+        if isinstance(score, (int, float)) and math.isfinite(score) and score > best_score:
+            best_score = score
+            best = (int(checkpoint_dir.name.removeprefix("iter_")), metadata)
+
+    if best is None:
+        (base_dir / _BEST_METADATA).unlink(missing_ok=True)
+        (base_dir / _BEST_TRACKER).unlink(missing_ok=True)
+    else:
+        _write_best_checkpoint(base_dir, *best)
+    return best_score
+
+
 def update_checkpoint_eval_meta(
     checkpoint_dir: str | None,
     step: int,
@@ -108,16 +132,15 @@ def update_checkpoint_eval_meta(
         logger.warning(f"Checkpoint meta.json not found at {meta_path}, skipping eval meta update")
         return current_best
 
-    for key in ("eval/avg_loss", "eval/avg_acc", "eval/simulated_acc_len"):
+    for key in ("eval/avg_loss", "eval/avg_acc", _BEST_SCORE_KEY):
         if key in eval_metrics:
             metadata[key] = eval_metrics[key]
     _write_checkpoint_metadata(meta_path, metadata)
 
-    score = eval_metrics.get("eval/simulated_acc_len")
-    if score is not None and score > current_best:
+    score = eval_metrics.get(_BEST_SCORE_KEY)
+    if score is not None and math.isfinite(score) and score > current_best:
         current_best = score
-        (base_dir / "best_checkpointed_iteration.txt").write_text(str(step_id))
-        _write_checkpoint_metadata(base_dir / "best_meta.json", metadata)
+        _write_best_checkpoint(base_dir, step_id, metadata)
         logger.info(f"New best checkpoint: iter_{step_id:07d} (simulated_acc_len={score:.2f})")
 
     return current_best
@@ -249,12 +272,48 @@ def _normalize_smg_template_kwargs(raw) -> dict:
     return dict(plain) if isinstance(plain, dict) else {}
 
 
-def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
-    """Build a cache key covering all inputs that shape cached per-rank eval batches."""
+def _legacy_eval_cache_key(args) -> str:
+    """Preserve the existing cache identity for runs that train with decode."""
     offline = getattr(args, "inference_engine_type", None) == "offline"
     data_source = (
         getattr(args, "offline_data_path", "") if offline else getattr(args, "eval_data_path", "")
     )
+    # Cached eval batches already contain the rendered IDs and loss masks.
+    cache_policy = ""
+    if getattr(args, "dynamic_loss_mask", False):
+        cache_policy += f"|dynamic-mask={DYNAMIC_LOSS_MASK_CACHE_VERSION}"
+    if not offline:
+        if getattr(args, "last_turn_loss_only", False) == "auto":
+            cache_policy += f"|thinking-policy={THINKING_POLICY_CACHE_VERSION}"
+        renderer = effective_renderer(args)
+        template_name = getattr(args, "chat_template", None)
+        if renderer in ("smg", "smg-kimi-k3"):
+            cache_policy += f"|{renderer}-binding={SMG_MIN_BINDING_VERSION}"
+        elif renderer is None and template_name:
+            template = TEMPLATE_REGISTRY.get(template_name)
+            if template.parser_type == "kimi-k25":
+                cache_policy += f"|kimi-k25-parser={KimiK25Parser.CACHE_VERSION}"
+    aux_hidden_states_layers = getattr(args, "aux_hidden_states_layers", None)
+    if aux_hidden_states_layers is not None:
+        # Hydra exposes YAML sequences as OmegaConf ListConfig objects,
+        # which json.dumps cannot serialize directly.
+        aux_hidden_states_layers = list(aux_hidden_states_layers)
+    return hashlib.md5(
+        f"{data_source}|"
+        f"{getattr(args, 'target_model_path', '')}|"
+        f"{getattr(args, 'max_seq_length', 0)}|"
+        f"{json.dumps(aux_hidden_states_layers, separators=(',', ':'))}"
+        f"{cache_policy}".encode()
+    ).hexdigest()[:12]
+
+
+def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
+    """Identify the prefill inputs that shape each rank's cached eval batches."""
+    inference_engine_type = getattr(args, "inference_engine_type", None)
+    offline = inference_engine_type == "offline"
+    data_source = (
+        getattr(args, "offline_data_path", "") if offline else getattr(args, "eval_data_path", "")
+    ) or ""
     aux_hidden_states_layers = getattr(args, "aux_hidden_states_layers", None)
     if aux_hidden_states_layers is not None:
         # Hydra exposes YAML sequences as OmegaConf ListConfig objects,
@@ -267,13 +326,15 @@ def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
     usp_enabled = getattr(args, "attention_backend", None) == "usp"
 
     payload: dict = {
+        "version": 2,
         "data_source": data_source,
         "source_fingerprint": _eval_source_fingerprint(data_source, offline=offline),
-        "offline": offline,
+        "inference_engine_type": inference_engine_type,
         "target_model_path": getattr(args, "target_model_path", ""),
         "max_seq_length": getattr(args, "max_seq_length", 0),
         "aux_hidden_states_layers": aux_hidden_states_layers,
         "dp_size": int(args.dp_size),
+        "world_size": int(getattr(args, "world_size", args.dp_size)),
         "eval_dataset_size": int(eval_dataset_size),
         "usp_enabled": usp_enabled,
         "store_last_hidden_states": store_last_hidden_states,
@@ -332,8 +393,6 @@ def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
             args, "prompt_key", "text"
         )
         payload["defer_tokenization"] = bool(getattr(args, "defer_tokenization", False))
-        payload["train_with_decode"] = bool(getattr(args, "train_with_decode", False))
-
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.md5(serialized.encode()).hexdigest()[:12]
 
@@ -350,45 +409,53 @@ def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSet
 
     best_eval_score = -float("inf")
     if eval_enabled and args.checkpoint_dir:
-        best_meta_path = Path(args.checkpoint_dir).expanduser() / "best_meta.json"
+        best_meta_path = Path(args.checkpoint_dir).expanduser() / _BEST_METADATA
         if best_meta_path.exists():
             existing = _read_checkpoint_metadata(best_meta_path)
-            if "eval/simulated_acc_len" in existing:
-                best_eval_score = existing["eval/simulated_acc_len"]
+            if _BEST_SCORE_KEY in existing:
+                best_eval_score = existing[_BEST_SCORE_KEY]
                 logger.info(f"Resumed best eval score: {best_eval_score:.2f}")
 
     if eval_enabled:
         cache_dir = os.path.abspath(getattr(args, "cache_dir", "./cache"))
-        cache_key = _build_eval_cache_key(args, eval_dataset_size)
+        prefill_only = not getattr(args, "train_with_decode", False)
+        cache_key = (
+            _build_eval_cache_key(args, eval_dataset_size)
+            if prefill_only
+            else _legacy_eval_cache_key(args)
+        )
         eval_cache_path = os.path.join(cache_dir, "eval_cache", cache_key)
 
         loaded = train_group.load_eval_cache(eval_cache_path)
-        expected_per_rank = (
-            eval_dataset_size // args.dp_size
-            if args.dp_size > 0 and eval_dataset_size % args.dp_size == 0
-            else 0
-        )
-        cache_complete = bool(loaded) and all(n > 0 for n in loaded)
-        if cache_complete:
-            if expected_per_rank > 0:
-                cache_complete = all(n == expected_per_rank for n in loaded)
-            else:
-                cache_complete = len(set(loaded)) == 1
+        if prefill_only:
+            # The controller truncates eval to complete DP batches. USP peers
+            # also cache one copy per training rank for each dispatched batch.
+            expected_per_rank, remainder = divmod(eval_dataset_size, args.dp_size)
+            expected_ranks = getattr(args, "world_size", args.dp_size)
+            eval_cache_loaded = (
+                remainder == 0
+                and expected_per_rank > 0
+                and len(loaded) == expected_ranks
+                and all(count == expected_per_rank for count in loaded)
+            )
+            if not eval_cache_loaded and any(count > 0 for count in loaded):
+                logger.warning(
+                    "Eval: incomplete cache at %s (loaded=%s, expected=%s batches on %s ranks). "
+                    "Clearing cached batches before regeneration.",
+                    eval_cache_path,
+                    loaded,
+                    expected_per_rank,
+                    expected_ranks,
+                )
+                train_group.clear_eval_cache()
+        else:
+            eval_cache_loaded = all(n > 0 for n in loaded)
 
-        if cache_complete:
-            eval_cache_loaded = True
+        if eval_cache_loaded:
             logger.info(
                 f"Eval: loaded cached tensors from {eval_cache_path} ({loaded[0]} batches per rank)"
             )
         else:
-            if loaded and any(n > 0 for n in loaded):
-                logger.warning(
-                    f"Eval: incomplete or mismatched cache at {eval_cache_path} "
-                    f"(loaded={loaded}, expected={expected_per_rank or 'uniform'} per rank); "
-                    "clearing partial cache and regenerating"
-                )
-                if hasattr(train_group, "clear_eval_cache"):
-                    train_group.clear_eval_cache()
             inference_batch_size = args.inference_batch_size
             initial_eval_submit_count = min(
                 eval_dataset_size,

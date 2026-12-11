@@ -1,0 +1,1493 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""CPU-only regression tests and recipe positive controls for training preflight (#227)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+import torch.distributed.checkpoint as dcp
+from safetensors.torch import save_file
+
+from torchspec.config.preflight import main as preflight_main
+from torchspec.config.preflight import (
+    resolve_and_validate_config,
+    validate_and_configure_dflash,
+)
+from torchspec.controller import loop
+from torchspec.models.dflash import DFlashModel
+from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+from torchspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
+from torchspec.models.dspark import DSparkModel
+from torchspec.train_entry import parse_config
+from torchspec.training import checkpoint
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Existing training recipes in configs/ with placeholder `???` values that must
+# be supplied by operators at launch time.
+_PLACEHOLDER_RECIPE_OVERRIDES: dict[str, list[str]] = {
+    "configs/sglang_kimi_k25_3node.yaml": [
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+    ],
+    "configs/vllm_kimi_k3_dflash2_mla_swa_gb300.yaml": [
+        "model.target_model_path=moonshotai/Kimi-K3",
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+        "dataset.eval_data_path=null",
+        "training.training_node_ips=[10.0.0.1,10.0.0.2]",
+        "inference.inference_node_ips=[10.0.0.3,10.0.0.4,10.0.0.5,10.0.0.6]",
+        "mooncake.device_name=mlx5_0",
+        "logging.wandb_project=preflight-test",
+        "logging.wandb_team=preflight-team",
+    ],
+    "configs/vllm_kimi_k3_dspark_stage1.yaml": [
+        "model.target_model_path=moonshotai/Kimi-K3",
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+        "dataset.eval_data_path=null",
+    ],
+    "configs/vllm_kimi_k3_eagle3.yaml": [
+        "model.target_model_path=moonshotai/Kimi-K3",
+        "model.initial_draft_model_path=null",
+        "dataset.train_data_path=examples/data/sample_conversations.jsonl",
+        "dataset.eval_data_path=null",
+    ],
+}
+
+# Non-runnable template or broken-reference configs excluded from direct positive control.
+_EXCLUDED_CONFIGS = {
+    "configs/default.yaml",  # bare defaults template (all core paths are ???)
+    "configs/tokenspeed_qwen3_8b.yaml",  # offline materialization config for offline.generate
+    "configs/sglang_qwen36_35b_dflash.yaml",  # references a draft JSON not checked into the repo
+}
+
+
+def _training_recipes() -> list[str]:
+    recipes = []
+    for path in sorted((ROOT / "configs").rglob("*.yaml")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel not in _EXCLUDED_CONFIGS:
+            recipes.append(rel)
+    return recipes
+
+
+def _make_dcp_checkpoint(
+    root: Path,
+    *,
+    step: int = 10,
+    with_model: bool = True,
+    with_optimizer: bool = True,
+    with_lr_scheduler: bool = True,
+    with_rng: bool = True,
+) -> Path:
+    iter_dir = root / f"iter_{step:07d}"
+    iter_dir.mkdir(parents=True, exist_ok=True)
+    model = torch.nn.Linear(1, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer)
+    for component, enabled, key, state in (
+        ("model", with_model, "model_state", checkpoint.ModelState(model)),
+        ("optimizer", with_optimizer, "optim_state", checkpoint.OptimizerState(model, optimizer)),
+        (
+            "lr_scheduler",
+            with_lr_scheduler,
+            "lr_scheduler_state",
+            checkpoint.LRSchedulerState(scheduler),
+        ),
+    ):
+        if enabled:
+            dcp.save({key: state}, checkpoint_id=iter_dir / component, no_dist=True)
+    if with_rng:
+        torch.save({"torch": torch.get_rng_state(), "cuda": []}, iter_dir / "rng.pt")
+    (root / "latest_checkpointed_iteration.txt").write_text(f"{step}\n", encoding="utf-8")
+    return root
+
+
+def _make_serving_checkpoint(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    save_file({"weight": torch.zeros(2)}, str(root / "model.safetensors"))
+    return root
+
+
+def _make_small_dspark_draft(
+    *,
+    enable_confidence_head: bool = True,
+    confidence_head_with_markov: bool = True,
+    markov_rank: int = 8,
+) -> DSparkDraftModel:
+    cfg = DSparkConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=256,
+        rope_theta=10000.0,
+        num_target_layers=2,
+        target_hidden_size=32,
+        target_num_hidden_layers=12,
+        mask_token_id=63,
+        markov_rank=markov_rank,
+        enable_confidence_head=enable_confidence_head,
+        confidence_head_with_markov=confidence_head_with_markov,
+    )
+    draft = DSparkDraftModel(cfg).to(dtype=torch.float32)
+    draft.freeze_embedding()
+    return draft
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #1: DSpark/DFlash capture-layer mismatch (same length)
+# ---------------------------------------------------------------------------
+
+
+def test_dspark_rejects_mismatched_capture_layers_of_same_length(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        resolve_and_validate_config(
+            config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            cli_args=["inference.aux_hidden_states_layers=[3,15,31,47,60]"],
+        )
+
+
+def test_dspark_rejects_reordered_capture_layers_of_same_length(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        resolve_and_validate_config(
+            config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            cli_args=["inference.aux_hidden_states_layers=[59,47,31,15,3]"],
+        )
+
+
+def test_dspark_rejects_derived_capture_layer_mismatch_when_draft_omits_explicit_ids():
+    draft_cfg = DSparkConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=64,
+        num_target_layers=5,
+        target_hidden_size=32,
+        target_num_hidden_layers=36,
+        target_layer_ids=None,
+    )
+    args = SimpleNamespace(
+        inference_engine_type="vllm",
+        defer_tokenization=False,
+        dflash_block_size=7,
+        dspark_num_anchors=512,
+        dspark_num_target_layers=5,
+        min_loss_tokens=14,
+        # Same length (5), differs from build_target_layer_ids(5, 36) == [1, 9, 17, 25, 33]
+        aux_hidden_states_layers=[1, 9, 17, 25, 32],
+        store_last_hidden_states=True,
+    )
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        validate_and_configure_dflash(args, draft_cfg)
+
+
+def test_dflash_rejects_mismatched_capture_layers_of_same_length(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="aux_hidden_states_layers"):
+        resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=["inference.aux_hidden_states_layers=[1,9,17,25,34]"],
+        )
+
+
+def test_dspark_rejects_num_target_layers_mismatch(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="dspark_num_target_layers"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["training.dspark_num_target_layers=4"],
+        )
+
+
+@pytest.mark.parametrize(
+    ("recipe_rel", "draft_rel", "num_target_key", "expected_ids"),
+    [
+        (
+            "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            "configs/ci/qwen3_8_27b_dspark_draft.json",
+            "training.dspark_num_target_layers",
+            [3, 15, 31, 47, 59],
+        ),
+        (
+            "configs/vllm_qwen3_8b_dflash.yaml",
+            "torchspec/config/dflash_draft_config.json",
+            "training.dflash_num_target_layers",
+            [1, 9, 17, 25, 33],
+        ),
+    ],
+)
+def test_null_draft_num_target_layers_falls_back_to_training_setting(
+    tmp_path, monkeypatch, recipe_rel, draft_rel, num_target_key, expected_ids
+):
+    """Explicit target_layer_ids with num_target_layers: null mirrors DFlashTrainer.init_model()."""
+    monkeypatch.chdir(ROOT)
+    raw = json.loads((ROOT / draft_rel).read_text(encoding="utf-8"))
+    raw["num_target_layers"] = None
+    draft_path = tmp_path / f"null_count_{Path(draft_rel).name}"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # Matching training.*_num_target_layers passes and normalizes draft num_target_layers.
+    _, flat_args, report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[f"model.draft_model_config={draft_path}"],
+    )
+    assert flat_args.draft_model_config_obj.num_target_layers == len(expected_ids)
+    assert list(flat_args.aux_hidden_states_layers) == expected_ids
+    assert report.get("draft.target_layer_ids").value == expected_ids
+
+    # Mismatched training.*_num_target_layers fails fast instead of passing or raising TypeError.
+    with pytest.raises(ValueError, match=rf"{num_target_key}.*target_layer_ids"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.draft_model_config={draft_path}",
+                f"{num_target_key}={len(expected_ids) - 1}",
+            ],
+        )
+
+    # Explicit non-null mismatch in draft JSON is still rejected as before.
+    raw_mismatch = dict(raw, num_target_layers=len(expected_ids) - 1)
+    mismatch_path = tmp_path / f"explicit_mismatch_{Path(draft_rel).name}"
+    mismatch_path.write_text(json.dumps(raw_mismatch), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"draft config num_target_layers .* must match"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[f"model.draft_model_config={mismatch_path}"],
+        )
+
+
+def test_null_draft_num_target_layers_without_explicit_ids_derives_from_training_setting(
+    tmp_path, monkeypatch
+):
+    """When both num_target_layers and target_layer_ids are null, derive IDs from training count."""
+    monkeypatch.chdir(ROOT)
+    raw = json.loads(
+        (ROOT / "torchspec/config/dflash_draft_config.json").read_text(encoding="utf-8")
+    )
+    raw["num_target_layers"] = None
+    raw["target_layer_ids"] = None
+    draft_path = tmp_path / "dflash_null_both.json"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    _, flat_args, report = resolve_and_validate_config(
+        config_path="configs/vllm_qwen3_8b_dflash.yaml",
+        cli_args=[
+            f"model.draft_model_config={draft_path}",
+            "training.dflash_num_target_layers=8",
+        ],
+    )
+    expected_8 = [1, 6, 10, 15, 19, 24, 28, 33]
+    assert flat_args.draft_model_config_obj.num_target_layers == 8
+    assert list(flat_args.aux_hidden_states_layers) == expected_8
+    assert report.get("draft.target_layer_ids").value == expected_8
+
+
+def test_offline_replay_prenorm_source_attribution_and_cli_override(tmp_path, monkeypatch):
+    """Offline replay dataset.json governs last_hidden_states_prenorm and its provenance."""
+    monkeypatch.chdir(ROOT)
+    dataset_dir = tmp_path / "offline_replay"
+    dataset_dir.mkdir()
+    metadata_path = dataset_dir / "dataset.json"
+    metadata_path.write_text(
+        json.dumps({"version": 1, "last_hidden_states_prenorm": False}) + "\n",
+        encoding="utf-8",
+    )
+    expected_source = f"offline_dataset:{metadata_path.resolve()}"
+
+    # Default null config value -> attributed to offline dataset metadata, not [default].
+    _, flat_args, report = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=[
+            "inference.inference_engine_type=offline",
+            f"inference.offline.data_path={dataset_dir}",
+        ],
+    )
+    entry = report.get("inference.last_hidden_states_prenorm")
+    assert flat_args.last_hidden_states_prenorm is False
+    assert entry is not None
+    assert entry.value is False
+    assert entry.source == expected_source
+    assert not any("last_hidden_states_prenorm" in w for w in report.warnings)
+
+    # Conflicting CLI override (true) loses to dataset.json (false) -> attributed to replay metadata.
+    _, flat_args_cli, report_cli = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=[
+            "inference.inference_engine_type=offline",
+            f"inference.offline.data_path={dataset_dir}",
+            "inference.last_hidden_states_prenorm=true",
+        ],
+    )
+    entry_cli = report_cli.get("inference.last_hidden_states_prenorm")
+    assert flat_args_cli.last_hidden_states_prenorm is False
+    assert entry_cli is not None
+    assert entry_cli.value is False
+    assert entry_cli.source == expected_source
+    assert any(
+        "last_hidden_states_prenorm=True from cli" in w and "overridden to False" in w
+        for w in report_cli.warnings
+    )
+
+    # Non-offline vLLM config still attributes derived default vs explicit CLI override accurately.
+    _, _, vllm_default = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+    )
+    assert vllm_default.get("inference.last_hidden_states_prenorm").value is True
+    assert vllm_default.get("inference.last_hidden_states_prenorm").source == "derived"
+
+    _, _, vllm_cli = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=["inference.last_hidden_states_prenorm=false"],
+    )
+    assert vllm_cli.get("inference.last_hidden_states_prenorm").value is False
+    assert vllm_cli.get("inference.last_hidden_states_prenorm").source == "cli"
+
+
+@pytest.mark.parametrize(
+    ("recipe_rel", "draft_rel"),
+    [
+        ("configs/vllm_qwen3_8b_dflash.yaml", "torchspec/config/dflash_draft_config.json"),
+        (
+            "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            "configs/ci/qwen3_8_27b_dspark_draft.json",
+        ),
+    ],
+)
+def test_null_target_depth_resolves_from_target_model_before_deriving_capture_layers(
+    tmp_path, monkeypatch, recipe_rel, draft_rel
+):
+    """DFlash/DSpark with null target_num_hidden_layers and no target_layer_ids resolves target depth."""
+    monkeypatch.chdir(ROOT)
+    target_dir = tmp_path / "target_32l"
+    target_dir.mkdir()
+    (target_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 32}),
+        encoding="utf-8",
+    )
+    raw = json.loads((ROOT / draft_rel).read_text(encoding="utf-8"))
+    raw["target_layer_ids"] = None
+    raw["target_num_hidden_layers"] = None
+    draft_path = tmp_path / f"null_depth_{Path(draft_rel).name}"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    expected_32 = [1, 8, 15, 22, 29]
+
+    # Matching 32-layer capture list passes and normalizes target_num_hidden_layers.
+    _, flat_args, report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            f"model.target_model_path={target_dir}",
+            f"model.draft_model_config={draft_path}",
+            "inference.aux_hidden_states_layers=[1,8,15,22,29]",
+        ],
+    )
+    assert flat_args.draft_model_config_obj.target_num_hidden_layers == 32
+    assert list(flat_args.aux_hidden_states_layers) == expected_32
+    assert report.get("draft.target_layer_ids").value == expected_32
+
+    # Unset aux_hidden_states_layers auto-derives the 32-layer IDs (not hardcoded 36-layer IDs).
+    _, auto_args, _ = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            f"model.target_model_path={target_dir}",
+            f"model.draft_model_config={draft_path}",
+            "inference.aux_hidden_states_layers=[]",
+        ],
+    )
+    assert list(auto_args.aux_hidden_states_layers) == expected_32
+
+    # Hardcoded 36-layer list [1, 9, 17, 25, 33] is rejected against resolved 32-layer target.
+    with pytest.raises(ValueError, match=r"\[1, 8, 15, 22, 29\]"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.target_model_path={target_dir}",
+                f"model.draft_model_config={draft_path}",
+                "inference.aux_hidden_states_layers=[1,9,17,25,33]",
+            ],
+        )
+
+
+@pytest.mark.parametrize("omit_depth", [False, True], ids=["null-depth", "omitted-depth"])
+@pytest.mark.parametrize(
+    "explicit_capture", [False, True], ids=["auto-capture", "explicit-capture"]
+)
+def test_unknown_target_depth_offline_uncached_defers_and_launch_resolves_remote(
+    tmp_path, monkeypatch, omit_depth, explicit_capture
+):
+    """Offline preflight defers capture derivation until it can resolve the target depth."""
+    monkeypatch.chdir(ROOT)
+    raw = json.loads(
+        (ROOT / "torchspec/config/dflash_draft_config.json").read_text(encoding="utf-8")
+    )
+    raw.pop("target_layer_ids", None)
+    if omit_depth:
+        raw.pop("target_num_hidden_layers", None)
+    else:
+        raw["target_num_hidden_layers"] = None
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    overrides = [
+        "model.target_model_path=example-org/nonexistent-uncached-32l-model",
+        f"model.draft_model_config={draft_path}",
+    ]
+    capture_override = (
+        "inference.aux_hidden_states_layers=[1,8,15,22,29]"
+        if explicit_capture
+        else "inference.aux_hidden_states_layers=[]"
+    )
+    _, offline_args, offline_report = resolve_and_validate_config(
+        config_path="configs/vllm_qwen3_8b_dflash.yaml",
+        cli_args=[*overrides, capture_override],
+    )
+    assert list(offline_args.aux_hidden_states_layers) == (
+        [1, 8, 15, 22, 29] if explicit_capture else []
+    )
+    assert offline_report.get("draft.target_layer_ids").value is None
+    assert offline_report.get("draft.target_layer_ids").source == "deferred(target_model_path)"
+    assert any(
+        "capture-layer derivation and equality check are deferred" in w
+        for w in offline_report.warnings
+    )
+
+    # Count mismatches are still rejected even when target depth is deferred offline.
+    with pytest.raises(ValueError, match="aux_hidden_states_layers length"):
+        resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[
+                *overrides,
+                "inference.aux_hidden_states_layers=[1,8,15,22]",
+            ],
+        )
+
+    # Normal launch path can fetch the target configuration data.
+    with mock.patch(
+        "transformers.PretrainedConfig.get_config_dict",
+        return_value=({"num_hidden_layers": 32}, {}),
+    ):
+        _, launch_args, launch_report = resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[*overrides, capture_override],
+            allow_remote_target_config=True,
+        )
+    assert launch_args.draft_model_config_obj.target_num_hidden_layers == 32
+    assert list(launch_args.aux_hidden_states_layers) == [1, 8, 15, 22, 29]
+    assert launch_report.get("draft.target_layer_ids").value == [1, 8, 15, 22, 29]
+
+
+@pytest.mark.parametrize(
+    ("draft_depth", "taps", "error"),
+    [
+        (36, None, "target_num_hidden_layers.*36.*32"),
+        (32, [1, 8, 15, 22, 31], "last hidden state"),
+        (32, [8, 1, 15, 22, 30], "strictly ascending"),
+        (32, [1, 8, 8, 22, 30], "strictly ascending"),
+    ],
+)
+def test_vllm_preflight_checks_capture_layout(tmp_path, monkeypatch, draft_depth, taps, error):
+    monkeypatch.chdir(ROOT)
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "multimodal-fixture",
+                "num_hidden_layers": 36,
+                "text_config": {"num_hidden_layers": 32},
+                "auto_map": {"AutoConfig": "configuration_fixture.FixtureConfig"},
+            }
+        )
+    )
+    raw = json.loads((ROOT / "torchspec/config/dflash_draft_config.json").read_text())
+    draft = tmp_path / "draft.json"
+    draft.write_text(
+        json.dumps(dict(raw, target_num_hidden_layers=draft_depth, target_layer_ids=taps))
+    )
+
+    with pytest.raises(ValueError, match=error):
+        resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[
+                f"model.target_model_path={target}",
+                f"model.draft_model_config={draft}",
+                "inference.aux_hidden_states_layers=[]",
+            ],
+        )
+
+
+def test_launch_rejects_unresolved_target_depth_instead_of_accepting_only_capture_count(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(ROOT)
+    raw = json.loads((ROOT / "torchspec/config/dflash_draft_config.json").read_text())
+    draft = tmp_path / "draft.json"
+    draft.write_text(json.dumps(dict(raw, target_num_hidden_layers=None, target_layer_ids=None)))
+
+    with (
+        mock.patch(
+            "transformers.PretrainedConfig.get_config_dict", side_effect=OSError("unavailable")
+        ),
+        pytest.raises(ValueError, match="Could not resolve.*target.*depth"),
+    ):
+        resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[
+                "model.target_model_path=example-org/uncached-target",
+                f"model.draft_model_config={draft}",
+                "inference.aux_hidden_states_layers=[3,7,11,15,19]",
+            ],
+            allow_remote_target_config=True,
+        )
+
+
+def test_concrete_dict_overrides_clear_same_path_placeholder_without_swallowing_nested_missing(
+    tmp_path, monkeypatch
+):
+    """Concrete {} or {k: v} clears a same-path ??? dict placeholder, not nested missing keys."""
+    monkeypatch.chdir(ROOT)
+    same_path_yaml = tmp_path / "dict_placeholder.yaml"
+    same_path_yaml.write_text(
+        "\n".join(
+            [
+                "model:",
+                "  target_model_path: Qwen/Qwen3-8B",
+                "dataset:",
+                "  train_data_path: examples/data/sample_conversations.jsonl",
+                "  smg_template_kwargs: ???",
+                "output_dir: ''",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Overriding ??? with empty concrete dict {} resolves the placeholder cleanly.
+    cfg_empty, _, _ = resolve_and_validate_config(
+        config_path=str(same_path_yaml),
+        cli_args=["dataset.smg_template_kwargs={}"],
+    )
+    assert dict(cfg_empty.dataset.smg_template_kwargs) == {}
+
+    # Overriding ??? with a non-empty concrete dict resolves the placeholder cleanly.
+    cfg_nonempty, _, _ = resolve_and_validate_config(
+        config_path=str(same_path_yaml),
+        cli_args=["dataset.smg_template_kwargs.enable_thinking=true"],
+    )
+    assert dict(cfg_nonempty.dataset.smg_template_kwargs) == {"enable_thinking": True}
+
+    # Nested missing key inside a lower-layer dict must NOT be swallowed by {} or sibling keys.
+    nested_yaml = tmp_path / "nested_dict_placeholder.yaml"
+    nested_yaml.write_text(
+        "\n".join(
+            [
+                "model:",
+                "  target_model_path: Qwen/Qwen3-8B",
+                "dataset:",
+                "  train_data_path: examples/data/sample_conversations.jsonl",
+                "  smg_template_kwargs:",
+                "    enable_thinking: ???",
+                "output_dir: ''",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"dataset\.smg_template_kwargs\.enable_thinking"):
+        resolve_and_validate_config(
+            config_path=str(nested_yaml),
+            cli_args=["dataset.smg_template_kwargs={}"],
+        )
+    with pytest.raises(ValueError, match=r"dataset\.smg_template_kwargs\.enable_thinking"):
+        resolve_and_validate_config(
+            config_path=str(nested_yaml),
+            cli_args=["dataset.smg_template_kwargs.other_flag=true"],
+        )
+
+    # Supplying the exact nested key resolves the nested placeholder cleanly.
+    cfg_resolved, _, _ = resolve_and_validate_config(
+        config_path=str(nested_yaml),
+        cli_args=["dataset.smg_template_kwargs.enable_thinking=true"],
+    )
+    assert dict(cfg_resolved.dataset.smg_template_kwargs) == {"enable_thinking": True}
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #2: missing training.load_path & warm-start vs recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("continual", ["false", "true"])
+def test_missing_load_path_is_rejected_for_resume_and_warm_start(tmp_path, monkeypatch, continual):
+    monkeypatch.chdir(ROOT)
+    missing = tmp_path / "does_not_exist"
+    with pytest.raises(ValueError, match="training.load_path does not exist"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[
+                f"training.load_path={missing}",
+                f"training.continual_training={continual}",
+            ],
+        )
+
+
+def test_load_path_without_tracker_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    empty = tmp_path / "empty_ckpt"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="latest_checkpointed_iteration.txt"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={empty}"],
+        )
+
+
+def test_load_path_pointing_at_serving_safetensors_suggests_initial_draft_path(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(ROOT)
+    serving_dir = _make_serving_checkpoint(tmp_path / "published_draft")
+    with pytest.raises(ValueError, match="initial_draft_model_path"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={serving_dir}"],
+        )
+
+
+def test_load_path_missing_model_dir_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    broken = _make_dcp_checkpoint(
+        tmp_path / "broken", step=4, with_model=False, with_optimizer=True
+    )
+    with pytest.raises(ValueError, match="Model checkpoint directory not found"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={broken}"],
+        )
+
+
+@pytest.mark.parametrize("component", ["model", "optimizer", "lr_scheduler", "rng.pt"])
+def test_preflight_rejects_incomplete_checkpoint_artifacts(tmp_path, monkeypatch, component):
+    monkeypatch.chdir(ROOT)
+    root = _make_dcp_checkpoint(tmp_path / "checkpoint")
+    path = root / "iter_0000010" / component
+    if component == "rng.pt":
+        path.write_bytes(b"not a torch checkpoint")
+    else:
+        (path / ".metadata").unlink()
+
+    with pytest.raises(ValueError, match=component.replace(".", r"\.")):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={root}"],
+        )
+
+
+def test_preflight_propagates_unexpected_checkpoint_load_errors(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    root = _make_dcp_checkpoint(tmp_path / "checkpoint")
+    with (
+        mock.patch("torch.load", side_effect=AssertionError("unexpected reader failure")),
+        pytest.raises(AssertionError, match="unexpected reader failure"),
+    ):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"training.load_path={root}"],
+        )
+
+
+def test_normal_cli_warns_before_launch_for_missing_resume_rng(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    root = _make_dcp_checkpoint(tmp_path / "checkpoint", with_rng=False)
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 36})
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_entry",
+            "--config",
+            "configs/sglang_qwen3_8b_dspark.yaml",
+            f"training.load_path={root}",
+            f"model.target_model_path={target}",
+            f"output_dir={tmp_path / 'output'}",
+        ],
+    )
+    with mock.patch("torchspec.train_entry.logger.warning") as warning:
+        parse_config()
+
+    assert any("missing RNG state" in str(call) for call in warning.call_args_list)
+
+
+def test_failure_recovery_requires_optimizer_state_while_warm_start_does_not(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    model_only = _make_dcp_checkpoint(
+        tmp_path / "model_only_dcp", step=12, with_model=True, with_optimizer=False
+    )
+
+    # Failure recovery (continual_training=false) must fail when optimizer/ is absent.
+    with pytest.raises(ValueError, match="optimizer checkpoint"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[
+                f"training.load_path={model_only}",
+                "training.continual_training=false",
+            ],
+        )
+
+    # Weights-only warm start (continual_training=true) accepts model-only DCP checkpoints.
+    _, _, warm_report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[
+            f"training.load_path={model_only}",
+            "training.continual_training=true",
+        ],
+    )
+    assert warm_report.checkpoint.mode == "warm_start_continual"
+    assert warm_report.checkpoint.restores_optimizer is False
+    assert warm_report.checkpoint.iteration == 12
+    assert warm_report.checkpoint.resolved_path == str(model_only / "iter_0000012" / "model")
+
+    # Full DCP checkpoint with optimizer/ satisfies failure recovery.
+    full_dcp = _make_dcp_checkpoint(
+        tmp_path / "full_dcp", step=20, with_model=True, with_optimizer=True
+    )
+    _, _, resume_report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[
+            f"training.load_path={full_dcp}",
+            "training.continual_training=false",
+        ],
+    )
+    assert resume_report.checkpoint.mode == "resume"
+    assert resume_report.checkpoint.restores_optimizer is True
+    assert resume_report.checkpoint.iteration == 20
+    assert resume_report.checkpoint.resolved_optimizer_path == str(
+        full_dcp / "iter_0000020" / "optimizer"
+    )
+    assert "model, optimizer, lr_scheduler, and RNG state" in resume_report.checkpoint.details
+    assert not any("Partial failure-recovery" in w for w in resume_report.warnings)
+
+
+@pytest.mark.parametrize(
+    ("with_lr_scheduler", "with_rng", "expected_missing", "expected_present"),
+    [
+        (False, True, ["lr_scheduler"], ["RNG state"]),
+        (True, False, ["RNG state"], ["lr_scheduler"]),
+        (False, False, ["lr_scheduler", "RNG state"], []),
+    ],
+)
+def test_partial_dcp_resume_warns_when_scheduler_or_rng_state_is_absent(
+    tmp_path, monkeypatch, with_lr_scheduler, with_rng, expected_missing, expected_present
+):
+    """Resume with missing lr_scheduler/ or rng.pt must report partial recovery and warn."""
+    monkeypatch.chdir(ROOT)
+    ckpt = _make_dcp_checkpoint(
+        tmp_path / "partial_dcp",
+        step=25,
+        with_model=True,
+        with_optimizer=True,
+        with_lr_scheduler=with_lr_scheduler,
+        with_rng=with_rng,
+    )
+    _, _, report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[
+            f"training.load_path={ckpt}",
+            "training.continual_training=false",
+        ],
+    )
+    assert report.checkpoint.mode == "resume"
+    assert report.checkpoint.restores_optimizer is True
+    assert report.checkpoint.details.startswith("partial failure recovery from DCP iteration 25")
+    for label in expected_missing:
+        assert "missing " in report.checkpoint.details and label in report.checkpoint.details
+        assert any("Partial failure-recovery" in w and label in w for w in report.warnings)
+    for label in expected_present:
+        assert label in report.checkpoint.details
+        assert not any(f"missing {label}" in w for w in report.warnings)
+
+
+@pytest.mark.parametrize(
+    ("recipe_rel", "draft_rel"),
+    [
+        (
+            "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            "configs/ci/qwen3_8_27b_dspark_draft.json",
+        ),
+        (
+            "configs/vllm_qwen3_8b_dflash.yaml",
+            "torchspec/config/dflash_draft_config.json",
+        ),
+    ],
+)
+def test_explicit_capture_ids_with_omitted_vs_explicit_target_depth(
+    tmp_path, monkeypatch, recipe_rel, draft_rel
+):
+    """Omitted target_num_hidden_layers must not falsely bound deeper explicit capture IDs to 36."""
+    monkeypatch.chdir(ROOT)
+    target_64 = tmp_path / "target_64l"
+    target_64.mkdir()
+    (target_64 / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 64}),
+        encoding="utf-8",
+    )
+
+    deep_ids = [3, 15, 31, 47, 59]
+    raw = json.loads((ROOT / draft_rel).read_text(encoding="utf-8"))
+    raw["target_layer_ids"] = deep_ids
+    raw.pop("target_num_hidden_layers", None)
+    omitted_path = tmp_path / f"omitted_depth_{Path(draft_rel).name}"
+    omitted_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # 1. Local 64-layer target resolves depth=64 -> valid deep IDs pass and normalize depth.
+    _, local_args, local_report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            f"model.target_model_path={target_64}",
+            f"model.draft_model_config={omitted_path}",
+            "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+        ],
+    )
+    assert local_args.draft_model_config_obj.target_num_hidden_layers == 64
+    assert list(local_args.aux_hidden_states_layers) == deep_ids
+    assert not any("upper-bound validation" in w for w in local_report.warnings)
+
+    # Out-of-range ID against resolved 64-layer target still fails fast.
+    raw_oob = dict(raw, target_layer_ids=[3, 15, 31, 47, 64])
+    oob_path = tmp_path / f"oob_depth_{Path(draft_rel).name}"
+    oob_path.write_text(json.dumps(raw_oob), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"must be in \[0, 64\), got \[64\]"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.target_model_path={target_64}",
+                f"model.draft_model_config={oob_path}",
+                "inference.aux_hidden_states_layers=[3,15,31,47,64]",
+            ],
+        )
+
+    # 2. Offline uncached Hub ID with omitted depth defers upper bound with a warning (no false 36).
+    _, offline_args, offline_report = resolve_and_validate_config(
+        config_path=recipe_rel,
+        cli_args=[
+            "model.target_model_path=example-org/nonexistent-uncached-64l-model",
+            f"model.draft_model_config={omitted_path}",
+            "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+        ],
+    )
+    assert list(offline_args.aux_hidden_states_layers) == deep_ids
+    assert any("upper-bound validation" in w for w in offline_report.warnings)
+
+    # Negative capture IDs are still rejected when target depth is deferred offline.
+    raw_neg = dict(raw, target_layer_ids=[-1, 15, 31, 47, 59])
+    neg_path = tmp_path / f"neg_depth_{Path(draft_rel).name}"
+    neg_path.write_text(json.dumps(raw_neg), encoding="utf-8")
+    with pytest.raises(ValueError, match="must be non-negative"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                "model.target_model_path=example-org/nonexistent-uncached-64l-model",
+                f"model.draft_model_config={neg_path}",
+                "inference.aux_hidden_states_layers=[-1,15,31,47,59]",
+            ],
+        )
+
+    # 3. Normal launch can resolve a remote target config.
+    with mock.patch(
+        "transformers.PretrainedConfig.get_config_dict",
+        return_value=({"num_hidden_layers": 64}, {}),
+    ):
+        _, launch_args, _ = resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                "model.target_model_path=example-org/nonexistent-uncached-64l-model",
+                f"model.draft_model_config={omitted_path}",
+                "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+            ],
+            allow_remote_target_config=True,
+        )
+    assert launch_args.draft_model_config_obj.target_num_hidden_layers == 64
+
+    # 4. An explicit depth of 36 contradicts the actual 64-layer target.
+    raw_explicit_36 = dict(raw, target_num_hidden_layers=36)
+    explicit_36_path = tmp_path / f"explicit_36_{Path(draft_rel).name}"
+    explicit_36_path.write_text(json.dumps(raw_explicit_36), encoding="utf-8")
+    with pytest.raises(ValueError, match="target_num_hidden_layers=36.*depth 64"):
+        resolve_and_validate_config(
+            config_path=recipe_rel,
+            cli_args=[
+                f"model.target_model_path={target_64}",
+                f"model.draft_model_config={explicit_36_path}",
+                "inference.aux_hidden_states_layers=[3,15,31,47,59]",
+            ],
+        )
+
+
+def test_serving_initial_draft_warm_start_is_distinct_from_resume(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    serving_dir = _make_serving_checkpoint(tmp_path / "published")
+
+    _, _, report = resolve_and_validate_config(
+        config_path="configs/sglang_qwen3_8b_dspark.yaml",
+        cli_args=[f"model.initial_draft_model_path={serving_dir}"],
+    )
+    assert report.checkpoint.mode == "warm_start_initial_draft"
+    assert report.checkpoint.restores_optimizer is False
+    assert report.checkpoint.resolved_path == str(serving_dir / "model.safetensors")
+
+    with pytest.raises(ValueError, match="initial_draft_model_path"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[f"model.initial_draft_model_path={tmp_path / 'missing_draft'}"],
+        )
+
+
+def test_continual_training_without_load_path_is_rejected(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="continual_training=true requires training.load_path"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["training.continual_training=true"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #3: DSpark all-zero loss weights (preflight + CPU probe)
+# ---------------------------------------------------------------------------
+
+
+def test_dspark_rejects_all_zero_loss_weights_in_preflight(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="DSpark loss weight"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=[
+                "training.dspark_ce_loss_alpha=0.0",
+                "training.dspark_l1_loss_alpha=0.0",
+                "training.dspark_confidence_head_alpha=0.0",
+            ],
+        )
+
+
+def test_dspark_rejects_negative_loss_weight_in_preflight(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="dspark_ce_loss_alpha"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["training.dspark_ce_loss_alpha=-0.1"],
+        )
+
+
+def test_dspark_rejects_confidence_only_weight_when_confidence_head_disabled():
+    draft = _make_small_dspark_draft(
+        enable_confidence_head=False,
+        confidence_head_with_markov=False,
+    )
+    with pytest.raises(ValueError, match="enable_confidence_head=False"):
+        DSparkModel(
+            draft_model=draft,
+            block_size=4,
+            num_anchors=4,
+            ce_loss_alpha=0.0,
+            l1_loss_alpha=0.0,
+            confidence_head_alpha=1.0,
+        )
+
+
+def test_dspark_model_rejects_all_zero_weights_and_nonzero_produces_finite_gradients():
+    draft = _make_small_dspark_draft()
+    with pytest.raises(ValueError, match="DSpark loss weight"):
+        DSparkModel(
+            draft_model=draft,
+            block_size=4,
+            num_anchors=6,
+            ce_loss_alpha=0.0,
+            l1_loss_alpha=0.0,
+            confidence_head_alpha=0.0,
+        )
+
+    # Positive CPU probe: valid weights produce finite loss and nonzero gradients.
+    torch.manual_seed(0)
+    model = DSparkModel(
+        draft_model=draft,
+        block_size=4,
+        num_anchors=6,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        confidence_head_alpha=1.0,
+    )
+    input_ids = torch.randint(0, 64, (2, 24))
+    hidden_states_list = [torch.randn(2, 24, 32), torch.randn(2, 24, 32)]
+    loss_mask = torch.ones(2, 24)
+    loss_mask[:, :2] = 0
+    lm_head_weight = torch.randn(64, 32)
+    last_hidden_states = torch.randn(2, 24, 32)
+
+    loss, _, _, _, count_pp, _, _ = model(
+        input_ids=input_ids,
+        hidden_states_list=hidden_states_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        last_hidden_states=last_hidden_states,
+    )
+    assert count_pp.sum().item() > 0
+    assert torch.isfinite(loss)
+    loss.backward()
+    grad_norms = [
+        p.grad.float().norm().item()
+        for p in model.draft_model.parameters()
+        if p.requires_grad and p.grad is not None
+    ]
+    assert grad_norms
+    assert all(torch.isfinite(torch.tensor(g)) for g in grad_norms)
+    assert any(g > 0.0 for g in grad_norms)
+
+
+def test_dspark_requires_store_last_hidden_states_when_l1_or_confidence_active(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="store_last_hidden_states"):
+        resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b_dspark.yaml",
+            cli_args=["inference.store_last_hidden_states=false"],
+        )
+
+
+def test_dflash_model_rejects_all_zero_loss_weights():
+    cfg = DFlashConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=64,
+        num_target_layers=2,
+        target_hidden_size=32,
+        target_num_hidden_layers=12,
+        mask_token_id=63,
+    )
+    draft = DFlashDraftModel(cfg).to(dtype=torch.float32)
+    with pytest.raises(ValueError, match="DFlash loss weight"):
+        DFlashModel(
+            draft_model=draft, block_size=4, num_anchors=4, ce_loss_alpha=0.0, l1_loss_alpha=0.0
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reproduced failure #4: --print-config-only & --validate-only parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flag", ["--print-config-only", "--validate-only"])
+def test_print_and_validate_only_reject_dflash2_block_size_mismatch(monkeypatch, flag):
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "torchspec.train_entry",
+            "--config",
+            "configs/sglang_qwen3_8b_dflash2.yaml",
+            flag,
+            "training.dflash_block_size=16",
+        ],
+    )
+    with pytest.raises(ValueError, match="dflash_block_size"):
+        parse_config()
+
+
+def test_validate_only_reports_sources_and_avoids_snapshot_and_ray(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    out_dir = tmp_path / "preflight_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "torchspec.train_entry",
+            "--config",
+            "configs/sglang_qwen3_8b_dspark.yaml",
+            "--validate-only",
+            "--json",
+            f"output_dir={out_dir}",
+            "training.learning_rate=2.5e-4",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        parse_config()
+
+    assert exc_info.value.code == 0
+    assert not (out_dir / "config.yaml").exists()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["algorithm"] == "DSpark"
+    assert payload["checkpoint"]["mode"] == "scratch"
+    assert payload["checkpoint"]["restores_optimizer"] is False
+
+    entries = {item["key"]: item for item in payload["entries"]}
+    assert entries["training.learning_rate"]["value"] == 2.5e-4
+    assert entries["training.learning_rate"]["source"] == "cli"
+    assert entries["training.dflash_block_size"]["value"] == 7
+    assert (
+        entries["training.dflash_block_size"]["source"]
+        == "yaml:configs/sglang_qwen3_8b_dspark.yaml"
+    )
+    assert entries["training.placement_strategy"]["source"] == "default"
+    assert entries["inference.aux_hidden_states_layers"]["value"] == [1, 9, 17, 25, 33]
+    assert (
+        entries["inference.aux_hidden_states_layers"]["source"]
+        == "draft_config:torchspec/config/dspark_draft_config.json"
+    )
+    assert entries["training.global_batch_size"]["source"] == "derived"
+
+
+def test_validate_only_cli_runs_on_cpu_without_ray_init_or_mooncake(tmp_path):
+    """Subprocess check: --validate-only succeeds without importing mooncake or initializing Ray."""
+    out_dir = tmp_path / "out"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT)
+    probe = (
+        "import builtins, sys\n"
+        "orig_import = builtins.__import__\n"
+        "def guarded(name, *a, **kw):\n"
+        "    if name == 'mooncake' or name.startswith('mooncake.'):\n"
+        "        raise ImportError('mooncake blocked in CPU preflight test')\n"
+        "    return orig_import(name, *a, **kw)\n"
+        "builtins.__import__ = guarded\n"
+        "import ray\n"
+        "def forbid_ray_init(*a, **kw):\n"
+        "    raise AssertionError('ray.init must not run during --validate-only')\n"
+        "ray.init = forbid_ray_init\n"
+        "sys.argv = [\n"
+        "    'torchspec.train_entry',\n"
+        "    '--config', 'configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml',\n"
+        "    '--validate-only',\n"
+        f"    'output_dir={out_dir}',\n"
+        "]\n"
+        "from torchspec.train_entry import parse_config\n"
+        "parse_config()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Preflight validation PASSED." in proc.stdout
+    assert not (out_dir / "config.yaml").exists()
+
+
+# ---------------------------------------------------------------------------
+# Unresolved `???` placeholders & positive controls for existing recipes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("recipe", sorted(_PLACEHOLDER_RECIPE_OVERRIDES))
+def test_placeholder_recipes_fail_until_missing_keys_are_supplied(monkeypatch, recipe):
+    monkeypatch.chdir(ROOT)
+    with pytest.raises(ValueError, match="Unresolved placeholder config key"):
+        resolve_and_validate_config(config_path=recipe)
+
+
+@pytest.mark.parametrize("recipe", _training_recipes())
+def test_existing_training_recipes_pass_preflight(monkeypatch, recipe):
+    """Positive controls across all runnable training recipes in configs/."""
+    monkeypatch.chdir(ROOT)
+    cli_args = _PLACEHOLDER_RECIPE_OVERRIDES.get(recipe)
+    _, flat_args, report = resolve_and_validate_config(config_path=recipe, cli_args=cli_args)
+    assert report.algorithm in {"Eagle3", "AnchoredEagle3", "DFlash", "DFlash2", "DSpark"}
+    assert report.checkpoint.mode == "scratch"
+    assert flat_args.global_batch_size > 0
+    assert "Preflight validation PASSED." in report.format_text()
+
+
+# ---------------------------------------------------------------------------
+# First-step health telemetry formatting
+# ---------------------------------------------------------------------------
+
+
+def test_write_training_metrics_includes_grad_norm_tokens_and_anchors():
+    with (
+        mock.patch("torchspec.controller.loop.logger.info") as mock_log,
+        mock.patch("torchspec.controller.loop.get_tb_writer", return_value=None),
+    ):
+        loop._write_training_metrics(
+            {
+                "train/avg_loss": 2.5,
+                "train/grad_norm": 0.75,
+                "train/supervised_tokens": 128.0,
+                "train/supervised_anchors": 32.0,
+            },
+            train_step=1,
+            inference_step=1,
+        )
+
+    mock_log.assert_called_once()
+    pattern, *args = mock_log.call_args.args
+    assert pattern % tuple(args) == (
+        "TRAIN_STEP step=1 loss=2.500000 grad_norm=0.75 supervised_tokens=128 anchors=32"
+    )
+
+
+def test_write_training_metrics_distinguishes_small_positive_grad_norm_from_zero():
+    with (
+        mock.patch("torchspec.controller.loop.logger.info") as mock_log,
+        mock.patch("torchspec.controller.loop.get_tb_writer", return_value=None),
+    ):
+        loop._write_training_metrics(
+            {"train/avg_loss": 2.5, "train/grad_norm": 1e-7}, train_step=1, inference_step=1
+        )
+
+    pattern, *args = mock_log.call_args.args
+    value = (pattern % tuple(args)).split("grad_norm=", 1)[1].split()[0]
+    assert float(value) == pytest.approx(1e-7)
+
+
+def test_preflight_module_cli_exit_codes(monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    assert preflight_main(["--config", "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml"]) == 0
+    assert "Preflight validation PASSED." in capsys.readouterr().out
+
+    assert (
+        preflight_main(
+            [
+                "--config",
+                "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+                "training.dspark_ce_loss_alpha=0",
+                "training.dspark_l1_loss_alpha=0",
+                "training.dspark_confidence_head_alpha=0",
+            ]
+        )
+        == 1
+    )
+    assert "Preflight validation FAILED:" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up regressions (interpolations, nested list ???, no CUDA init, USP counts)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_layer_cli_interpolation_resolves_without_error(monkeypatch):
+    """CLI interpolations referencing YAML/default keys must not fail before merge."""
+    monkeypatch.chdir(ROOT)
+    config, flat_args, report = resolve_and_validate_config(
+        config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        cli_args=["training.min_lr=${training.learning_rate}"],
+    )
+    assert config.training.min_lr == pytest.approx(config.training.learning_rate)
+    assert flat_args.min_lr == pytest.approx(flat_args.learning_rate)
+    assert report.sources["training.min_lr"] == "cli"
+
+    # An interpolation targeting an unresolved placeholder still raises a clean preflight error.
+    with pytest.raises(ValueError, match=r"Unresolved placeholder config key\(s\).*learning_rate"):
+        resolve_and_validate_config(
+            config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            cli_args=[
+                "training.learning_rate=???",
+                "training.min_lr=${training.learning_rate}",
+            ],
+        )
+
+
+def test_nested_list_and_selector_dict_placeholders_are_rejected_and_overridable(
+    tmp_path, monkeypatch
+):
+    """Unresolved `???` inside list-of-dict or list-of-scalar fields must fail preflight."""
+    monkeypatch.chdir(ROOT)
+    cfg_path = tmp_path / "custom_selector_missing.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "model:",
+                "  target_model_path: Qwen/Qwen3-8B",
+                "dataset:",
+                "  train_data_path: examples/data/sample_conversations.jsonl",
+                "training:",
+                "  placement_strategy: custom",
+                "  training_node_selectors:",
+                '    - "torchspec/node": ???',
+                "inference:",
+                "  inference_node_ips:",
+                "    - 10.0.0.1",
+                "    - ???",
+                "output_dir: ''",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"training_node_selectors\[0\]\.torchspec/node") as exc:
+        resolve_and_validate_config(config_path=str(cfg_path))
+    assert "inference.inference_node_ips[1]" in str(exc.value)
+
+    # Replacing the placeholder lists via CLI overrides clears those nested placeholders.
+    _, flat_args, report = resolve_and_validate_config(
+        config_path=str(cfg_path),
+        cli_args=[
+            'training.training_node_selectors=[{"torchspec/node":"trainer-0"}]',
+            "inference.inference_node_ips=[10.0.0.1,10.0.0.2]",
+        ],
+    )
+    assert list(flat_args.inference_node_ips) == ["10.0.0.1", "10.0.0.2"]
+    assert report.sources["training.training_node_selectors"] == "cli"
+
+
+@pytest.mark.parametrize(
+    "config_rel",
+    [
+        "configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+        "configs/ci/vllm_qwen3_8_27b_eagle3_2gpu_smoke.yaml",
+    ],
+)
+def test_validate_only_does_not_initialize_cuda_when_gpus_are_visible(tmp_path, config_rel):
+    """Subprocess check: --validate-only must never touch CUDA init even on GPU hosts."""
+    out_dir = tmp_path / "out"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT)
+    probe = (
+        "import runpy, sys, torch\n"
+        "def forbid_cuda(*a, **kw):\n"
+        "    raise AssertionError('CUDA initialization is forbidden during --validate-only')\n"
+        "torch.cuda.is_available = lambda: True\n"
+        "torch.cuda._lazy_init = forbid_cuda\n"
+        "torch.cuda.init = forbid_cuda\n"
+        "torch.cuda.get_device_capability = forbid_cuda\n"
+        "torch.cuda.current_device = forbid_cuda\n"
+        "sys.argv = [\n"
+        "    'torchspec.train_entry',\n"
+        f"    '--config', {config_rel!r},\n"
+        "    '--validate-only',\n"
+        f"    'output_dir={out_dir}',\n"
+        "]\n"
+        "try:\n"
+        "    runpy.run_module('torchspec.train_entry', run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    if exc.code != 0:\n"
+        "        raise SystemExit(exc.code)\n"
+        "import torchspec.models.draft.llama3_eagle\n"
+        "raise SystemExit(0)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Preflight validation PASSED." in proc.stdout
+    assert not (out_dir / "config.yaml").exists()
+
+
+@pytest.fixture
+def eagle3_metric_trainer(monkeypatch):
+    """Build the metrics code path with a CPU-only Mooncake import stub."""
+    mooncake = ModuleType("mooncake")
+    mooncake.__path__ = []
+    mooncake_store = ModuleType("mooncake.store")
+    mooncake_store.MooncakeDistributedStore = type("MooncakeDistributedStore", (), {})
+    mooncake_store.ReplicateConfig = type("ReplicateConfig", (), {})
+    with monkeypatch.context() as imports:
+        imports.setitem(sys.modules, "mooncake", mooncake)
+        imports.setitem(sys.modules, "mooncake.store", mooncake_store)
+        from torchspec.training.eagle3_trainer import Eagle3Trainer
+
+    monkeypatch.setattr("torchspec.training.eagle3_trainer.dist.get_rank", lambda: 0)
+    trainer = object.__new__(Eagle3Trainer)
+    trainer.args = SimpleNamespace(attention_backend="usp", sp_size=4, eagle3_num_anchors=0)
+    trainer._ploss_weights = (1.0, 1.0)
+    trainer._ploss_weight_sum = 2.0
+    return trainer
+
+
+def _eagle3_train_metrics(trainer):
+    """Compute metrics for two depths with 400 and 320 globally summed loss positions."""
+    # Packed values are vloss, correct, counts, alpha, then grad norm.
+    values = [1.0, 2.0, 200.0, 160.0, 400.0, 320.0, 200.0, 160.0, 0.5]
+    return trainer._build_train_metrics(values, num_depths=2, metric_step=1, learning_rate=1e-4)
+
+
+def test_eagle3_supervised_tokens_uses_configured_usp_size(eagle3_metric_trainer):
+    metrics = _eagle3_train_metrics(eagle3_metric_trainer)
+
+    assert metrics["train/supervised_tokens"] == pytest.approx(180.0)
+    assert metrics["train/acc_0"] == pytest.approx(0.5)
+
+
+def test_eagle3_supervised_tokens_prefers_live_usp_group(eagle3_metric_trainer, monkeypatch):
+    eagle3_metric_trainer.eagle3 = SimpleNamespace(_usp_sp_group=object())
+    monkeypatch.setattr("torchspec.training.eagle3_trainer.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("torchspec.training.eagle3_trainer.dist.get_world_size", lambda group: 2)
+
+    assert _eagle3_train_metrics(eagle3_metric_trainer)["train/supervised_tokens"] == pytest.approx(
+        360.0
+    )
+
+
+def test_eagle3_supervised_tokens_uses_full_count_without_group(eagle3_metric_trainer):
+    eagle3_metric_trainer.eagle3 = SimpleNamespace(_usp_sp_group=None)
+
+    assert _eagle3_train_metrics(eagle3_metric_trainer)["train/supervised_tokens"] == pytest.approx(
+        720.0
+    )
+
+
+def test_eagle3_sdpa_supervised_tokens_uses_full_count(eagle3_metric_trainer):
+    eagle3_metric_trainer.args = SimpleNamespace(
+        attention_backend="sdpa", sp_size=1, eagle3_num_anchors=0
+    )
+
+    assert _eagle3_train_metrics(eagle3_metric_trainer)["train/supervised_tokens"] == pytest.approx(
+        720.0
+    )
+
+
+def test_anchored_eagle3_reports_full_token_and_anchor_counts(eagle3_metric_trainer):
+    eagle3_metric_trainer.args = SimpleNamespace(
+        attention_backend="flex_attention", eagle3_num_anchors=64
+    )
+    metrics = _eagle3_train_metrics(eagle3_metric_trainer)
+
+    assert metrics["train/supervised_tokens"] == pytest.approx(720.0)
+    assert metrics["train/supervised_anchors"] == pytest.approx(400.0)

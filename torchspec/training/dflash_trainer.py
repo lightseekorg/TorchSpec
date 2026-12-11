@@ -642,6 +642,10 @@ class DFlashTrainer(Trainer):
             "train/avg_acc": avg_acc,
             "train/simulated_acc_len": simulated_acc_len,
             "train/grad_norm": grad_norm.item() if grad_norm is not None else 0.0,
+            "train/supervised_tokens": pred_count_pp.sum().item(),
+            "train/supervised_anchors": (
+                pred_count_pp[0].item() if pred_count_pp.numel() > 0 else 0.0
+            ),
             "train/global_step": self.global_step,
             "train/lr": self.optimizer.get_learning_rate(),
             "train/step": step,

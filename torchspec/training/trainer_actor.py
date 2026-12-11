@@ -151,7 +151,8 @@ class TrainerActor(RayActor):
         return self._trainer.save_eval_cache(cache_dir)
 
     def clear_eval_cache(self) -> None:
-        return self._trainer.clear_eval_cache()
+        """Drop the eval batches retained by this actor."""
+        self._trainer.clear_eval_cache()
 
     def load_eval_cache(self, cache_dir: str) -> int:
         return self._trainer.load_eval_cache(cache_dir)

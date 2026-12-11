@@ -144,6 +144,14 @@ class DFlashModel(nn.Module):
         self.loss_decay_gamma = loss_decay_gamma
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
+        # Keep this import local to avoid a cycle through the training config.
+        from torchspec.config.preflight import validate_dflash_loss_weights
+
+        validate_dflash_loss_weights(
+            self.ce_loss_alpha,
+            self.l1_loss_alpha,
+            require_positive_total=type(self) is DFlashModel,
+        )
 
     @property
     def uses_target_hidden_states(self) -> bool:
