@@ -15,7 +15,9 @@ def test_write_training_metrics_logs_each_step_loss():
     ):
         loop._write_training_metrics({"train/avg_loss": 1.23456789}, train_step=2, inference_step=3)
 
-    mock_log.assert_called_once_with("TRAIN_STEP step=2 loss=1.234568")
+    mock_log.assert_called_once()
+    pattern, *args = mock_log.call_args.args
+    assert pattern % tuple(args) == "TRAIN_STEP step=2 loss=1.234568"
 
 
 class TestTrainingLoopCleanup:
