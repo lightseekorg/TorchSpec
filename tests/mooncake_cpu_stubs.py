@@ -12,16 +12,22 @@ def _requires_backend(*args, **kwargs):
 
 
 class _KVConnectorBase:
+    """Stand in for the vLLM connector base in Mooncake CPU tests.
+
+    Attributes:
+        has_connector_metadata: Raises unless the test supplies a metadata check.
+    """
+
     has_connector_metadata = _requires_backend
     _get_connector_metadata = _requires_backend
 
 
 class _SupportsHMA:
-    pass
+    """Stand in for the vLLM SupportsHMA mixin in CPU tests."""
 
 
 class _KVConnectorMetadata:
-    pass
+    """Stand in for vLLM's connector metadata base class in CPU tests."""
 
 
 def _install_module(name, **members):
