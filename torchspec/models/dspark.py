@@ -72,6 +72,14 @@ class DSparkModel(DFlashModel):
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
+        from torchspec.config.preflight import validate_dspark_loss_weights
+
+        validate_dspark_loss_weights(
+            self.ce_loss_alpha,
+            self.l1_loss_alpha,
+            self.confidence_head_alpha,
+            has_confidence_head=self.draft_model.confidence_head is not None,
+        )
         config = self.draft_model.config
         self._configure_layer_block_masks(
             "DSpark",

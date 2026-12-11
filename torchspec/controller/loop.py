@@ -42,7 +42,17 @@ from torchspec.utils.logging import get_tb_writer, logger
 def _write_training_metrics(metrics: dict, train_step: int, inference_step: int) -> None:
     loss = metrics.get("train/avg_loss")
     if isinstance(loss, (int, float)):
-        logger.info(f"TRAIN_STEP step={train_step} loss={loss:.6f}")
+        parts = [f"TRAIN_STEP step={train_step}", f"loss={loss:.6f}"]
+        grad_norm = metrics.get("train/grad_norm")
+        if isinstance(grad_norm, (int, float)):
+            parts.append(f"grad_norm={grad_norm:.6g}")
+        supervised_tokens = metrics.get("train/supervised_tokens")
+        if isinstance(supervised_tokens, (int, float)):
+            parts.append(f"supervised_tokens={int(round(supervised_tokens))}")
+        supervised_anchors = metrics.get("train/supervised_anchors")
+        if isinstance(supervised_anchors, (int, float)):
+            parts.append(f"anchors={int(round(supervised_anchors))}")
+        logger.info(" ".join(parts))
 
     if getattr(wandb, "run", None) is not None:
         wandb.log(metrics)

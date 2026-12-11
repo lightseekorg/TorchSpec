@@ -18,10 +18,20 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from torchspec.config.preflight import (
+    CheckpointPlan,
+    PreflightEntry,
+    PreflightReport,
+    resolve_and_validate_config,
+)
 from torchspec.config.train_config import Config, config_to_flat_args, load_config
 
 __all__ = [
+    "CheckpointPlan",
     "Config",
+    "PreflightEntry",
+    "PreflightReport",
     "config_to_flat_args",
     "load_config",
+    "resolve_and_validate_config",
 ]

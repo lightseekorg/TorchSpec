@@ -1,0 +1,153 @@
+---
+name: training-preflight
+description: Use before launching or verifying any TorchSpec training run (Eagle3, DFlash, DFlash2, DSpark) — runs the CPU-only `--validate-only` preflight with the exact launch arguments and follows the submitted job through its first effective optimizer step to confirm checkpoint source, supervised tokens/anchors, and finite loss and gradients.
+---
+
+# Training Preflight & First-Step Health Check
+
+## Overview
+
+Valid YAML can still launch an expensive multi-GPU TorchSpec job with silent or
+late-failing mismatches across the draft model, inference capture layers, loss
+objective, dataset filtering, or checkpoint recovery mode.
+
+Run this two-phase check with the **exact** config and CLI overrides intended
+for the launch:
+
+1. **CPU-only preflight (`--validate-only`)** — runs the same resolution and
+   validation path as `torchspec.train_entry` before Ray initialization or GPU
+   allocation.
+2. **First-step health check** — follows the launched job through its first
+   effective optimizer step and verifies observed checkpoint source, supervised
+   tokens/anchors, and finite loss/gradients from the actual logs.
+
+## Phase 1 — CPU-Only Preflight
+
+Run preflight with the exact config file and every CLI dotlist override that
+will be passed to the real launch (do not omit overrides or substitute another
+config):
+
+```bash
+python -m torchspec.train_entry \
+  --config <path/to/config.yaml> \
+  --validate-only \
+  <launch overrides...>
+```
+
+Add `--json` when you want machine-readable output. The command runs on CPU
+only, does not write `output_dir/config.yaml`, and exits before Ray
+initialization or GPU allocation.
+
+If `--validate-only` exits non-zero, **STOP**. Fix the reported mismatch and
+re-run `--validate-only` until it prints `Preflight validation PASSED.`.
+
+Inspect the reported effective values and their provenance tags (`[default]`,
+`[yaml:...]`, `[cli]`, `[draft_config:...]`, `[derived]`):
+
+| Check | What to confirm |
+|---|---|
+| Draft & attention schedule | `algorithm`, `draft.architectures`, `draft.target_layer_ids`, and `draft.attention_schedule` (`layer_types`, `sliding_window`, `is_causal`) match the intended serving contract |
+| Hidden-state capture | `inference.aux_hidden_states_layers` matches `draft.target_layer_ids`; `inference.store_last_hidden_states` and `inference.last_hidden_states_prenorm` match the objective and engine |
+| Loss objective | Active loss weights are non-zero (`dspark_*_alpha`, `dflash_*_alpha`, `dflash2_selector_loss_alpha`, or `ploss_weights`); `dataset.min_loss_tokens >= 2 * dflash_block_size` for DFlash/DFlash2/DSpark |
+| Checkpoint & recovery mode | `checkpoint.mode` and `checkpoint.restores_optimizer` match intent (see table below) |
+
+### Warm Start vs. Failure Recovery
+
+Never confuse weights-only warm starts with failure recovery:
+
+| Intent | Config knobs | `checkpoint.mode` | `restores_optimizer` |
+|---|---|---|---|
+| Fresh training | Both paths `null` | `scratch` | `false` |
+| Weights-only warm start (published serving draft) | `model.initial_draft_model_path=<dir or model.safetensors>` | `warm_start_initial_draft` | `false` |
+| Weights-only warm start (DCP checkpoint, fresh optimizer/LR/RNG) | `training.load_path=<ckpt_root>` + `training.continual_training=true` | `warm_start_continual` | `false` |
+| Failure recovery / resume (restores model + optimizer + scheduler + RNG) | `training.load_path=<ckpt_root>` + `training.continual_training=false` | `resume` | `true` |
+
+Preflight checks the DCP file layout and reads the CPU RNG artifact. Confirm that
+the trainer actually loaded the components the report found. Normal startup
+logs a warning when the scheduler or RNG state is absent.
+
+## Phase 2 — Launch and Follow Through the First Effective Optimizer Step
+
+Submit the job using the exact same `--config` and overrides (dropping
+`--validate-only` / `--json`), capturing both stdout and stderr to a log file
+(for example `running_logs/<run>.log` or a launch-specific log).
+
+### 1. Track startup and locate rank-0 `TrainerActor` logs
+
+Refer to `docs/debugging_ray_jobs.md` for startup phases and `RAY_TEMP_DIR`
+paths. Confirm rank-0 `TrainerActor` initialization in the driver log or worker
+stderr:
+
+```bash
+grep -E "Loaded [0-9]+ initial draft tensors|Loaded initial draft weights|Loaded model from|Loaded optimizer from|Loaded LR scheduler from|Loaded fp32 master params|Synced optimizer fp32 master params|Draft model:|DFlash draft model:" \
+  <driver_log> "$RAY_TEMP_DIR"/session_latest/logs/worker-*.err
+```
+
+Cross-check the observed lines against the preflight `checkpoint.mode`:
+
+- `warm_start_initial_draft`: must show `Loaded <N> initial draft tensors from <path>` (and no `Loaded optimizer from`).
+- `warm_start_continual`: must show `Loaded model from <iter>/model` and either `Loaded fp32 master params from <iter>/optimizer` or `Synced optimizer fp32 master params from bf16 model weights`, with **no** `Loaded optimizer from`.
+- `resume`: must show **both** `Loaded model from <iter>/model` **and** `Loaded optimizer from <iter>/optimizer`.
+- `scratch`: must show none of the checkpoint load lines above.
+
+### 2. Wait for the first effective optimizer step
+
+Watch the driver log for `TRAIN_STEP`:
+
+```bash
+grep -E "TRAIN_STEP |COMPUTE_BREAKDOWN |TIMING step=|Traceback|RayActorError" <driver_log>
+```
+
+Each emitted step logs:
+
+```text
+TRAIN_STEP step=<N> loss=<float> grad_norm=<float> supervised_tokens=<int> [anchors=<int>]
+```
+
+Important runtime details when checking step 1:
+
+- **Resumed runs (`resume`)**: the first step number is `start_step + 1` (the
+  checkpoint's `next_step`), not `1`.
+- **Eagle3 deferred metrics**: on CUDA, `Eagle3Trainer` uses
+  `DeferredTrainMetrics` (one-step delayed host copy), so step 1's `TRAIN_STEP`
+  line prints when step 2 finishes (or at end-of-run via
+  `flush_pending_metrics()`). `DFlashTrainer`, `DFlash2Trainer`, and
+  `DSparkTrainer` emit immediately on step 1.
+- **Effective optimizer step requirement**: `BF16Optimizer.step()` skips the
+  parameter update whenever `grad_norm` is non-finite (`NaN`/`Inf`). A logged
+  step with non-finite `grad_norm` or `loss` is **not** an effective optimizer
+  step.
+
+## Phase 3 — Required First-Step Health Report
+
+Once the first effective optimizer step is observed (or if startup fails),
+report these exact items backed by the observed preflight and log output:
+
+1. **Preflight result**: exact command run, `algorithm`, `checkpoint.mode`,
+   effective `aux_hidden_states_layers` (with source), and any warnings.
+2. **Observed checkpoint source**: exact loaded path(s) and whether optimizer
+   state was restored (or `scratch`), confirming agreement with preflight.
+3. **Supervised tokens and anchors**: observed `supervised_tokens` (must be
+   `> 0`) and `anchors` (for DFlash, DFlash2, DSpark, and AnchoredEagle3; must
+   be `> 0`).
+4. **Loss and gradient finiteness**: observed `step`, `loss` (finite), and
+   `grad_norm` (finite and `> 0`). Confirm the optimizer step was effective.
+
+## Debugging Table
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| `--validate-only` fails on `aux_hidden_states_layers` | Inference capture layers do not match draft `target_layer_ids` | Align `inference.aux_hidden_states_layers` with draft config or unset it to inherit from the draft config |
+| `--validate-only` fails on `training.load_path` | Missing directory, missing `latest_checkpointed_iteration.txt`, missing `model/`, or missing `optimizer/` during resume | Fix path; use `training.continual_training=true` for DCP weights-only warm starts, or `model.initial_draft_model_path` for serving `model.safetensors` |
+| `--validate-only` fails on DSpark loss weights | All active `dspark_*_alpha` weights are zero (or only `confidence_head_alpha > 0` while `enable_confidence_head=false`) | Set at least one active loss weight `> 0` |
+| `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens` |
+| `TRAIN_STEP` shows `grad_norm=0` with `supervised_tokens > 0` | Objective produced zero gradient or trainable parameters are frozen | Inspect active loss weights, trainable parameter count in `TrainerActor` logs, and `save_debug_train_data` |
+| `TRAIN_STEP` shows `loss=nan`/`inf` or `grad_norm=nan`/`inf` | Numerical instability, unnormalized pre-norm hidden states, or bad LR/init | Check `inference.last_hidden_states_prenorm`, `model.norm_key`, `training.learning_rate`, and `max_grad_norm` |
+| No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | Check `docs/debugging_ray_jobs.md` and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
+
+## Red Flags — Do Not Declare Healthy
+
+- Launching without running `--validate-only` on the exact final CLI overrides.
+- Declaring a run healthy before observing the first effective `TRAIN_STEP` line.
+- Observed checkpoint load log disagrees with the intended `scratch` / warm-start / `resume` mode.
+- `supervised_tokens == 0`, `anchors == 0`, `grad_norm == 0.0`, or non-finite `loss` / `grad_norm`.
