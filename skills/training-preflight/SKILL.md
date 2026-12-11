@@ -135,8 +135,12 @@ Important runtime details when checking step 1:
 
 ## First-step health report
 
-Once the first effective optimizer step is observed (or if startup fails),
-report these exact items backed by the observed preflight and log output:
+If startup fails before the first effective optimizer step, report the error
+and any preflight findings or checkpoint loads you observed. Mark unavailable
+runtime metrics as unobserved.
+
+After observing the first effective optimizer step, report the following
+items using the preflight report and training logs.
 
 1. **Preflight result**: exact command run, `algorithm`, `checkpoint.mode`,
    effective `aux_hidden_states_layers` (with source), and any warnings.

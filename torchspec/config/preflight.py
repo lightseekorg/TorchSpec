@@ -86,6 +86,7 @@ class CheckpointPlan:
     details: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the checkpoint plan as a dictionary."""
         return {
             "mode": self.mode,
             "restores_optimizer": self.restores_optimizer,
@@ -107,12 +108,14 @@ class PreflightReport:
     warnings: list[str] = field(default_factory=list)
 
     def get(self, key: str) -> PreflightEntry | None:
+        """Return the entry matching key exactly, or None if the key is absent."""
         for entry in self.entries:
             if entry.key == key:
                 return entry
         return None
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the successful report as a dictionary with plain Python values."""
         return {
             "status": "ok",
             "algorithm": self.algorithm,
@@ -131,6 +134,7 @@ class PreflightReport:
         }
 
     def format_text(self) -> str:
+        """Format the report by section with source labels, warnings, and status."""
         lines = [
             f"TorchSpec Training Preflight (algorithm={self.algorithm})",
             "=" * 68,
