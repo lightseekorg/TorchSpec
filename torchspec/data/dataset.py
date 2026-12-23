@@ -301,7 +301,8 @@ def _init_pool_worker(worker_init, *initargs):
     The dataset often loads inside a Ray actor, which catches SIGTERM. A forked
     worker inherits that handler, so the SIGTERM ``Pool.terminate`` sends to a
     worker waiting on the task queue's lock no longer ends it, and the pool's
-    ``join`` waits forever. Restore the default action.
+    ``join`` waits forever. Restore the default action. The parent forks with
+    SIGTERM blocked, so one sent before this point is delivered by the unblock.
     """
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
@@ -566,9 +567,15 @@ def load_conversation_dataset(args):
         pool_factory = (
             mp.get_context("spawn").Pool if renderer_name in ("smg", "smg-kimi-k3") else mp.Pool
         )
-        pool_ctx = pool_factory(
-            num_proc, initializer=_init_pool_worker, initargs=(worker_init, *worker_initargs)
-        )
+        # Workers inherit the blocked mask, so a SIGTERM that arrives before their
+        # initializer stays pending instead of going to the parent's handler.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            pool_ctx = pool_factory(
+                num_proc, initializer=_init_pool_worker, initargs=(worker_init, *worker_initargs)
+            )
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
     with pool_ctx as pool:
         # Pass 1: collect and normalize raw samples (fast I/O, no tokenization)

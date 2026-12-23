@@ -103,10 +103,19 @@ CHILD = textwrap.dedent(
 
         dataset._tokenize_single = planted
 
+    if mode == "early":
+        real_init = dataset._init_pool_worker
+
+        def slow_init(*initargs):  # the load fails while the workers are still here
+            time.sleep(1.0)
+            real_init(*initargs)
+
+        dataset._init_pool_worker = slow_init
+
     def args(index):
         return SimpleNamespace(
             train_data_path=data, target_model_path="stub-tokenizer", renderer="stub",
-            prompt_key="conversations", max_seq_length=64, num_proc=num_proc,
+            prompt_key="missing" if mode == "early" else "conversations", max_seq_length=64, num_proc=num_proc,
             cache_dir=os.path.join(cache, str(index)),
         )
 
@@ -117,7 +126,8 @@ CHILD = textwrap.dedent(
             emit(event="raised", index=index, error=f"{type(exc).__name__}: {exc}")
             continue
         emit(event="loaded", index=index, samples=len(prompts))
-    emit(event="done")
+    blocked = signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    emit(event="done", sigterm_blocked=blocked)
     """
 )
 
@@ -213,6 +223,19 @@ def test_dataset_loads_repeatedly_without_hanging_under_an_inherited_handler(tmp
     assert not timed_out, f"hung after {len(loaded)} of {repeats} loads; events {events[-3:]}"
     assert [e["samples"] for e in loaded] == [40] * repeats, events
     assert [e["alive"] for e in terminations] == [0] * repeats, terminations
+
+
+def test_failure_before_worker_init_is_raised_not_hung(tmp_path):
+    """Deterministic: a wrong ``prompt_key`` fails the load before the workers have run their initializer.
+
+    The SIGTERM from ``terminate`` must stay pending until the default action is
+    restored. If the inherited handler takes it, the worker waits forever.
+    """
+    events, timed_out = _run(tmp_path, "early", num_proc=2, repeats=1, timeout=20)
+    raised = [e for e in events if e["event"] == "raised"]
+    assert raised and not timed_out, f"timed out: {timed_out}; events {events}"
+    assert "Expected conversation format" in raised[0]["error"]
+    assert events[-1] == {"event": "done", "sigterm_blocked": False}, events
 
 
 def test_worker_error_is_raised_not_hung_under_an_inherited_handler(tmp_path):
