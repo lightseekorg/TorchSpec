@@ -85,6 +85,10 @@ CHILD = textwrap.dedent(
             while victim.exitcode is None and time.monotonic() < deadline:
                 time.sleep(0.05)
             emit(event="victim", exitcode=victim.exitcode)
+            # The victim may have held the queue's read lock, which its death leaves
+            # locked, so this pool cannot shut down. The test has its answer: stop here.
+            emit(event="done")
+            os._exit(0)
 
         def hooked(iterable=None, *args, **kwargs):
             if kwargs.get("desc") == "Tokenizing dataset":
