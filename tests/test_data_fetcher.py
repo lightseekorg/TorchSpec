@@ -2,6 +2,7 @@
 
 import queue
 import time
+from contextlib import contextmanager
 from typing import Dict, List, Tuple
 from unittest.mock import MagicMock
 
@@ -9,6 +10,7 @@ import pytest
 import torch
 
 from torchspec.data.utils import pack_loss_mask, serialize_packed_loss_mask
+from torchspec.training import data_fetcher
 from torchspec.training.data_fetcher import (
     MooncakeDataFetcher,
     MooncakeDataset,
@@ -42,8 +44,18 @@ class MockTargetOutput:
 
 
 def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatch):
-    clone_stream = MagicMock()
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: clone_stream)
+    training_stream, copy_stream = MagicMock(), MagicMock()
+    active = [training_stream]
+
+    @contextmanager
+    def use_stream(stream):
+        active.append(stream)
+        yield
+        active.pop()
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: active[-1])
+    monkeypatch.setattr(torch.cuda, "stream", use_stream)
+    monkeypatch.setattr(data_fetcher, "_receive_copy_stream", lambda device: copy_stream)
 
     class FakeTensor:
         is_cuda = True
@@ -51,8 +63,10 @@ def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatc
 
         def __init__(self, name):
             self.name = name
+            self.record_stream = MagicMock()
 
         def clone(self):
+            assert active[-1] is copy_stream
             return FakeTensor(f"{self.name}-clone")
 
     cloned = _clone_fragment_before_receive_buffer_reuse(
@@ -61,7 +75,10 @@ def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatc
 
     assert cloned["hidden_states"].name == "hs-clone"
     assert cloned["input_ids"].name == "ids-clone"
-    clone_stream.synchronize.assert_called_once_with()
+    copy_stream.synchronize.assert_called_once_with()
+    training_stream.synchronize.assert_not_called()
+    for tensor in cloned.values():
+        tensor.record_stream.assert_called_once_with(training_stream)
 
 
 class MockMooncakeStore:
@@ -357,6 +374,39 @@ class TestMooncakeDataset:
         assert rank1_skipped == 0
         assert not rank0_tensors["loss_mask"].any()
         assert rank1_tensors["loss_mask"].any()
+
+    @pytest.mark.parametrize("path", ["single", "usp"])
+    def test_loaded_sample_survives_receive_buffer_reuse(self, path):
+        """The next GET overwrites the shared buffer; the loaded sample must not change."""
+        buffer = {
+            "input_ids": torch.ones(1, 8, dtype=torch.long),
+            "hidden_states": torch.ones(1, 8, 2),
+        }
+        store = MockMooncakeStore()
+        store.put_tensors("sample" if path == "single" else "sample_usp0", buffer)
+        store.views_receive_buffer = lambda tensors: True
+        sample = TrainSample(
+            mooncake_key="sample",
+            tensor_shapes={"input_ids": (1, 8), "hidden_states": (1, 8, 2)},
+            tensor_dtypes={"input_ids": torch.long, "hidden_states": torch.float32},
+            packed_loss_mask=serialize_packed_loss_mask(
+                pack_loss_mask(torch.ones(8, dtype=torch.long))
+            ),
+            metadata={"usp_sharded": path == "usp"},
+        )
+        ray_queue = MockRayQueue()
+        ray_queue.put(sample)
+        dataset = MooncakeDataset(ray_queue, store, torch.device("cpu"), ttt_length=0)
+
+        if path == "usp":
+            loaded, _ = dataset._usp_get_sharded_item(neutralized_count=0)
+        else:
+            loaded = dataset._load_from_mooncake(sample)
+        for tensor in buffer.values():
+            tensor.fill_(7)
+
+        assert (loaded["input_ids"] == 1).all()
+        assert (loaded["hidden_states"] == 1).all()
 
 
 class TestCreateMooncakeDataloader:

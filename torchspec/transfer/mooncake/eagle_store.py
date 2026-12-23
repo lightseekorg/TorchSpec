@@ -474,18 +474,7 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             offset += size
 
         try:
-            results = self._store.batch_get_into(keys, buffer_ptrs, sizes)
-            for i, (k, r) in enumerate(zip(keys, results)):
-                if r < 0:
-                    logger.warning("batch_get_into failed for %s with error code: %s", k, r)
-                    return None
-                if r != 0 and r != sizes[i]:
-                    logger.warning(
-                        "batch_get_into for %s: unexpected return %s (expected 0 or %s)",
-                        k,
-                        r,
-                        sizes[i],
-                    )
+            self.read_registered(keys, buffer_ptrs, sizes)
         except Exception as e:
             logger.warning("batch_get_into exception: %s", e)
             return None

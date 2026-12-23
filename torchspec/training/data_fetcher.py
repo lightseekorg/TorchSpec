@@ -25,6 +25,7 @@ Data flow:
                 iter(fetcher)          queue.get()      store.get(key)     pad & batch
 """
 
+import functools
 import queue
 import threading
 from dataclasses import dataclass
@@ -46,6 +47,11 @@ from torchspec.utils.distributed import (
 from torchspec.utils.logging import logger
 
 
+@functools.lru_cache(maxsize=None)
+def _receive_copy_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
+
+
 def _clone_fragment_before_receive_buffer_reuse(
     tensors: Dict[str, torch.Tensor],
 ) -> Dict[str, torch.Tensor]:
@@ -54,12 +60,37 @@ def _clone_fragment_before_receive_buffer_reuse(
     CUDA clones are asynchronous, while Mooncake writes the registered receive
     buffer outside CUDA stream ordering. Synchronize the clone stream before a
     subsequent GET can reuse and overwrite that buffer.
+
+    The clones run on their own stream: the prefetch thread shares the default
+    stream with training, and synchronizing that would wait for queued compute.
     """
-    cloned = {name: tensor.clone() for name, tensor in tensors.items()}
-    cuda_tensor = next((tensor for tensor in cloned.values() if tensor.is_cuda), None)
-    if cuda_tensor is not None:
-        torch.cuda.current_stream(cuda_tensor.device).synchronize()
+    source = next((tensor for tensor in tensors.values() if tensor.is_cuda), None)
+    if source is None:
+        return {name: tensor.clone() for name, tensor in tensors.items()}
+
+    consumer_stream = torch.cuda.current_stream(source.device)
+    copy_stream = _receive_copy_stream(source.device)
+    with torch.cuda.stream(copy_stream):
+        cloned = {name: tensor.clone() for name, tensor in tensors.items()}
+    copy_stream.synchronize()
+    for tensor in cloned.values():
+        if tensor.is_cuda:
+            # Keep the memory from the next clone until the consumer has read it.
+            tensor.record_stream(consumer_stream)
     return cloned
+
+
+def _detach_from_receive_buffer(store, tensors: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Copy a GPUDirect GET's tensors out of the shared receive buffer.
+
+    The collator also copies, but asynchronously on the CUDA stream. The next GET
+    writes the buffer outside that stream, so it could land before the copy has
+    run. Tensors that do not view the buffer are returned as they are.
+    """
+    views = getattr(store, "views_receive_buffer", None)
+    if views is not None and views(tensors):
+        return _clone_fragment_before_receive_buffer_reuse(tensors)
+    return tensors
 
 
 @dataclass
@@ -170,7 +201,10 @@ class MooncakeDataset(IterableDataset):
             )
 
             tensor_dict = tensors.to_tensor_dict()
-            if self._batch_size > 1:
+            detached = _detach_from_receive_buffer(self.mooncake_store, tensor_dict)
+            if detached is not tensor_dict:
+                result = detached
+            elif self._batch_size > 1:
                 # Clone to prevent use-after-free: collator holds sample N while
                 # fetching N+1, but cleanup frees the Mooncake buffer (Issue 31).
                 # Note: clone() converts pinned → unpinned, breaking non_blocking
@@ -500,6 +534,7 @@ class MooncakeDataset(IterableDataset):
                 dtypes=dtypes,
                 device=self.device,
             ).to_tensor_dict()
+            tensors = _detach_from_receive_buffer(self.mooncake_store, tensors)
             tensors.update(self._local_usp_loss_and_position(item, shapes["input_ids"][-1]))
 
             self.mooncake_store.remove_eagle3_tensors(
