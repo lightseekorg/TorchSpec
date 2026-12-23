@@ -24,6 +24,7 @@ import json
 import logging as _logging
 import multiprocessing as mp
 import os
+import signal
 
 import numpy as np
 import torch
@@ -291,6 +292,19 @@ def _tokenize_single(args):
     }
 
 
+def _init_pool_worker(worker_init, *initargs):
+    """Pool initializer: make SIGTERM end this worker, then run ``worker_init``.
+
+    The dataset often loads inside a Ray actor, which catches SIGTERM. A forked
+    worker inherits that handler, so the SIGTERM ``Pool.terminate`` sends to a
+    worker waiting on the task queue's lock no longer ends it, and the pool's
+    ``join`` waits forever. Restore the default action.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    worker_init(*initargs)
+
+
 def _init_format_worker(
     tokenizer_path, trust_remote_code, chat_template_name, last_turn_loss_only=False
 ):
@@ -534,7 +548,9 @@ def load_conversation_dataset(args):
         pool_factory = (
             mp.get_context("spawn").Pool if renderer_name in ("smg", "smg-kimi-k3") else mp.Pool
         )
-        pool_ctx = pool_factory(num_proc, initializer=worker_init, initargs=worker_initargs)
+        pool_ctx = pool_factory(
+            num_proc, initializer=_init_pool_worker, initargs=(worker_init, *worker_initargs)
+        )
 
     with pool_ctx as pool:
         # Pass 1: collect and normalize raw samples (fast I/O, no tokenization)
@@ -589,6 +605,11 @@ def load_conversation_dataset(args):
                     desc=desc,
                 )
             )
+            # Let the workers leave on their end-of-work sentinels. Pool.__exit__
+            # alone calls terminate(), which can leave a worker waiting on the
+            # queue lock and then relies on SIGTERM to end it.
+            pool.close()
+            pool.join()
 
     # Collect results
     prompts = []
