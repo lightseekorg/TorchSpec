@@ -90,6 +90,7 @@ def test_loaded_sample_does_not_alias_the_receive_buffer(store, batch_size):
     def get(**_kwargs):
         view = buffer.get_slice(0, 1 << 20).view(torch.float32)
         view.fill_(next(fill))
+        torch.cuda.synchronize(device)  # a real GET returns once the bytes have landed
         return _Tensors(hidden_states=view)
 
     store.get = get

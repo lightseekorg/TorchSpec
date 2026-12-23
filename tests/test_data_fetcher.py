@@ -2,6 +2,7 @@
 
 import queue
 import time
+from contextlib import contextmanager
 from typing import Dict, List, Tuple
 from unittest.mock import MagicMock
 
@@ -9,6 +10,7 @@ import pytest
 import torch
 
 from torchspec.data.utils import pack_loss_mask, serialize_packed_loss_mask
+from torchspec.training import data_fetcher
 from torchspec.training.data_fetcher import (
     MooncakeDataFetcher,
     MooncakeDataset,
@@ -42,8 +44,18 @@ class MockTargetOutput:
 
 
 def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatch):
-    clone_stream = MagicMock()
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: clone_stream)
+    training_stream, copy_stream = MagicMock(), MagicMock()
+    active = [training_stream]
+
+    @contextmanager
+    def use_stream(stream):
+        active.append(stream)
+        yield
+        active.pop()
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: active[-1])
+    monkeypatch.setattr(torch.cuda, "stream", use_stream)
+    monkeypatch.setattr(data_fetcher, "_receive_copy_stream", lambda device: copy_stream)
 
     class FakeTensor:
         is_cuda = True
@@ -51,8 +63,10 @@ def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatc
 
         def __init__(self, name):
             self.name = name
+            self.record_stream = MagicMock()
 
         def clone(self):
+            assert active[-1] is copy_stream
             return FakeTensor(f"{self.name}-clone")
 
     cloned = _clone_fragment_before_receive_buffer_reuse(
@@ -61,7 +75,10 @@ def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatc
 
     assert cloned["hidden_states"].name == "hs-clone"
     assert cloned["input_ids"].name == "ids-clone"
-    clone_stream.synchronize.assert_called_once_with()
+    copy_stream.synchronize.assert_called_once_with()
+    training_stream.synchronize.assert_not_called()
+    for tensor in cloned.values():
+        tensor.record_stream.assert_called_once_with(training_stream)
 
 
 class MockMooncakeStore:
