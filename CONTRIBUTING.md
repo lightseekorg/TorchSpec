@@ -63,6 +63,15 @@ ruff check .
 ruff format --check .
 ```
 
+### Comments and docstrings
+
+These apply to new and changed code. Please don't open PRs that only trim existing comments.
+
+- Comment on why, not what: constraints, units, ordering and workarounds.
+- Use a one-line docstring by default. Add `Args`, `Returns` or `Raises` only when names and
+  types don't make them clear.
+- Keep history and test results in the PR, not in the code.
+
 ## Running Tests
 
 Run the full test suite:
@@ -82,7 +91,7 @@ pytest tests/test_eagle3_loss.py -v
 1. Fork the repository and create a feature branch from `main`.
 2. Make your changes and ensure all tests pass.
 3. Run `ruff check .` and `ruff format .` before committing.
-4. Write a clear PR description explaining what changed and why.
+4. Describe the problem, the change and how you tested it. Aim for under 150 words on a small fix.
 5. Link any related issues.
 
 ## Reporting Issues
