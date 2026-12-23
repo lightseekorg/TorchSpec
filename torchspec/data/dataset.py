@@ -25,6 +25,7 @@ import logging as _logging
 import multiprocessing as mp
 import os
 import signal
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -48,7 +49,9 @@ from torchspec.data.utils import (
     estimate_row_count,
     extract_media_urls,
     flatten_multimodal_content,
+    is_local_data_path,
     load_hf_dataset,
+    local_directory_data_files,
     pack_loss_mask,
     serialize_packed_loss_mask,
     unpack_loss_mask,
@@ -334,6 +337,17 @@ def _format_single(args):
     return result
 
 
+def _directory_cache_stat(directory: str) -> str:
+    """Cache-key part for a directory dataset: the files the loader reads, with size and mtime."""
+    _, files = local_directory_data_files(directory)
+    listing = []
+    for path in files:
+        st = os.stat(path)
+        listing.append([Path(path).relative_to(directory).as_posix(), st.st_size, st.st_mtime])
+    digest = hashlib.sha256(json.dumps(listing).encode()).hexdigest()
+    return f"-dir={digest}"
+
+
 def _drop_stale_multimodal_masks(
     prompts, dynamic_loss_mask: bool, last_turn_loss_only=False
 ) -> None:
@@ -458,6 +472,10 @@ def load_conversation_dataset(args):
     if os.path.isfile(args.train_data_path):
         st = os.stat(args.train_data_path)
         file_stat = f"-{st.st_size}-{st.st_mtime}"
+    elif is_local_data_path(args.train_data_path) and os.path.isdir(
+        os.path.expanduser(args.train_data_path)
+    ):
+        file_stat = _directory_cache_stat(os.path.expanduser(args.train_data_path))
     last_turn_loss_only_flag = getattr(args, "last_turn_loss_only", False)
     train_with_decode = getattr(args, "train_with_decode", False)
     min_loss_tokens_val = getattr(args, "min_loss_tokens", 0)
