@@ -24,6 +24,8 @@ import json
 import logging as _logging
 import multiprocessing as mp
 import os
+import signal
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -47,7 +49,9 @@ from torchspec.data.utils import (
     estimate_row_count,
     extract_media_urls,
     flatten_multimodal_content,
+    is_local_data_path,
     load_hf_dataset,
+    local_directory_data_files,
     pack_loss_mask,
     serialize_packed_loss_mask,
     unpack_loss_mask,
@@ -291,6 +295,20 @@ def _tokenize_single(args):
     }
 
 
+def _init_pool_worker(worker_init, *initargs):
+    """Pool initializer: make SIGTERM end this worker, then run ``worker_init``.
+
+    The dataset often loads inside a Ray actor, which catches SIGTERM. A forked
+    worker inherits that handler, so the SIGTERM ``Pool.terminate`` sends to a
+    worker waiting on the task queue's lock no longer ends it, and the pool's
+    ``join`` waits forever. Restore the default action. The parent forks with
+    SIGTERM blocked, so one sent before this point is delivered by the unblock.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    worker_init(*initargs)
+
+
 def _init_format_worker(
     tokenizer_path, trust_remote_code, chat_template_name, last_turn_loss_only=False
 ):
@@ -318,6 +336,17 @@ def _format_single(args):
         return None
     result["formatted_prompt"] = formatted
     return result
+
+
+def _directory_cache_stat(directory: str) -> str:
+    """Cache-key part for a directory dataset: the files the loader reads, with size and mtime."""
+    _, files = local_directory_data_files(directory)
+    listing = []
+    for path in files:
+        st = os.stat(path)
+        listing.append([Path(path).relative_to(directory).as_posix(), st.st_size, st.st_mtime])
+    digest = hashlib.sha256(json.dumps(listing).encode()).hexdigest()
+    return f"-dir={digest}"
 
 
 def _drop_stale_multimodal_masks(
@@ -444,6 +473,10 @@ def load_conversation_dataset(args):
     if os.path.isfile(args.train_data_path):
         st = os.stat(args.train_data_path)
         file_stat = f"-{st.st_size}-{st.st_mtime}"
+    elif is_local_data_path(args.train_data_path) and os.path.isdir(
+        os.path.expanduser(args.train_data_path)
+    ):
+        file_stat = _directory_cache_stat(os.path.expanduser(args.train_data_path))
     last_turn_loss_only_flag = getattr(args, "last_turn_loss_only", False)
     train_with_decode = getattr(args, "train_with_decode", False)
     min_loss_tokens_val = getattr(args, "min_loss_tokens", 0)
@@ -534,7 +567,15 @@ def load_conversation_dataset(args):
         pool_factory = (
             mp.get_context("spawn").Pool if renderer_name in ("smg", "smg-kimi-k3") else mp.Pool
         )
-        pool_ctx = pool_factory(num_proc, initializer=worker_init, initargs=worker_initargs)
+        # Workers inherit the blocked mask, so a SIGTERM that arrives before their
+        # initializer stays pending instead of going to the parent's handler.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            pool_ctx = pool_factory(
+                num_proc, initializer=_init_pool_worker, initargs=(worker_init, *worker_initargs)
+            )
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
     with pool_ctx as pool:
         # Pass 1: collect and normalize raw samples (fast I/O, no tokenization)
@@ -589,6 +630,11 @@ def load_conversation_dataset(args):
                     desc=desc,
                 )
             )
+            # Let the workers leave on their end-of-work sentinels. Pool.__exit__
+            # alone calls terminate(), which can leave a worker waiting on the
+            # queue lock and then relies on SIGTERM to end it.
+            pool.close()
+            pool.join()
 
     # Collect results
     prompts = []

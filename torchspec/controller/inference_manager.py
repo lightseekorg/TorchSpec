@@ -165,9 +165,13 @@ class AsyncInferenceManager:
         self._metrics = MetricsCollector()
 
         self._prompt_buffer: deque[InferenceInput] = deque()
-        self._buffer_low_watermark = getattr(args, "inference_buffer_threshold", 32)
-        self._refill_size = getattr(args, "inference_fetch_batch", 1)
         self._batch_size = getattr(args, "inference_batch_size", 8)
+        # Refill stops at the watermark and dispatch waits for a full batch, so a
+        # watermark below the batch size would leave both waiting on each other.
+        self._buffer_low_watermark = max(
+            self._batch_size, getattr(args, "inference_buffer_threshold", 32)
+        )
+        self._refill_size = getattr(args, "inference_fetch_batch", 1)
         self._max_pool_size = getattr(args, "max_sample_pool_size", 0)
 
         self._running = True

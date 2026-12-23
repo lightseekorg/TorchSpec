@@ -482,6 +482,26 @@ def _load_hub_parquet_dataset(data_path: str):
     return load_dataset("parquet", data_files=urls, split="train", streaming=True)
 
 
+def local_directory_data_files(data_path: str) -> tuple[str, list[str]]:
+    """The format and sorted files ``load_hf_dataset`` reads from a local directory.
+
+    The first format with any file under the directory (searched recursively)
+    wins: JSON/JSONL, then Parquet, then Arrow. Files of other formats are not read.
+    """
+    patterns = {
+        "json": ["*.json", "*.jsonl"],
+        "parquet": ["*.parquet"],
+        "arrow": ["*.arrow"],
+    }
+    for fmt, globs in patterns.items():
+        files = []
+        for g in globs:
+            files.extend(str(p) for p in Path(data_path).rglob(g))
+        if files:
+            return fmt, sorted(files)
+    raise ValueError(f"No supported dataset files found in local directory: {data_path}")
+
+
 def load_hf_dataset(data_path: str):
     """Load dataset as a streaming IterableDataset.
 
@@ -500,20 +520,8 @@ def load_hf_dataset(data_path: str):
             return load_dataset(fmt, data_files=data_path, split="train", streaming=True)
 
         if os.path.isdir(data_path):
-            patterns = {
-                "json": ["*.json", "*.jsonl"],
-                "parquet": ["*.parquet"],
-                "arrow": ["*.arrow"],
-            }
-            for fmt, globs in patterns.items():
-                files = []
-                for g in globs:
-                    files.extend(str(p) for p in Path(data_path).rglob(g))
-                if files:
-                    return load_dataset(
-                        fmt, data_files=sorted(files), split="train", streaming=True
-                    )
-            raise ValueError(f"No supported dataset files found in local directory: {data_path}")
+            fmt, files = local_directory_data_files(data_path)
+            return load_dataset(fmt, data_files=files, split="train", streaming=True)
 
         raise FileNotFoundError(f"Local dataset path not found: {data_path}")
 
