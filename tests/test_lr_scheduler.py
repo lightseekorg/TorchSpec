@@ -30,8 +30,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from torchspec.config.train_config import TrainingConfig
+from torchspec.config.train_config import Config, TrainingConfig, config_to_flat_args, load_config
 from torchspec.training import lr_scheduler as lr_mod
+from torchspec.training.checkpoint import LRSchedulerState
 from torchspec.training.lr_scheduler import (
     CosineAnnealingWarmupLR,
     LRSchedulerWithWarmup,
@@ -177,7 +178,9 @@ def test_invalid_numeric_schedule_bounds_rejected_at_init(kwargs: dict, pattern:
 
 def test_resolve_wsd_decay_params_handles_default_training_config_for_dflash_and_eagle3():
     cfg = TrainingConfig(lr_decay_style="WSD")
+    assert cfg.wsd_decay_ratio is None
     assert cfg.wsd_decay_style is None
+    assert cfg.lr_wsd_decay_ratio == 0.2
     assert cfg.lr_wsd_decay_style == "cosine"
 
     dflash_steps, dflash_style = lr_mod.resolve_wsd_decay_params(
@@ -198,17 +201,38 @@ def test_resolve_wsd_decay_params_handles_default_training_config_for_dflash_and
     )
     assert _step_to(sched, 100) == pytest.approx(0.0)
 
-    # When wsd_decay_style is left unset (None), DFlash honors lr_wsd_decay_style.
-    cfg_lr_style = TrainingConfig(lr_decay_style="WSD", lr_wsd_decay_style="linear")
+    # When DFlash wsd_decay_* keys are left unset (None), DFlash honors lr_wsd_decay_*.
+    cfg_lr_keys = TrainingConfig(
+        lr_decay_style="WSD",
+        lr_wsd_decay_ratio=0.4,
+        lr_wsd_decay_style="linear",
+    )
     assert lr_mod.resolve_wsd_decay_params(
-        cfg_lr_style, total_steps=100, prefer_dflash_keys=True
-    ) == (20, "linear")
+        cfg_lr_keys, total_steps=100, prefer_dflash_keys=True
+    ) == (40, "linear")
 
-    # Explicit DFlash wsd_decay_style takes precedence over lr_wsd_decay_style.
+    # Verify the same fallback through OmegaConf load_config + config_to_flat_args.
+    loaded_cfg = load_config(
+        cli_args=[
+            "training.lr_decay_style=WSD",
+            "training.lr_wsd_decay_ratio=0.4",
+            "training.lr_wsd_decay_style=linear",
+        ]
+    )
+    flat_args = config_to_flat_args(loaded_cfg)
+    assert flat_args.wsd_decay_ratio is None
+    assert flat_args.wsd_decay_style is None
+    assert lr_mod.resolve_wsd_decay_params(flat_args, total_steps=100, prefer_dflash_keys=True) == (
+        40,
+        "linear",
+    )
+
+    # Explicit DFlash wsd_decay_* takes precedence over lr_wsd_decay_*.
     cfg_explicit = TrainingConfig(
         lr_decay_style="WSD",
         wsd_decay_ratio=0.3,
         wsd_decay_style="exponential",
+        lr_wsd_decay_ratio=0.4,
         lr_wsd_decay_style="linear",
     )
     assert lr_mod.resolve_wsd_decay_params(
@@ -227,6 +251,121 @@ def test_resolve_wsd_decay_params_handles_default_training_config_for_dflash_and
         20,
         "cosine",
     )
+
+    # Schema default remains compatible with OmegaConf structured Config.
+    from omegaconf import OmegaConf
+
+    schema = OmegaConf.structured(Config)
+    assert schema.training.wsd_decay_ratio is None
+    assert schema.training.lr_wsd_decay_ratio == 0.2
+
+
+@pytest.mark.parametrize("configured_style", ["cosine", "linear"])
+def test_load_state_dict_preserves_valid_wsd_style_for_legacy_none_checkpoint(
+    configured_style: str,
+):
+    """Resuming a pre-fix DFlash WSD checkpoint with saved wsd_decay_style=None
+    must preserve the scheduler's valid configured style instead of crashing at decay."""
+    ref_opt = _make_optimizer(lr=1e-3)
+    ref_sched = LRSchedulerWithWarmup(
+        ref_opt,
+        max_lr=1e-3,
+        total_steps=100,
+        warmup_steps=10,
+        min_lr=1e-4,
+        decay_style="WSD",
+        wsd_decay_steps=20,
+        wsd_decay_style=configured_style,
+    )
+    assert _step_to(ref_sched, 50) == pytest.approx(1e-3)
+
+    # Simulate a legacy pre-fix DFlash checkpoint serialized during the stable phase.
+    legacy_state = dict(ref_sched.state_dict())
+    legacy_state["wsd_decay_style"] = None
+
+    resumed_opt = _make_optimizer(lr=1e-3)
+    resumed_sched = LRSchedulerWithWarmup(
+        resumed_opt,
+        max_lr=1e-3,
+        total_steps=100,
+        warmup_steps=10,
+        min_lr=1e-4,
+        decay_style="WSD",
+        wsd_decay_steps=20,
+        wsd_decay_style=configured_style,
+    )
+    LRSchedulerState(resumed_sched).load_state_dict({"lr_scheduler": legacy_state})
+
+    assert legacy_state["wsd_decay_style"] is None
+    assert resumed_sched.last_epoch == 50
+    assert resumed_sched.wsd_decay_style == configured_style
+
+    for step in (80, 85, 90, 100, 105):
+        assert _step_to(resumed_sched, step) == pytest.approx(_step_to(ref_sched, step))
+
+
+def test_load_state_dict_restores_saved_valid_wsd_style_and_keeps_non_wsd_none():
+    saved_opt = _make_optimizer(lr=1e-3)
+    saved_sched = LRSchedulerWithWarmup(
+        saved_opt,
+        max_lr=1e-3,
+        total_steps=100,
+        warmup_steps=10,
+        min_lr=1e-4,
+        decay_style="WSD",
+        wsd_decay_steps=20,
+        wsd_decay_style="linear",
+    )
+    _step_to(saved_sched, 50)
+    saved_state = saved_sched.state_dict()
+
+    # A valid saved style in the checkpoint should still be restored normally.
+    resumed_opt = _make_optimizer(lr=1e-3)
+    resumed_sched = LRSchedulerWithWarmup(
+        resumed_opt,
+        max_lr=1e-3,
+        total_steps=100,
+        warmup_steps=10,
+        min_lr=1e-4,
+        decay_style="WSD",
+        wsd_decay_steps=20,
+        wsd_decay_style="cosine",
+    )
+    resumed_sched.load_state_dict(saved_state)
+    assert resumed_sched.wsd_decay_style == "linear"
+    assert _step_to(resumed_sched, 90) == pytest.approx(_step_to(saved_sched, 90))
+
+    # Non-WSD checkpoints retain wsd_decay_style=None untouched.
+    cos_opt = _make_optimizer(lr=1e-3)
+    cos_sched = LRSchedulerWithWarmup(
+        cos_opt, max_lr=1e-3, total_steps=100, warmup_steps=10, decay_style="cosine"
+    )
+    _step_to(cos_sched, 25)
+    cos_resumed = LRSchedulerWithWarmup(
+        _make_optimizer(lr=1e-3),
+        max_lr=1e-3,
+        total_steps=100,
+        warmup_steps=10,
+        decay_style="cosine",
+    )
+    cos_resumed.load_state_dict(cos_sched.state_dict())
+    assert cos_resumed.decay_style == "cosine"
+    assert cos_resumed.wsd_decay_style is None
+
+    # Loading a legacy WSD checkpoint into a non-WSD-initialized instance still falls back to cosine.
+    legacy_state = dict(saved_state)
+    legacy_state["wsd_decay_style"] = None
+    fallback_sched = LRSchedulerWithWarmup(
+        _make_optimizer(lr=1e-3),
+        max_lr=1e-3,
+        total_steps=100,
+        warmup_steps=10,
+        decay_style="cosine",
+    )
+    fallback_sched.load_state_dict(legacy_state)
+    assert fallback_sched.decay_style == "WSD"
+    assert fallback_sched.wsd_decay_style == "cosine"
+    assert _step_to(fallback_sched, 100) == pytest.approx(1e-4)
 
 
 @pytest.mark.parametrize("num_train_steps", [1, 2, 3, 4])

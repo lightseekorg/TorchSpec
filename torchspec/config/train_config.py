@@ -154,8 +154,8 @@ class TrainingConfig:
     ploss_weights: Optional[list[float]] = None
     warmup_ratio: float = 0.015
 
-    # WSD LR schedule parameters (used by DFlash trainer only)
-    wsd_decay_ratio: float = 0.2
+    # WSD LR schedule parameters (DFlash overrides; fall back to lr_wsd_decay_* when None)
+    wsd_decay_ratio: Optional[float] = None
     wsd_decay_style: Optional[str] = None
 
     # DFlash-specific parameters (ignored for Eagle3 training)

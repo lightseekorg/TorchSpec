@@ -196,6 +196,26 @@ class LRSchedulerWithWarmup(LRScheduler):
     def get_lr(self) -> list[float]:
         return [self._get_lr_for_group(group) for group in self.optimizer.param_groups]
 
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore scheduler state while preserving a valid WSD style across legacy checkpoints.
+
+        Pre-fix DFlash WSD checkpoints serialized ``wsd_decay_style=None`` during the warmup
+        and stable phases. Keep the scheduler's configured valid ``wsd_decay_style`` (or
+        ``"cosine"`` if none was configured) when a loaded WSD checkpoint carries ``None`` so
+        resuming into the decay phase does not raise ``ValueError``.
+        """
+        prior_wsd_style = self.wsd_decay_style
+        super().load_state_dict(state_dict)
+        if self.decay_style == "WSD" and self.wsd_decay_style is None:
+            fallback_style = (
+                prior_wsd_style if prior_wsd_style in VALID_WSD_DECAY_STYLES else "cosine"
+            )
+            logger.warning(
+                "Checkpoint LR scheduler state has wsd_decay_style=None for WSD schedule; "
+                f"preserving wsd_decay_style={fallback_style!r}."
+            )
+            self.wsd_decay_style = fallback_style
+
 
 def CosineAnnealingWarmupLR(
     optimizer: torch.optim.Optimizer,
@@ -274,10 +294,10 @@ def resolve_wsd_decay_params(
 ) -> tuple[Optional[int], Optional[str]]:
     """Resolve ``(wsd_decay_steps, wsd_decay_style)`` for WSD schedules.
 
-    ``TrainingConfig`` exposes both ``lr_wsd_decay_*`` (default ``"cosine"``) and
-    DFlash-specific ``wsd_decay_*`` (with ``wsd_decay_style=None`` by default).
-    Using explicit ``None`` fallbacks prevents ``wsd_decay_style=None`` from
-    shadowing the default or ``lr_wsd_decay_style`` and crashing late in training.
+    ``TrainingConfig`` exposes both ``lr_wsd_decay_*`` (default ``0.2`` / ``"cosine"``)
+    and DFlash-specific ``wsd_decay_*`` (both ``None`` by default). Using explicit
+    ``None`` fallbacks lets DFlash honor ``lr_wsd_decay_*`` when ``wsd_decay_*`` is
+    unset and prevents ``wsd_decay_style=None`` from crashing late in training.
     """
     if getattr(args, "lr_decay_style", "cosine") != "WSD" or not total_steps or total_steps <= 0:
         return None, None
