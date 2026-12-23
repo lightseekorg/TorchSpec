@@ -62,6 +62,19 @@ def _clone_fragment_before_receive_buffer_reuse(
     return cloned
 
 
+def _detach_from_receive_buffer(store, tensors: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Copy a GPUDirect GET's tensors out of the shared receive buffer.
+
+    The collator also copies, but asynchronously on the CUDA stream. The next GET
+    writes the buffer outside that stream, so it could land before the copy has
+    run. Tensors that do not view the buffer are returned as they are.
+    """
+    views = getattr(store, "views_receive_buffer", None)
+    if views is not None and views(tensors):
+        return _clone_fragment_before_receive_buffer_reuse(tensors)
+    return tensors
+
+
 @dataclass
 class TrainSample:
     mooncake_key: str
@@ -170,7 +183,10 @@ class MooncakeDataset(IterableDataset):
             )
 
             tensor_dict = tensors.to_tensor_dict()
-            if self._batch_size > 1:
+            detached = _detach_from_receive_buffer(self.mooncake_store, tensor_dict)
+            if detached is not tensor_dict:
+                result = detached
+            elif self._batch_size > 1:
                 # Clone to prevent use-after-free: collator holds sample N while
                 # fetching N+1, but cleanup frees the Mooncake buffer (Issue 31).
                 # Note: clone() converts pinned → unpinned, breaking non_blocking
@@ -500,6 +516,7 @@ class MooncakeDataset(IterableDataset):
                 dtypes=dtypes,
                 device=self.device,
             ).to_tensor_dict()
+            tensors = _detach_from_receive_buffer(self.mooncake_store, tensors)
             tensors.update(self._local_usp_loss_and_position(item, shapes["input_ids"][-1]))
 
             self.mooncake_store.remove_eagle3_tensors(
