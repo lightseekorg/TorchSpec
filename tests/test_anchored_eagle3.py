@@ -443,6 +443,45 @@ class TestAnchorGap(unittest.TestCase):
         self.assertEqual(kept[-1], valid - 1, "the last candidate must be reachable")
         self.assertEqual(kept[0], 0, "and the window must wrap round to the first")
 
+    def test_deterministic_anchors_repeat_and_leave_the_rng_alone(self):
+        mask = self._mask(256, 200)
+        for gap in (None, 0, 2):
+            before = torch.random.get_rng_state()
+            first = sample_anchor_positions(256, mask, 16, self.TTT, "cpu", gap, deterministic=True)
+            self.assertTrue(torch.equal(before, torch.random.get_rng_state()))
+            torch.rand(1)
+            second = sample_anchor_positions(
+                256, mask, 16, self.TTT, "cpu", gap, deterministic=True
+            )
+            for a, b in zip(first, second, strict=True):
+                self.assertTrue(torch.equal(a, b), f"max_gap={gap}")
+            self.assertTrue(first[1].all())
+
+    def test_model_fixes_anchors_in_eval_mode_only(self):
+        draft = AutoEagle3DraftModel.from_config(
+            AutoDraftModelConfig.from_dict(dict(_EAGLE3)), torch_dtype=torch.float32
+        )
+        model = AnchoredEagle3Model(draft_model=draft, length=T, attention_backend="flex_attention")
+        seq = 64
+        batch = dict(
+            input_ids=torch.zeros(1, seq, dtype=torch.long),
+            attention_mask=None,
+            target=PrecomputedTarget(target_p_padded=torch.zeros(1, seq + T, 128)),
+            loss_mask=torch.ones(1, seq),
+            hidden_states=torch.zeros(1, seq, 64 * 3),
+        )
+
+        class Sampled(Exception):
+            """Stop the forward pass at the sampler; the rest needs a GPU."""
+
+        for training in (True, False):
+            with unittest.mock.patch(
+                "torchspec.models.anchored_eagle3.sample_anchor_positions", side_effect=Sampled
+            ) as sampler:
+                with self.assertRaises(Sampled):
+                    model.train(training)(**batch)
+            self.assertIs(sampler.call_args.kwargs["deterministic"], not training)
+
     def test_never_selects_unsupervised_positions(self):
         # two supervised spans with a hole, as in a multi-turn conversation
         mask = torch.zeros(1, 2048)
