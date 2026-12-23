@@ -8,16 +8,24 @@ description: Use when updating TorchSpec's vLLM backend to a new vLLM release �
 ## Overview
 
 TorchSpec pins vLLM per version directory: `docker/vllm/<ver>/Dockerfile` builds on
-`vllm/vllm-openai:<ver>` and applies `patches/vllm/<ver>/*.patch` into the image's
-dist-packages; `docker/justfile` (`VLLM_VERSION` default) and
+`vllm/vllm-openai:<ver>` and, if that version needs patches, applies
+`patches/vllm/<ver>/` into the image's dist-packages; `docker/justfile` (`VLLM_VERSION` default) and
 `.github/workflows/docker-release.yml` (`VLLM_VERSION` + two `IMAGE_TAG`s) pin the
 release. A bump = new directory pair + pin updates + e2e training verification on
 BOTH surfaces (bare metal and the image). Input: target version `vX.Y.Z`.
 
+The floor is v0.29.0. The Mooncake connector needs `vllm/v1/kv_cache_layout.py` and a
+`(blocks, heads, block_size, size)` hidden-state cache, which older versions lack. If a
+bump raises the floor, update `pyproject.toml`, `tools/build_conda.sh` and the
+connector's import check together.
+
+The bound stops below v0.35.0, which replaces `KVCacheGroupSpec.kv_cache_spec` with
+`KVCacheGroup.kv_cache_specs`, one entry per layer. Port the connector before raising it.
+
 **Core principle: audit, don't copy.** Patches exist because fixes hadn't landed
 upstream yet. On every bump, most of them have. Carrying a patch forward without
 checking each hunk against the new version's installed source ships dead code at
-best and failed hunks at worst. (v0.19.1→v0.22.1: 466 patch lines shrank to one hunk.)
+best and failed hunks at worst. (v0.19.1→v0.22.1: 466 patch lines shrank to one hunk; v0.29.0 needs none.)
 
 ## Phase 1 — Audit patches against the new vLLM
 
@@ -33,13 +41,11 @@ best and failed hunks at worst. (v0.19.1→v0.22.1: 466 patch lines shrank to on
 4. Verify both apply methods against a copy of the tree: `patch -p1 --dry-run`
    (what the Dockerfile runs) AND `git apply --check`. `python -m py_compile` the
    patched file.
-5. Document dropped hunks and why in the patch header (see `patches/vllm/v0.22.1/vllm.patch`).
+5. Document dropped hunks and why in the patch header. If none remain, omit the patch
+   directory and the Dockerfile's patch layer.
 
-Known long-lived hunk: the FA4 guard wrapping
-`from flash_attn.ops.triton.rotary import apply_rotary` in
-`vllm/model_executor/layers/rotary_embedding/common.py` — flash-attn-4 ships a
-`flash_attn` module without that path, and vLLM's bare import crashes engine init.
-Check each bump whether vLLM finally guarded it upstream.
+The old FA4 rotary import guard is upstream as of v0.29.0: `ApplyRotaryEmb` suppresses
+`ModuleNotFoundError` in `vllm/model_executor/layers/rotary_embedding/common.py`.
 
 ## Phase 2 — Create version files
 
@@ -56,13 +62,12 @@ Verify against the new base image BEFORE building:
 - Python version (the patch layer hardcodes `/usr/local/lib/python3.NN/dist-packages`):
   check `ARG PYTHON_VERSION` in
   `https://raw.githubusercontent.com/vllm-project/vllm/vX.Y.Z/docker/Dockerfile`.
-- **Never pip install/upgrade/uninstall mooncake inside the image.** The vllm-openai
-  image bundles its own CUDA-matched mooncake build that satisfies torchspec's floor;
-  PyPI wheels cannot replace it (the generic wheel links the wrong libcudart, and on
-  aarch64 ALL mooncake wheels need glibc ≥ 2.39 while the image is Ubuntu 22.04 /
-  glibc 2.35 — pip reports `versions: none`). Confirm the bundled build matches the
-  image's CUDA major:
-  `docker run --rm --entrypoint bash vllm/vllm-openai:vX.Y.Z -c 'ldd /usr/local/lib/python3*/dist-packages/mooncake/engine.so | grep cudart'`
+- **Keep the base image's Mooncake version.** The base ships it as
+  `mooncake-transfer-engine-cuda13`, so installing TorchSpec's dependencies puts the
+  CUDA 12 `mooncake-transfer-engine` wheel over it. The Dockerfile must reinstall the base
+  version of the cuda13 wheel last and check that it links the image's CUDA major.
+- **Keep the base image's `apache-tvm-ffi`.** vLLM pins it exactly; some flash-attn-4
+  releases pull a newer one, which aborts workers.
 
 ## Phase 3 — Bare-metal e2e
 
@@ -99,7 +104,7 @@ cd docker && BACKEND=vllm VLLM_VERSION=vX.Y.Z IMAGE_REPO=local/torchspec \
 docker run --rm --gpus all --entrypoint python3 local/torchspec:test-vllm-vX.Y.Z -c \
   "import vllm, torchspec, flash_attn; from mooncake.store import MooncakeDistributedStore; print('ok')"
 
-# e2e — the ONLY place the FA4 patch executes (flash-attn-4 is installed here, not bare metal):
+# e2e — flash-attn-4 is installed here, not on bare metal:
 docker run --rm --gpus all --network=host --shm-size=16g --entrypoint bash \
   -v $HOME/.cache/huggingface:/root/.cache/huggingface \
   -e MC_STORE_MEMCPY=0 -e CUDA_VISIBLE_DEVICES=<same ids as Phase 3> \
@@ -114,17 +119,17 @@ criteria as Phase 3.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `ImportError: libcudart.so.NN` from `mooncake.store` | vLLM moved CUDA major; mooncake wheel links the old runtime (torch no longer preloads it) | Bare metal: swap to `mooncake-transfer-engine-cudaNN`. Image: use the bundled mooncake — never reinstall |
+| `ImportError: libcudart.so.NN` from `mooncake.store` | vLLM moved CUDA major; mooncake wheel links the old runtime (torch no longer preloads it) | Bare metal: swap to `mooncake-transfer-engine-cudaNN`. Image: reinstall the base version of the cuda13 wheel after TorchSpec's dependencies |
 | `Mooncake master gRPC unreachable ... Connection refused` | Master died ~2s after start with exit 0 — usually a fixed-port bind failure (e.g. another master's metrics port) | Run the exact master command manually and read stderr; every port it binds must be free |
-| pip `versions: none` for mooncake during image build | aarch64 mooncake wheels need glibc ≥ 2.39; image is Ubuntu 22.04 (2.35) | Don't install mooncake in the image |
+| `requires vLLM >= 0.29.0` from the connector | Installed vLLM predates the `KVCacheLayout` API | Use a supported vLLM |
+| `'KVCacheGroup' object has no attribute 'kv_cache_spec'` | Installed vLLM is v0.35.0 or newer | Use a supported vLLM |
 | Patch layer: `Hunk #N FAILED` | Upstream code shifted | Regenerate the hunk per Phase 1 |
-| `ModuleNotFoundError: flash_attn.ops.triton.rotary` at engine init | FA4 guard hunk missing or not applied | Phase 1 known hunk |
 | Warning: `Model runner v2 does not yet support ... extract_hidden_states; using the v1 model runner` | Upstream fallback | OK while v1 runner exists; if a release removes it, STOP — extract_hidden_states needs vLLM-side work first |
 | Training hangs with `Sample pool full, pausing generation` only | Backpressure working; training side stalled for another reason | Check trainer actor logs, not inference |
 
 ## Red flags — you are about to ship a broken bump
 
 - Copying `patches/` forward without auditing each hunk against the new installed source
-- Adding any mooncake pip operation to the vllm Dockerfile
+- Leaving the CUDA 12 mooncake wheel in the image
 - Declaring PASS from build + import checks alone — a 5-step training run must complete on BOTH surfaces
-- Skipping the Docker e2e because bare metal passed — the FA4 patch path only executes in the image
+- Skipping the Docker e2e because bare metal passed — flash-attn-4 is only installed in the image
