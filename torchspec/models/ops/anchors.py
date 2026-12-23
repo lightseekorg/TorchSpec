@@ -61,6 +61,8 @@ def sample_anchor_positions(
     block_size: int,
     device: torch.device,
     max_gap: Optional[int] = None,
+    *,
+    deterministic: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sample anchor positions per sample; returns (anchors, keep_mask).
 
@@ -89,6 +91,8 @@ def sample_anchor_positions(
         loss_mask: [B, seq_len] — 1 for valid positions, 0 for padding
         device: torch device
         max_gap: supervised positions permitted between neighbours; None means block_size
+        deterministic: center the window instead of drawing its phase, so repeated evals
+            score the same positions
 
     Returns:
         anchors: [B, num_anchors] — sampled anchor positions (sorted)
@@ -108,13 +112,19 @@ def sample_anchor_positions(
     ordered = masked_indices.sort(dim=1).values
 
     # Spread the budget over the whole sample when it reaches, otherwise pack as tightly
-    # as max_gap allows. The window wraps and its phase is drawn over every candidate, so
-    # each one is picked with probability num_anchors / valid_count exactly as uniform
-    # sampling would. Drawing the phase over the leftover slack instead would pick the
-    # middle of a sample far more often than its ends.
+    # as max_gap allows.
     counts = valid_counts.unsqueeze(1).clamp(min=1)
     stride = (valid_counts // num_anchors).clamp(min=1, max=max_gap + 1).unsqueeze(1)
-    offset = (torch.rand(bsz, 1, device=device) * counts).long()
+    if deterministic:
+        # Center the same strided window for eval, independent of RNG state and batch order.
+        span = (num_anchors - 1) * stride
+        offset = (counts - 1 - span).clamp_min(0) // 2
+    else:
+        # The window wraps and its phase is drawn over every candidate, so each one is
+        # picked with probability num_anchors / valid_count exactly as uniform sampling
+        # would. Drawing the phase over the leftover slack instead would pick the middle
+        # of a sample far more often than its ends.
+        offset = (torch.rand(bsz, 1, device=device) * counts).long()
 
     slot = torch.arange(num_anchors, device=device).unsqueeze(0)
     # num_anchors * stride <= valid_count by construction, so the wrap never collides.

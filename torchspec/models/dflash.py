@@ -164,7 +164,12 @@ class DFlashModel(nn.Module):
         device: torch.device,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return sample_anchor_positions(
-            seq_len, loss_mask, self.num_anchors, self.block_size, device
+            seq_len,
+            loss_mask,
+            self.num_anchors,
+            self.block_size,
+            device,
+            deterministic=not self.training,
         )
 
     def _create_position_ids(

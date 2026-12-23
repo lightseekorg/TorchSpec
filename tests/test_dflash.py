@@ -221,6 +221,25 @@ class TestAnchorSampling(unittest.TestCase):
     def setUp(self):
         self.model = _make_dflash_model(block_size=8, num_anchors=4)
 
+    def test_eval_anchors_are_fixed_per_sample_and_do_not_consume_rng(self):
+        self.model.eval()
+        mask = torch.ones(2, 128)
+        mask[0, :10] = 0
+        mask[1, :-3] = 0
+        with torch.random.fork_rng(devices=[]):
+            before = torch.random.get_rng_state()
+            first = self.model._sample_anchor_positions(128, mask, mask.device)
+            self.assertTrue(torch.equal(before, torch.random.get_rng_state()))
+            torch.rand(50)
+            second = self.model._sample_anchor_positions(128, mask.flip(0), mask.device)
+
+        for a, b in zip(first, second, strict=True):
+            self.assertTrue(torch.equal(a, b.flip(0)))
+        anchors, keep = first
+        self.assertEqual(keep[0].sum().item(), 4)
+        self.assertFalse(keep[1].any())
+        self.assertTrue(torch.all(anchors[0] >= 10))
+
     def test_basic_sampling(self):
         B, seq_len = 2, 64
         loss_mask = torch.ones(B, seq_len)

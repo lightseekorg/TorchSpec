@@ -214,7 +214,13 @@ class AnchoredEagle3Model(Eagle3Model):
             effective_mask = target.position_mask
 
         anchors, keep_mask = sample_anchor_positions(
-            seq_len, effective_mask, num_anchors, self.length, device, self.anchor_max_gap
+            seq_len,
+            effective_mask,
+            num_anchors,
+            self.length,
+            device,
+            self.anchor_max_gap,
+            deterministic=not self.training,
         )
 
         input_ids = input_ids.clamp(min=0, max=draft.target_vocab_size - 1)
