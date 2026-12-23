@@ -5,7 +5,9 @@ from unittest.mock import Mock, call, patch
 import pytest
 import torch
 
-pytest.importorskip("mooncake.store")
+# Without a GPU driver the installed package raises ImportError (libcuda), not
+# ModuleNotFoundError. CI runs this file with tests.mooncake_cpu_stubs instead.
+pytest.importorskip("mooncake.store", exc_type=ImportError)
 
 from torchspec.config.mooncake_config import MooncakeConfig  # noqa: E402
 from torchspec.training.data_fetcher import MooncakeDataset, TrainSample  # noqa: E402

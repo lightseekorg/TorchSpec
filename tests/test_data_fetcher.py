@@ -358,6 +358,39 @@ class TestMooncakeDataset:
         assert not rank0_tensors["loss_mask"].any()
         assert rank1_tensors["loss_mask"].any()
 
+    @pytest.mark.parametrize("path", ["single", "usp"])
+    def test_loaded_sample_survives_receive_buffer_reuse(self, path):
+        """The next GET overwrites the shared buffer; the loaded sample must not change."""
+        buffer = {
+            "input_ids": torch.ones(1, 8, dtype=torch.long),
+            "hidden_states": torch.ones(1, 8, 2),
+        }
+        store = MockMooncakeStore()
+        store.put_tensors("sample" if path == "single" else "sample_usp0", buffer)
+        store.views_receive_buffer = lambda tensors: True
+        sample = TrainSample(
+            mooncake_key="sample",
+            tensor_shapes={"input_ids": (1, 8), "hidden_states": (1, 8, 2)},
+            tensor_dtypes={"input_ids": torch.long, "hidden_states": torch.float32},
+            packed_loss_mask=serialize_packed_loss_mask(
+                pack_loss_mask(torch.ones(8, dtype=torch.long))
+            ),
+            metadata={"usp_sharded": path == "usp"},
+        )
+        ray_queue = MockRayQueue()
+        ray_queue.put(sample)
+        dataset = MooncakeDataset(ray_queue, store, torch.device("cpu"), ttt_length=0)
+
+        if path == "usp":
+            loaded, _ = dataset._usp_get_sharded_item(neutralized_count=0)
+        else:
+            loaded = dataset._load_from_mooncake(sample)
+        for tensor in buffer.values():
+            tensor.fill_(7)
+
+        assert (loaded["input_ids"] == 1).all()
+        assert (loaded["hidden_states"] == 1).all()
+
 
 class TestCreateMooncakeDataloader:
     def test_default_batch_size_is_one(self):
