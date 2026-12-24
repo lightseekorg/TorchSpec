@@ -246,6 +246,10 @@ on the same multiples of 8 that make good block-aligned cuts.
 | purity check | `.tmp/attnres-pp/verify_tap_is_pure_read.py` |
 | dispatch probe | `.tmp/attnres-pp/verify_native_vs_triton.py` |
 
+The nightly-7794b1e08 image predates the `KVCacheLayout` API that the Mooncake
+connector now requires, so the connector refuses to load there. The patch has not
+been ported to a supported vLLM.
+
 Neither fix went upstream. Bug 2 would have made a clean standalone vLLM PR, and
 bug 1 belongs in #50487, which currently ships the fallback this replaces along
 with a test asserting it. See `UPSTREAM_EXPORT_PLAN.md` (M13) for that decision.

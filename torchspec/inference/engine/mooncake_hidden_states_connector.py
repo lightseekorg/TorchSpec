@@ -49,6 +49,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 
+try:
+    # Detect the API, not the version: nightly version numbers do not say which
+    # cache layout they use.
+    import vllm.v1.kv_cache_layout  # noqa: F401
+except ModuleNotFoundError as exc:
+    raise ImportError(
+        "MooncakeHiddenStatesConnector requires vLLM >= 0.29.0. The installed vLLM "
+        "has no KVCacheLayout API and stores hidden states in an unsupported cache shape."
+    ) from exc
+
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -684,8 +694,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self._pending_saves.clear()
 
         for new_req in scheduler_output.scheduled_new_reqs:
-            token_ids = new_req.prompt_token_ids or []
-            self._request_token_ids[new_req.req_id] = list(token_ids)
+            # vLLM 0.34 passes a TokenBuffer, which it cannot serialize in our metadata.
+            token_ids = list(new_req.prompt_token_ids or [])
+            self._request_token_ids[new_req.req_id] = token_ids
 
             seq_len = len(token_ids)
             training_hidden_size = self._num_training_layers * self._hidden_size

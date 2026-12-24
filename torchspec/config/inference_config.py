@@ -79,7 +79,7 @@ class VllmConfig:
 
     Uses vLLM's ``extract_hidden_states`` speculative method with a
     ``MooncakeHiddenStatesConnector`` KV Connector for hidden states
-    retrieval (requires vLLM >= 0.18.0).
+    retrieval (requires vLLM >= 0.29.0).
     """
 
     # Parallelism

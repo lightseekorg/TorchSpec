@@ -1,5 +1,8 @@
 """Completed-request publication lifecycle for the vLLM Mooncake connector."""
 
+import importlib
+import sys
+from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -68,6 +71,14 @@ def test_build_connector_meta_moves_pending_saves_to_worker():
 def test_save_kv_layer_is_noop_for_latest_vllm_lifecycle():
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector.save_kv_layer("cache_only_layers.93", MagicMock(), MagicMock())
+
+
+def test_import_names_required_vllm_when_layout_api_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm.v1.kv_cache_layout", None)
+    monkeypatch.delitem(sys.modules, MooncakeHiddenStatesConnector.__module__)
+
+    with pytest.raises(ImportError, match=r"requires vLLM >= 0\.29\.0"):
+        importlib.import_module(MooncakeHiddenStatesConnector.__module__)
 
 
 def test_publish_pending_saves_pack_pipeline_fragments(monkeypatch):
@@ -250,6 +261,23 @@ def test_tp_registers_hidden_state_cache_for_gpu_direct(monkeypatch):
 
     connector._mooncake_store.register_external_buffer.assert_called_once_with(4096, 2432)
     assert connector._cache_gpu_direct_registered is True
+
+
+def test_published_token_ids_are_a_plain_list():
+    connector = _scheduler_connector()
+    connector._pp_size = 1
+    scheduler_output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id="req", prompt_token_ids=array("i", [10, 20, 30]))
+        ]
+    )
+
+    connector.build_connector_meta(scheduler_output)
+
+    # vLLM sends this metadata over msgpack, which rejects array subclasses.
+    token_ids = connector._req_metadata["req"]["input_ids_list"]
+    assert type(token_ids) is list
+    assert token_ids == [10, 20, 30]
 
 
 def test_build_connector_meta_includes_layer_manifest_for_tp():
