@@ -10,6 +10,7 @@ from torchspec.inference.engine.mooncake_hidden_states_connector import (
     MooncakeConnectorMetadata,
     MooncakeHiddenStatesConnector,
     _cache_layer_fragments,
+    _cache_registration_nbytes,
     _PendingSave,
 )
 
@@ -230,6 +231,8 @@ def test_tp_registers_hidden_state_cache_for_gpu_direct(monkeypatch):
     connector._kv_cache.is_cuda = True
     connector._kv_cache.dtype = torch.bfloat16
     connector._kv_cache.numel.return_value = 1024
+    connector._kv_cache.shape = (4, 2, 8, 16)
+    connector._kv_cache.stride.return_value = (320, 128, 16, 1)
     connector._kv_cache.element_size.return_value = 2
     connector._kv_cache.data_ptr.return_value = 4096
     connector._mooncake_store = MagicMock()
@@ -245,7 +248,7 @@ def test_tp_registers_hidden_state_cache_for_gpu_direct(monkeypatch):
 
     connector._register_hidden_state_cache_for_gpu_direct()
 
-    connector._mooncake_store.register_external_buffer.assert_called_once_with(4096, 2048)
+    connector._mooncake_store.register_external_buffer.assert_called_once_with(4096, 2432)
     assert connector._cache_gpu_direct_registered is True
 
 
@@ -313,5 +316,84 @@ def test_get_finished_reaches_barrier_then_propagates_put_failure(monkeypatch):
     pp_group.barrier.assert_called_once_with()
 
 
-def test_latest_vllm_hidden_state_layout_is_requested():
-    assert MooncakeHiddenStatesConnector.get_required_kvcache_layout(MagicMock()) == "LBNHC"
+def _cache_in_layout(layout: str) -> torch.Tensor:
+    """Build a cache as vLLM does: allocate in physical order, view in logical order."""
+    logical = {"B": 5, "H": 4, "N": 8, "C": 16}
+    physical = layout.removeprefix("L")
+    cache = torch.zeros([logical[dim] for dim in physical], dtype=torch.bfloat16)
+    return cache.permute([physical.index(dim) for dim in "BHNC"])
+
+
+def test_requested_layout_supports_direct_publication():
+    layout = MooncakeHiddenStatesConnector.get_required_kvcache_layout(MagicMock())
+
+    ptrs, sizes = _cache_layer_fragments(_cache_in_layout(layout), [3, 1], 2, 11)
+
+    assert len(ptrs) == 2
+    assert sizes == [8 * 16 * 2, 3 * 16 * 2]
+
+
+def test_interleaved_layout_is_rejected_for_direct_publication():
+    with pytest.raises(ValueError, match="not contiguous"):
+        _cache_layer_fragments(_cache_in_layout("LBNHC"), [3, 1], 2, 11)
+
+
+def test_registration_covers_padded_pages_without_overrunning():
+    blocks, layers, block_size, hidden = 9, 6, 8, 16
+    page = layers * block_size * hidden + 64
+    offset = 32
+    pool = torch.empty(blocks * page + offset, dtype=torch.bfloat16)
+    cache = pool.as_strided(
+        (blocks, layers, block_size, hidden), (page, block_size * hidden, hidden, 1), offset
+    )
+
+    end = cache.data_ptr() + _cache_registration_nbytes(cache)
+
+    ptrs, sizes = _cache_layer_fragments(cache, [blocks - 1], layers - 1, block_size)
+    assert ptrs[0] + sizes[0] == end
+    assert end <= pool.data_ptr() + pool.numel() * pool.element_size()
+    unpadded = cache.contiguous()
+    assert _cache_registration_nbytes(unpadded) == unpadded.numel() * unpadded.element_size()
+
+
+@pytest.mark.parametrize("status", ["FINISHED_ABORTED", "FINISHED_ERROR", "FINISHED_IGNORED"])
+def test_unfinished_prefill_releases_blocks_without_publishing(monkeypatch, status):
+    connector = _scheduler_connector()
+    connector._mooncake_store = MagicMock()
+    for req_id, req_status in (("req", status), ("ok", "FINISHED_LENGTH_CAPPED")):
+        request = SimpleNamespace(request_id=req_id, prompt_token_ids=[1, 2], status=req_status)
+        delay_free, metadata = connector.request_finished(request, [0])
+        assert delay_free is True
+        assert metadata is None
+    connector_meta = connector.build_connector_meta(SimpleNamespace(scheduled_new_reqs=[]))
+    monkeypatch.setattr(connector, "has_connector_metadata", lambda: True)
+    monkeypatch.setattr(connector, "_get_connector_metadata", lambda: connector_meta)
+    publish = MagicMock()
+    monkeypatch.setattr(connector, "_publish_pending_saves", publish)
+    pp_group = MagicMock()
+    monkeypatch.setattr("vllm.distributed.get_pp_group", lambda: pp_group)
+
+    finished_sending, _ = connector.get_finished(set())
+
+    assert finished_sending == {"req", "ok"}
+    assert [pending.req_id for pending in publish.call_args.args[0]] == ["ok"]
+    pp_group.barrier.assert_called_once_with()
+
+
+def test_only_aborted_requests_still_reach_pipeline_barrier(monkeypatch):
+    connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
+    connector._pp_size = 2
+    connector._mooncake_store = MagicMock()
+    pending = _PendingSave("req", torch.empty(0, dtype=torch.long), [], release_only=True)
+    metadata = MooncakeConnectorMetadata(pending_saves=[pending])
+    monkeypatch.setattr(connector, "has_connector_metadata", lambda: True)
+    monkeypatch.setattr(connector, "_get_connector_metadata", lambda: metadata)
+    publish = MagicMock()
+    monkeypatch.setattr(connector, "_publish_pending_saves", publish)
+    pp_group = MagicMock()
+    monkeypatch.setattr("vllm.distributed.get_pp_group", lambda: pp_group)
+
+    assert connector.get_finished(set()) == ({"req"}, None)
+
+    publish.assert_not_called()
+    pp_group.barrier.assert_called_once_with()
