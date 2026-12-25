@@ -369,6 +369,16 @@ def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, stor
             )
 
 
+def test_training_rejects_missing_checksums_before_starting_ray(tmp_path):
+    from torchspec.train_entry import train_async_no_generation
+
+    _write_dataset(tmp_path, storage="segment")
+    args = _args(tmp_path, inference_engine_type="offline", offline_checksum=True)
+
+    with pytest.raises(ValueError, match="captured without checksums"):
+        train_async_no_generation(args)
+
+
 def test_factory_creates_cpu_replay_actors(tmp_path):
     args, _writer = _write_dataset(tmp_path)
     args.offline_num_engines = 2

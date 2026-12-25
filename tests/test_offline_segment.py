@@ -162,6 +162,19 @@ def test_checksums_are_off_unless_requested(tmp_path):
         _create(tmp_path / "new-pt", storage="pt", checksum=True)
 
 
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_preflight_rejects_verifying_a_dataset_without_checksums(tmp_path, storage):
+    from torchspec.config.preflight import validate_offline_dataset_config
+
+    _create(tmp_path, storage=storage).close()
+    args = Namespace(
+        inference_engine_type="offline", offline_data_path=str(tmp_path), offline_checksum=True
+    )
+
+    with pytest.raises(ValueError, match="inference.offline.checksum"):
+        validate_offline_dataset_config(args)
+
+
 def test_an_invalid_overwrite_keeps_the_existing_dataset(tmp_path):
     _write(tmp_path, range(2))
 
