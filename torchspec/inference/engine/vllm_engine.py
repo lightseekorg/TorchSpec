@@ -61,25 +61,6 @@ _PROTECTION_ENGINE_KEYS = frozenset(
     }
 )
 
-# Target architectures whose vLLM model returns
-# ``(IntermediateTensors, aux_hidden_states)`` from a non-last pipeline stage.
-#
-# Our vLLM patch stack enables aux capture on every PP rank, which also removes
-# the ``SupportsPP`` check that made stock vLLM reject this configuration at
-# config time.  A model without that return contract therefore builds its aux
-# list on each stage, discards it, and dies much later inside memory profiling
-# with an unpack error that names nothing relevant.  Keep this in sync with
-# ``patches/vllm/<image-tag>/vllm_pp_hidden_states.patch``.
-_PER_STAGE_AUX_CAPTURE_ARCHITECTURES = frozenset(
-    {
-        "KimiK3ForConditionalGeneration",
-        "KimiLinearForCausalLM",
-        "Qwen2ForCausalLM",
-        "Qwen3ForCausalLM",
-        "Qwen3_5ForConditionalGeneration",
-    }
-)
-
 
 class VllmEngine(InferenceEngine, RayActor):
     """Ray actor wrapper for vLLM LLM engine with distributed deployment support.
@@ -108,6 +89,7 @@ class VllmEngine(InferenceEngine, RayActor):
         self._headless_monitor_thread = None
         self._mooncake_config = None
         self._hidden_size = None
+        self._context_limit = None
         self.local_gpu_id = None
 
         setup_file_logging("inference", self.rank, group=engine_group)
@@ -122,6 +104,29 @@ class VllmEngine(InferenceEngine, RayActor):
         if world_size % pp_size != 0:
             raise ValueError(f"vLLM world_size={world_size} must be divisible by pp_size={pp_size}")
         return world_size // pp_size, pp_size
+
+    @staticmethod
+    def _check_attn_res_stage_boundaries(
+        num_layers: int, pp_size: int, capture_ids: list[int]
+    ) -> None:
+        """Reject captures of the last layer of a non-final pipeline stage.
+
+        An AttnRes capture (Kimi K3) is scored with the next layer's weights,
+        which that stage does not hold. vLLM also rejects this, but only after
+        loading the weights and only when the AttnRes stream is enabled.
+        """
+        from vllm.distributed.utils import get_pp_indices
+
+        # Capture id N is the output of 0-based layer N - 1.
+        stage_ends = [get_pp_indices(num_layers, rank, pp_size)[1] for rank in range(pp_size - 1)]
+        clashes = [layer_id - 1 for layer_id in capture_ids if layer_id in stage_ends]
+        if clashes:
+            raise ValueError(
+                f"Cannot capture layers {clashes}: each is the last layer of a non-final "
+                f"pipeline stage (pp_size={pp_size}, stages end after layers "
+                f"{[end - 1 for end in stage_ends]}). Move the stage boundary with "
+                "VLLM_PP_LAYER_PARTITION or change aux_hidden_states_layers."
+            )
 
     def init(
         self,
@@ -195,6 +200,7 @@ class VllmEngine(InferenceEngine, RayActor):
         # [0, num_hidden_layers]; we keep ids up to num_hidden_layers
         # (the pre-`norm` slot, see final-layer block below).
         num_layers = _cfg.num_hidden_layers
+        self._context_limit = getattr(_cfg, "max_position_embeddings", None)
         self.aux_hidden_state_layer_ids = [
             lid + 1 for lid in self.aux_hidden_state_layer_ids if lid < num_layers
         ]
@@ -223,7 +229,11 @@ class VllmEngine(InferenceEngine, RayActor):
             self.num_gpus_per_engine,
             pp_size,
         )
-        self._check_per_stage_capture_support(pp_size, getattr(_outer_cfg, "architectures", None))
+
+        if getattr(_cfg, "attn_res_block_size", None) is not None:
+            self._check_attn_res_stage_boundaries(
+                num_layers, pp_size, self.aux_hidden_state_layer_ids
+            )
 
         logger.info(
             f"VllmEngine rank {self.rank}: BEFORE init - "
@@ -341,7 +351,7 @@ class VllmEngine(InferenceEngine, RayActor):
 
         max_seq_length = getattr(self.args, "max_seq_length", None)
         if max_seq_length:
-            engine_kwargs["max_model_len"] = max_seq_length
+            engine_kwargs["max_model_len"] = self._max_model_len(max_seq_length)
 
         if dist_init_addr:
             host, port_str = dist_init_addr.rsplit(":", 1)
@@ -377,38 +387,21 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"with layers={self.aux_hidden_state_layer_ids}"
             )
 
-    @staticmethod
-    def _check_per_stage_capture_support(pp_size: int, architectures: list[str] | None) -> None:
-        """Reject pipeline parallelism for targets that cannot capture per stage.
+    def _max_model_len(self, max_seq_length: int) -> int:
+        """Leave room for the one token vLLM generates after the prompt.
 
-        Hidden-state extraction under PP needs every stage to hand back the aux
-        layers it owns.  Only the models listed in
-        ``_PER_STAGE_AUX_CAPTURE_ARCHITECTURES`` do that; the rest silently drop
-        theirs, so a run would train on fragments that no stage ever wrote.
+        vLLM rejects a prompt that fills ``max_model_len``, and datasets
+        truncated to ``max_seq_length`` contain such prompts. vLLM also rejects
+        a ``max_model_len`` above the target's context limit.
         """
-        if pp_size <= 1:
-            return
-
-        supported = sorted(_PER_STAGE_AUX_CAPTURE_ARCHITECTURES)
-        if not architectures:
-            raise ValueError(
-                "vllm_pp_size > 1 requires a target model whose architecture is known "
-                "to capture aux hidden states on every pipeline stage, but the target "
-                f"config declares no architectures. Supported: {supported}"
+        limit = getattr(self, "_context_limit", None)
+        if isinstance(limit, int) and max_seq_length >= limit:
+            logger.warning(
+                f"max_seq_length={max_seq_length} reaches the target's context limit "
+                f"({limit}); vLLM will reject prompts of {max_seq_length} tokens or more"
             )
-
-        unsupported = [
-            arch for arch in architectures if arch not in _PER_STAGE_AUX_CAPTURE_ARCHITECTURES
-        ]
-        if unsupported:
-            raise ValueError(
-                f"Target architectures {unsupported} do not implement per-stage aux "
-                f"hidden-state capture, so vllm_pp_size={pp_size} would publish "
-                "fragments that no pipeline stage writes. Use vllm_pp_size=1, or add "
-                "the non-last-rank capture return to the model in "
-                "patches/vllm/<image-tag>/vllm_pp_hidden_states.patch and list it in "
-                f"_PER_STAGE_AUX_CAPTURE_ARCHITECTURES. Supported: {supported}"
-            )
+            return max_seq_length
+        return max_seq_length + 1
 
     def _init_headless_executor(self, engine_kwargs: dict) -> None:
         """Start the vLLM MP follower protocol without creating an LLM front end.

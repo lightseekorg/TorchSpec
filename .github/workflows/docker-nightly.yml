@@ -17,7 +17,7 @@ permissions:
 
 env:
   IMAGE: lightseekorg/torchspec
-  VLLM_BASE_TAG: nightly-e9d1398d9edfd90fcc1cf783805240e3effec013
+  VLLM_BASE_TAG: v0.35.0
 
 jobs:
   build:
@@ -63,7 +63,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: docker/vllm/nightly-e9d1398d9edfd90fcc1cf783805240e3effec013/Dockerfile
+          file: docker/vllm/v0.35.0/Dockerfile
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           no-cache: true

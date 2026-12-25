@@ -28,18 +28,12 @@ srun --gpus="${gpu_count}" \
     export RUNNER_TEMP=/ci-tmp
     export HF_HOME=/ci-tmp/huggingface
     export PYTHONPATH="/workspace${PYTHONPATH:+:${PYTHONPATH}}"
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export TORCHSPEC_CI_ARTIFACT_DIR=/artifacts
     export TORCHSPEC_CI_MODEL_PATH="/model-cache/snapshots/${TORCHSPEC_CI_MODEL_REVISION}"
     export TORCHSPEC_CI_MODEL_CACHE=/ci-tmp/huggingface
     export TORCHSPEC_CI_GPU_COUNT="${TORCHSPEC_CI_GPU_COUNT:-2}"
     run_script="${TORCHSPEC_CI_RUN_SCRIPT:-tools/ci/run_2gpu_training_smoke.sh}"
     mkdir -p "${RUNNER_TEMP}" "${HF_HOME}" "${TORCHSPEC_CI_ARTIFACT_DIR}"
-
-    if [[ "${TORCHSPEC_CI_MODE:-standard}" == "pp_convergence" ]]; then
-      /workspace/tools/ci/apply_pp_runtime_overlays.sh \
-        | tee "${TORCHSPEC_CI_ARTIFACT_DIR}/pp-runtime-overlays.txt"
-    fi
 
     nvidia-smi | tee "${TORCHSPEC_CI_ARTIFACT_DIR}/nvidia-smi.txt"
     python3 - <<'PY' | tee "${TORCHSPEC_CI_ARTIFACT_DIR}/runtime.txt"
@@ -72,26 +66,16 @@ if actual_image != expected_image:
     raise SystemExit(
         f"Unexpected vLLM image: expected {expected_image}, got {actual_image_display}"
     )
-if os.environ.get("VLLM_USE_V2_MODEL_RUNNER") not in {"1", "true", "True"}:
-    raise SystemExit("Expected VLLM_USE_V2_MODEL_RUNNER=1")
-runtime_root = Path(vllm.__file__).resolve().parent.parent
-runner_source = (runtime_root / "vllm/v1/worker/gpu/model_runner.py").read_text()
-for marker in ("self.extract_hidden_states", "uses_extract_hidden_states"):
-    if marker not in runner_source:
-        raise SystemExit(f"Patched vLLM runtime marker is missing: {marker}")
-print("vllm_pp_extract_hidden_states_patch=present")
 expected = int(os.environ["TORCHSPEC_CI_GPU_COUNT"])
 if torch.cuda.device_count() != expected:
     raise SystemExit(f"Expected exactly {expected} visible CUDA devices")
 if os.environ.get("TORCHSPEC_CI_MODE") == "pp_convergence":
-    model_source = (runtime_root / "vllm/model_executor/models/qwen3_next.py").read_text()
-    for marker in (
-        "if self.start_layer == 0:",
-        "return intermediate_tensors, aux_hidden_states",
-    ):
+    model_path = Path(vllm.__file__).resolve().parent / "models/qwen3_5/nvidia/model.py"
+    model_source = model_path.read_text()
+    for marker in ("supports_aux_hidden_states_over_pp = True", "pack_local_aux_hidden_states"):
         if marker not in model_source:
-            raise SystemExit(f"Qwen3-Next PP runtime marker is missing: {marker}")
-    print("qwen3_next_pp_aux_hidden_states_patch=present")
+            raise SystemExit(f"Qwen3.5 PP relay patch marker is missing: {marker}")
+    print("qwen3_5_pp_aux_hidden_states_patch=present")
 PY
 
     cd /workspace

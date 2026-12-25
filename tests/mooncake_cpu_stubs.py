@@ -71,4 +71,4 @@ def pytest_configure():
     )
     _install_module("vllm.v1.attention.backend", AttentionMetadata=object)
     _install_module("vllm.v1.core.sched.output", SchedulerOutput=object)
-    _install_module("vllm.v1.kv_cache_layout")
+    _install_module("vllm.v1.kv_cache_interface", KVCacheGroup=object)

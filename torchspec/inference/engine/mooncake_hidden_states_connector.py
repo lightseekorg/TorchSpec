@@ -51,12 +51,12 @@ from vllm.v1.core.sched.output import SchedulerOutput
 
 try:
     # Detect the API, not the version: nightly version numbers do not say which
-    # cache layout they use.
-    import vllm.v1.kv_cache_layout  # noqa: F401
-except ModuleNotFoundError as exc:
+    # cache group type they use.
+    from vllm.v1.kv_cache_interface import KVCacheGroup  # noqa: F401
+except ImportError as exc:
     raise ImportError(
-        "MooncakeHiddenStatesConnector requires vLLM >= 0.29.0. The installed vLLM "
-        "has no KVCacheLayout API and stores hidden states in an unsupported cache shape."
+        "MooncakeHiddenStatesConnector requires vLLM >= 0.35.0. The installed vLLM "
+        "has no KVCacheGroup and captures hidden states in an unsupported way."
     ) from exc
 
 if TYPE_CHECKING:
@@ -285,7 +285,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         group_ids = [
             gid
             for gid, group in enumerate(groups)
-            if isinstance(group.kv_cache_spec, HiddenStateCacheSpec)
+            # A stage without the cache layer still lists the group's specs here.
+            if any(isinstance(spec, HiddenStateCacheSpec) for spec in group.distinct_specs)
         ]
         if len(group_ids) == 1:
             return group_ids[0]
@@ -300,7 +301,7 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def _get_cache_block_size(vllm_config, kv_cache_config, group_id: int) -> int:
         if kv_cache_config is None:
             return vllm_config.cache_config.block_size
-        return kv_cache_config.kv_cache_groups[group_id].kv_cache_spec.block_size
+        return kv_cache_config.kv_cache_groups[group_id].block_size
 
     def _get_tp_rank(self) -> int:
         if self._tp_rank is None:
@@ -323,21 +324,14 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         return self._pp_rank
 
     def _local_layer_positions(self) -> list[int]:
-        if self._pp_size == 1:
-            return list(range(self.num_hidden_states))
+        """Return the captured layers this stage publishes.
 
-        from vllm.distributed.utils import get_pp_indices
-
-        start_layer, end_layer = get_pp_indices(
-            self._num_target_layers,
-            self._get_pp_rank(),
-            self._pp_size,
-        )
-        return [
-            index
-            for index, layer_id in enumerate(self._layer_ids)
-            if (layer_id == 0 and self._get_pp_rank() == 0) or (start_layer < layer_id <= end_layer)
-        ]
+        vLLM relays every captured layer to the last pipeline stage, which holds
+        the only hidden-state cache.
+        """
+        if self._get_pp_rank() != self._pp_size - 1:
+            return []
+        return list(range(self.num_hidden_states))
 
     @staticmethod
     def _check_mooncake_env() -> None:
@@ -402,6 +396,13 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             self._vllm_config, CacheOnlyAttentionLayer, list(kv_caches.keys())
         )
         self.cache_layers = list(layers.keys())
+        if self._get_pp_rank() != self._pp_size - 1:
+            if self.cache_layers:
+                raise RuntimeError(
+                    "Only the last pipeline stage may hold the hidden-state cache; "
+                    "this vLLM build captures per stage. Use vLLM 0.35.0 or later."
+                )
+            return
         assert len(self.cache_layers) == 1, (
             f"Expected 1 CacheOnlyAttentionLayer, got {len(self.cache_layers)}"
         )
@@ -644,30 +645,17 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             return None, None
 
         publishable = [pending for pending in pending_saves if not pending.release_only]
-        local_error: BaseException | None = None
-        try:
-            if publishable:
-                self._publish_pending_saves(publishable)
-            if self._mooncake_store is not None:
-                # Direct cache puts complete synchronously before block reuse.
-                # The fallback path gathers independent tensors and records
-                # their DtoH copies before cache release. Surface any completed
-                # staging failure without draining active puts; readers wait
-                # for every key.
-                self._mooncake_store.check_async_errors()
-        except BaseException as exc:
-            local_error = exc
+        if publishable:
+            self._publish_pending_saves(publishable)
+        if self._mooncake_store is not None:
+            # Direct cache puts complete synchronously before block reuse. The
+            # fallback path gathers independent tensors and records their DtoH
+            # copies before cache release. Surface any completed staging failure
+            # without draining active puts; readers wait for every key.
+            self._mooncake_store.check_async_errors()
 
-        if self._pp_size > 1:
-            from vllm.distributed import get_pp_group
-
-            # All stages reach the collective even if a local PUT failed, so a
-            # single-stage exception cannot strand its peer before propagation.
-            get_pp_group().barrier()
-
-        if local_error is not None:
-            raise local_error
-
+        # Every worker reports, including stages that publish nothing: vLLM
+        # frees the blocks only after all of them have.
         return {pending.req_id for pending in pending_saves}, None
 
     # ==============================
@@ -694,7 +682,7 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self._pending_saves.clear()
 
         for new_req in scheduler_output.scheduled_new_reqs:
-            # vLLM 0.34 passes a TokenBuffer, which it cannot serialize in our metadata.
+            # vLLM passes an array type that its response encoder rejects.
             token_ids = list(new_req.prompt_token_ids or [])
             self._request_token_ids[new_req.req_id] = token_ids
 

@@ -11,6 +11,17 @@ jobs:
       IMAGE_REPO: lightseekorg/torchspec
 
     steps:
+      # Same cleanup as docker-nightly.yml, which builds this Dockerfile too.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: false
+
       - uses: actions/checkout@v4
 
       - name: Install just
@@ -27,12 +38,12 @@ jobs:
         env:
           BACKEND: vllm
           IMAGE_REPO: ${{ env.IMAGE_REPO }}
-          IMAGE_TAG: ${{ github.event.release.tag_name }}-vllm-v0.29.0
-          VLLM_VERSION: v0.29.0
+          IMAGE_TAG: ${{ github.event.release.tag_name }}-vllm-v0.35.0
+          VLLM_VERSION: v0.35.0
         run: just build
 
       - name: Push release image
         env:
           IMAGE_REPO: ${{ env.IMAGE_REPO }}
-          IMAGE_TAG: ${{ github.event.release.tag_name }}-vllm-v0.29.0
+          IMAGE_TAG: ${{ github.event.release.tag_name }}-vllm-v0.35.0
         run: docker push "${IMAGE_REPO}:${IMAGE_TAG}"
