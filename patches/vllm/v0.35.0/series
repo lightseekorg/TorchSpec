@@ -1,8 +1,11 @@
-# Patch stack for vllm/vllm-openai:v0.35.0. Both patches matter only with
-# pipeline_parallel_size > 1; everything else runs on stock vLLM.
+# Patch stack for vllm/vllm-openai:v0.35.0. Only pipeline parallelism requires
+# patches; everything else also runs on stock vLLM.
 #
 # Every model: accept pipeline parallelism with extract_hidden_states.
 extract_hidden_states_pp.patch
 
 # Qwen3-Next/Qwen3.5/Qwen3.8: capture layers at global indices and relay them.
 qwen3_5_pp_aux_hidden_states.patch
+
+# Every model: finish after prefill, without sampling a token.
+extract_hidden_states_prefill_only.patch

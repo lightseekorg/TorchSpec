@@ -1,0 +1,224 @@
+Run extract_hidden_states as prefill only.
+
+v0.35.0 samples one token after the prompt and rejects prompts that fill
+max_model_len. Extraction needs neither: finish each request once its last
+prompt chunk has run, without logits, sampling or a reserved token slot.
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -619,6 +619,14 @@
+         return factors
+ 
+     @property
++    def is_prefill_only(self) -> bool:
++        """Whether requests finish after prefill without sampling a token."""
++        return (
++            self.speculative_config is not None
++            and self.speculative_config.method == "extract_hidden_states"
++        )
++
++    @property
+     def is_mm_encoder_only(self) -> bool:
+         mm_config = (
+             self.model_config.multimodal_config
+--- a/vllm/v1/core/sched/async_scheduler.py
++++ b/vllm/v1/core/sched/async_scheduler.py
+@@ -28,7 +28,7 @@
+         )
+         for req_id in scheduler_output.num_scheduled_tokens:
+             request = self.requests[req_id]
+-            if request.is_prefill_chunk:
++            if request.is_prefill_chunk or self.is_prefill_only:
+                 continue
+ 
+             # The request will generate num_sampled_tokens_per_step new tokens
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -136,6 +136,7 @@
+         self.structured_output_manager = structured_output_manager
+         self.is_encoder_decoder = vllm_config.model_config.is_encoder_decoder
+         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
++        self.is_prefill_only = vllm_config.is_prefill_only
+ 
+         # include_finished_set controls whether a separate set of finished
+         # request ids should be included in the EngineCoreOutputs returned
+@@ -174,6 +175,7 @@
+             if (
+                 vllm_config.model_config.runner_type == "pooling"
+                 or vllm_config.model_config.is_diffusion
++                or self.is_prefill_only
+             )
+             else 1
+         )
+@@ -2586,6 +2588,15 @@
+                     )
+             elif request.pooling_params and pooler_output is not None:
+                 # Pooling stops as soon as there is output.
++                request.status = RequestStatus.FINISHED_STOPPED
++                stopped = True
++            elif (
++                self.is_prefill_only
++                and request.num_computed_tokens - request.num_in_flight_tokens
++                >= request.num_prompt_tokens
++            ):
++                # Async scheduling counts a chunk as computed once scheduled, so
++                # only finish after the output of the last chunk arrives.
+                 request.status = RequestStatus.FINISHED_STOPPED
+                 stopped = True
+             elif (
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -644,7 +644,11 @@
+                 f"longer than the maximum model length of {max_prompt_len}. "
+                 f"{suggestion}"
+             )
+-        elif prompt_len == max_prompt_len and model_config.runner_type == "generate":
++        elif (
++            prompt_len == max_prompt_len
++            and model_config.runner_type == "generate"
++            and not self.vllm_config.is_prefill_only
++        ):
+             suggestion = (
+                 "Make sure that `max_model_len` is no smaller than the "
+                 "number of text tokens (prompt + requested output tokens)."
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -254,6 +254,35 @@
+         return self.model_runner_output.kv_connector_output
+ 
+ 
++class AsyncPrefillOnlyOutput(AsyncModelRunnerOutput):
++    """An output without tokens that still waits for the step's GPU work.
++
++    The engine relies on that wait before it reuses pinned upload buffers.
++    """
++
++    def __init__(
++        self,
++        model_runner_output: ModelRunnerOutput,
++        main_stream: torch.Stream,
++        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None,
++    ):
++        self.model_runner_output = model_runner_output
++        self.take_kv_transfer_results = take_kv_transfer_results
++        self.done_event = torch.Event(blocking=True)
++        self.done_event.record(main_stream)
++
++    def get_output(self) -> ModelRunnerOutput:
++        try:
++            self.done_event.synchronize()
++        finally:
++            if self.take_kv_transfer_results is not None:
++                self.take_kv_transfer_results(self.model_runner_output)
++        return self.model_runner_output
++
++    def get_kv_connector_output(self) -> KVConnectorOutput | None:
++        return self.model_runner_output.kv_connector_output
++
++
+ class AsyncPoolingOutput(AsyncModelRunnerOutput):
+     def __init__(
+         self,
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -105,6 +105,7 @@
+ from vllm.v1.worker.gpu.async_utils import (
+     AsyncOutput,
+     AsyncPoolingOutput,
++    AsyncPrefillOnlyOutput,
+     StepTimingCollector,
+     new_d2h_stream,
+ )
+@@ -2295,6 +2296,19 @@
+         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+         self.execute_model_state = None
+ 
++        if self.vllm_config.is_prefill_only:
++            return self._finish_prefill_only_step(
++                input_batch,
++                attn_metadata,
++                slot_mappings_by_layer,
++                hidden_states,
++                aux_hidden_states,
++                dp_sync_state,
++                finished_req_ids,
++                ec_connector_output,
++                cudagraph_stats,
++            )
++
+         if not self.is_last_pp_rank:
+             # Non-last PP rank: hidden_states is None because this rank produced
+             # IntermediateTensors instead of final hidden states. Receive the
+@@ -2478,6 +2492,73 @@
+         model_runner_output.ec_connector_output = ec_connector_output
+ 
+         return async_output
++
++    def _finish_prefill_only_step(
++        self,
++        input_batch,
++        attn_metadata,
++        slot_mappings_by_layer,
++        hidden_states,
++        aux_hidden_states,
++        dp_sync_state,
++        finished_req_ids,
++        ec_connector_output,
++        cudagraph_stats,
++    ) -> AsyncPrefillOnlyOutput | ModelRunnerOutput:
++        """Cache the captured hidden states without computing logits or sampling."""
++        if self.pcp_manager is not None:
++            if self.is_last_pp_rank:
++                _, aux_hidden_states, input_batch = (
++                    self.pcp_manager.restore_for_sampling(
++                        hidden_states, aux_hidden_states
++                    )
++                )
++            else:
++                input_batch = self.pcp_manager.global_batch
++
++        if self.is_last_pp_rank:
++            assert self.speculator is not None
++            with self.draft_context():
++                # The extraction drafter ignores every sampling argument.
++                self.speculator.propose(
++                    input_batch,
++                    attn_metadata,
++                    slot_mappings_by_layer,
++                    hidden_states,
++                    aux_hidden_states,
++                    None,
++                    None,
++                    self.req_states.last_sampled_tokens,
++                    None,
++                    None,
++                    None,
++                    dp_sync_state=dp_sync_state,
++                )
++
++        self.postprocess_num_computed_tokens(input_batch)
++        self.model_state.postprocess_state(
++            input_batch.idx_mapping, 0, self.req_states.num_computed_tokens.gpu
++        )
++
++        # Must precede post_forward, which holds this step's transfer results.
++        take_kv_transfer_results = (
++            self.kv_connector.transfer_results_taker() if self.is_last_pp_rank else None
++        )
++        kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
++        if not self.is_last_pp_rank:
++            output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
++            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
++        return AsyncPrefillOnlyOutput(
++            ModelRunnerOutput(
++                req_ids=input_batch.req_ids,
++                sampled_token_ids=[[] for _ in input_batch.req_ids],
++                kv_connector_output=kv_connector_output,
++                ec_connector_output=ec_connector_output,
++                cudagraph_stats=cudagraph_stats,
++            ),
++            self.main_stream,
++            take_kv_transfer_results,
++        )
+ 
+     def _get_num_drafted_and_verified(
+         self, input_batch: InputBatch

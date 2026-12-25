@@ -37,9 +37,15 @@ RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" 
       patch -p1 --batch --forward --fuzz=0 < "/tmp/patches/$p" || exit 1; \
     done < /tmp/patches/series && \
     python3 -m compileall -q \
+      vllm/config/vllm.py \
       vllm/model_executor/models/qwen3_5.py \
       vllm/model_executor/models/qwen3_next.py \
       vllm/models/qwen3_5/nvidia/model.py \
+      vllm/v1/core/sched/async_scheduler.py \
+      vllm/v1/core/sched/scheduler.py \
+      vllm/v1/engine/input_processor.py \
+      vllm/v1/worker/gpu/async_utils.py \
+      vllm/v1/worker/gpu/model_runner.py \
       vllm/v1/worker/gpu/spec_decode/extract_hidden_states_config.py && \
     rm -rf /tmp/patches
 

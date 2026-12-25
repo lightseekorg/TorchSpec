@@ -23,7 +23,8 @@ not yet verified. When a bump moves either, update `pyproject.toml`,
 upstream yet. On every bump, most of them have. Carrying a patch forward without
 checking each hunk against the new version's installed source ships dead code at
 best and failed hunks at worst. (On v0.35.0 only pipeline parallelism still
-needed patches: a config check and the Qwen3.5 relay.)
+needed patches: a config check and the Qwen3.5 relay. The prefill-only patch is ours,
+not a pending upstream fix.)
 
 ## Phase 1 — Audit patches against the new vLLM
 
