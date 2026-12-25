@@ -44,6 +44,7 @@ RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" 
       vllm/v1/core/sched/async_scheduler.py \
       vllm/v1/core/sched/scheduler.py \
       vllm/v1/engine/input_processor.py \
+      vllm/v1/worker/gpu/async_utils.py \
       vllm/v1/worker/gpu/model_runner.py \
       vllm/v1/worker/gpu/spec_decode/extract_hidden_states_config.py && \
     rm -rf /tmp/patches
