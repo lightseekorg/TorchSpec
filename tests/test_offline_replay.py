@@ -1,7 +1,9 @@
 """Tests for the offline dataset, saver, and replay contract."""
 
+import ctypes
 from argparse import Namespace
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -59,6 +61,7 @@ def _write_dataset(tmp_path, storage="pt"):
         tensors=_tensors(3),
         packed_loss_mask="1,2",
     )
+    writer.flush()
     return args, writer
 
 
@@ -126,6 +129,7 @@ def test_offline_dataset_rejects_cross_split_ids_and_missing_tensors(tmp_path):
 class _FakeMooncakeStore:
     def __init__(self):
         self.put_calls = []
+        self.direct_keys = []
         self.flush_count = 0
 
     @staticmethod
@@ -145,6 +149,11 @@ class _FakeMooncakeStore:
         self.put_calls.append(kwargs)
         return self._meta(kwargs)
 
+    def put_from_reader(self, key, nbytes, read):
+        sample = read(torch.empty(nbytes, dtype=torch.uint8))
+        self.direct_keys.append(key)
+        return sample, self.put(key=key, **{name: sample.get(name) for name in _tensors()})
+
     def flush(self):
         self.flush_count += 1
 
@@ -159,6 +168,7 @@ def _make_replay_engine(tmp_path, args):
     rows = dataset.rows("train") + dataset.rows("eval")
     engine._rows_by_id = {row["data_id"]: row for row in rows}
     engine._mooncake_store = _FakeMooncakeStore()
+    engine._mooncake_config = SimpleNamespace(host_buffer_size=1 << 20)
     return engine
 
 
@@ -336,6 +346,7 @@ def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, stor
     args, writer = _write_dataset(tmp_path, storage)
     writer.close()
     args.offline_storage_backend = storage
+    args.offline_checksum = False
     controller = MagicMock()
     controller.load_dataset.remote.return_value = 1
     controller.load_eval_dataset.remote.return_value = 1
@@ -451,6 +462,63 @@ def test_mooncake_put_accepts_cpu_replay_tensors_without_cuda_events():
     store._put_raw_tensors(["key"], [torch.ones(2)])
 
     store._async_put_manager.submit.assert_called_once_with(["key"], [123], [8], 123)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_put_from_reader_publishes_the_same_bytes_as_put(dtype):
+    from torchspec.transfer.mooncake.buffers import HostBuffer
+    from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+
+    ids = torch.arange(4)
+    hidden = torch.arange(8, dtype=dtype).reshape(1, 4, 2)
+    published = {}
+
+    def submit(keys, pointers, sizes, _owner):
+        published.update(
+            {key: ctypes.string_at(p, n) for key, p, n in zip(keys, pointers, sizes, strict=True)}
+        )
+
+    buffer = object.__new__(HostBuffer)
+    buffer.size = 256
+    buffer._tensor = torch.zeros(256, dtype=torch.uint8)
+    buffer._ptr = buffer._tensor.data_ptr()
+    store = object.__new__(EagleMooncakeStore)
+    store._ensure_initialized = lambda: None
+    store._gpu_direct_available = False
+    store._gpu_send_buffer = None
+    store._host_buffer_pool = MagicMock()
+    store._host_buffer_pool.get_buffer.return_value = buffer
+    store._async_put_manager = MagicMock()
+    store._async_put_manager.submit.side_effect = submit
+
+    def read(raw):
+        raw[8:40] = ids.view(torch.uint8)
+        raw[128 : 128 + hidden.nbytes] = hidden.reshape(-1).view(torch.uint8)
+        return {
+            "input_ids": raw[8:40].view(torch.int64),
+            "hidden_states": raw[128 : 128 + hidden.nbytes].view(dtype).reshape(1, 4, 2),
+            "metadata": {},
+        }
+
+    _, meta = store.put_from_reader("a", 200, read)
+    direct = {key.removeprefix("a_"): value for key, value in published.items()}
+    published.clear()
+    expected_meta = store.put(key="b", hidden_states=hidden, input_ids=ids, last_hidden_states=None)
+
+    assert direct == {key.removeprefix("b_"): value for key, value in published.items()}
+    assert meta == expected_meta
+
+
+def test_replay_reads_a_segment_sample_straight_into_the_staging_buffer(tmp_path):
+    args, _dataset = _write_dataset(tmp_path, storage="segment")
+    engine = _make_replay_engine(tmp_path, args)
+    engine.generate("train-1")
+    assert len(engine._mooncake_store.direct_keys) == 1
+
+    engine._mooncake_config.host_buffer_size = 16  # too small, so put() takes its normal path
+    engine.generate("train-1")
+    assert len(engine._mooncake_store.direct_keys) == 1
+    assert len(engine._mooncake_store.put_calls) == 2
 
 
 def test_mooncake_cpu_client_does_not_create_cuda_stream():

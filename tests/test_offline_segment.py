@@ -114,18 +114,77 @@ def test_pt_is_the_default_and_its_layout_is_unchanged(tmp_path):
     }
 
 
-@pytest.mark.parametrize("region", ["header", "descriptor", "tensors"])
-def test_load_rejects_a_damaged_record(tmp_path, region):
-    _write(tmp_path, range(3))
-    dataset = OfflineDataset(tmp_path)
+@pytest.mark.parametrize(
+    ("written", "verified", "region", "detected"),
+    [
+        (True, True, "header", True),
+        (True, True, "descriptor", True),
+        (True, True, "tensors", True),
+        (False, False, "header", True),
+        (False, False, "descriptor", True),
+        # Tensor bytes are hashed only on request, for speed.
+        (False, False, "tensors", False),
+        (True, False, "tensors", False),
+    ],
+)
+def test_load_detects_a_damaged_record(tmp_path, written, verified, region, detected):
+    writer = _create(tmp_path, checksum=written)
+    for index in range(3):
+        _append(writer, index)
+    writer.close()
+    dataset = OfflineDataset(tmp_path, checksum=verified)
     row = dataset.rows("train")[1]
     position = {"header": 57, "descriptor": 70, "tensors": row["length"] - 1}[region]
     _flip(tmp_path / "segments" / row["segment"], row["offset"] + position)
 
-    with pytest.raises(SegmentFormatError, match="train-1"):
+    if detected:
+        with pytest.raises(SegmentFormatError, match="train-1"):
+            dataset.load(row)
+    else:
         dataset.load(row)
     dataset.load("train-0")
     dataset.load("train-2")
+
+
+def test_unverified_descriptor_damage_is_reported_as_damage(tmp_path):
+    writer = _create(tmp_path, checksum=True)
+    _append(writer, 0)
+    writer.close()
+    dataset = OfflineDataset(tmp_path)
+    (row,) = dataset.rows("train")
+    _flip(tmp_path / "segments" / row["segment"], row["offset"] + 64)  # the opening brace
+
+    with pytest.raises(SegmentFormatError, match="descriptor is damaged"):
+        dataset.load(row)
+
+
+def test_checksums_are_off_unless_requested(tmp_path):
+    _write(tmp_path / "plain", range(1))
+    assert json.loads((tmp_path / "plain" / "dataset.json").read_text())["segment"]["checksum"] == (
+        "none"
+    )
+    with pytest.raises(ValueError, match="captured without checksums"):
+        OfflineDataset(tmp_path / "plain", checksum=True)
+
+    _create(tmp_path / "pt", storage="pt")
+    with pytest.raises(ValueError, match="has no checksums"):
+        OfflineDataset(tmp_path / "pt", checksum=True)
+    with pytest.raises(ValueError, match="requires"):
+        _create(tmp_path / "new-pt", storage="pt", checksum=True)
+
+
+def test_read_into_returns_views_of_the_callers_buffer(tmp_path):
+    _write(tmp_path, range(2))
+    dataset = OfflineDataset(tmp_path)
+    row = dataset.rows("train")[1]
+    buffer = torch.empty(dataset.direct_read_size(row), dtype=torch.uint8)
+
+    record = dataset.read_into(row, buffer)
+
+    start, end = buffer.data_ptr(), buffer.data_ptr() + buffer.numel()
+    for name, expected in _tensors(1).items():
+        assert torch.equal(record[name], expected)
+        assert start <= record[name].data_ptr() < end
 
 
 def test_load_reports_an_unreadable_segment_as_damage(tmp_path):
@@ -271,7 +330,7 @@ def test_commits_happen_in_batches(tmp_path, monkeypatch):
 
 
 def test_records_roll_to_new_segments(tmp_path):
-    layout = segment_store.segment_layout() | {"segment_bytes": 8192}
+    layout = segment_store.segment_layout(checksum=False) | {"segment_bytes": 8192}
     with patch("torchspec.offline.dataset.segment_layout", return_value=layout):
         dataset = _create(tmp_path)
     for index, seq_len in enumerate((5, 5, 5, 2000, 5)):

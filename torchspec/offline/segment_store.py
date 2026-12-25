@@ -17,7 +17,7 @@ from typing import Any
 import torch
 
 from torchspec.offline.segment_format import (
-    CHECKSUM,
+    CHECKSUM_IDS,
     SegmentFormatError,
     align_up,
     decode_record,
@@ -38,13 +38,13 @@ COMMIT_RECORDS = 16
 COMMIT_BYTES = 1 << 30
 
 
-def segment_layout() -> dict[str, Any]:
+def segment_layout(*, checksum: bool) -> dict[str, Any]:
     """Layout recorded in ``dataset.json`` when a dataset is created."""
     return {
         "format": SEGMENT_FORMAT_VERSION,
         "alignment": 4096,
         "segment_bytes": 1 << 30,
-        "checksum": CHECKSUM,
+        "checksum": "crc32" if checksum else "none",
     }
 
 
@@ -67,9 +67,16 @@ def _sync_dir(path: Path) -> None:
 class SegmentStore:
     """Committed records of one dataset, plus the single writer that may add to them."""
 
-    def __init__(self, root: Path, layout: dict[str, Any]) -> None:
-        if layout.get("format") != SEGMENT_FORMAT_VERSION or layout.get("checksum") != CHECKSUM:
+    def __init__(self, root: Path, layout: dict[str, Any], *, verify_data: bool = False) -> None:
+        self.checksum = layout.get("checksum")
+        if layout.get("format") != SEGMENT_FORMAT_VERSION or self.checksum not in CHECKSUM_IDS:
             raise ValueError(f"Unsupported segment layout {layout!r}")
+        if verify_data and self.checksum == "none":
+            raise ValueError(
+                f"Offline dataset {root} was captured without checksums. Unset "
+                "inference.offline.checksum, or capture again with it set."
+            )
+        self.verify_data = verify_data
         self.alignment = int(layout["alignment"])
         self.segment_bytes = int(layout["segment_bytes"])
         self.root = root
@@ -179,6 +186,7 @@ class SegmentStore:
             packed_loss_mask=packed_loss_mask,
             metadata=metadata,
             alignment=self.alignment,
+            checksum=self.checksum,
         )
         extent = align_up(record.length, self.alignment)
         try:
@@ -230,15 +238,23 @@ class SegmentStore:
         self._pending_bytes = 0
 
     def load(self, entry: dict[str, Any]) -> dict[str, Any]:
+        return self.read_into(entry, torch.empty(entry["length"], dtype=torch.uint8))
+
+    def read_into(self, entry: dict[str, Any], buffer: torch.Tensor) -> dict[str, Any]:
+        """Read a record into ``buffer``, ``entry["length"]`` bytes, and return views of it."""
         path = self.segments_dir / entry["segment"]
-        buffer = bytearray(entry["length"])
+        view = memoryview(buffer.numpy())
         try:
-            with path.open("rb") as stream:
+            # Unbuffered, so the kernel copies straight into ``buffer``.
+            with path.open("rb", buffering=0) as stream:
                 stream.seek(entry["offset"])
-                size = stream.readinto(buffer)
-            if size != len(buffer):
+                while view and (size := stream.readinto(view)):
+                    view = view[size:]
+            if view:
                 raise SegmentFormatError("segment file is truncated")
-            record = decode_record(buffer, expected_checksum=entry["checksum"])
+            record = decode_record(
+                buffer, expected_checksum=entry["checksum"], verify_data=self.verify_data
+            )
             if (record.pop("split"), record["data_id"]) != (entry["split"], entry["data_id"]):
                 raise SegmentFormatError("record belongs to another sample")
         except (OSError, SegmentFormatError) as exc:

@@ -25,7 +25,8 @@ class OfflineDataset:
 
     ``dataset.json`` records which storage backend holds the samples. ``pt`` keeps one
     ``manifest.jsonl`` and self-describing ``samples/*.pt`` files. ``segment`` packs
-    checksummed samples into larger files; see :mod:`torchspec.offline.segment_store`.
+    samples into larger files; see :mod:`torchspec.offline.segment_store`. ``checksum``
+    writes checksums into a new ``segment`` dataset and verifies them on every load.
     """
 
     def __init__(
@@ -36,6 +37,7 @@ class OfflineDataset:
         last_hidden_states_prenorm: bool | None = None,
         overwrite: bool = False,
         storage: str = "pt",
+        checksum: bool = False,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         if overwrite and self.root.exists():
@@ -43,13 +45,17 @@ class OfflineDataset:
 
         metadata_path = self.root / "dataset.json"
         if create and not metadata_path.exists():
+            if checksum and storage != "segment":
+                raise ValueError(
+                    "inference.offline.checksum requires inference.offline.storage_backend=segment"
+                )
             self.root.mkdir(parents=True, exist_ok=True)
             metadata = {
                 "version": _SCHEMA_VERSIONS[storage],
                 "last_hidden_states_prenorm": last_hidden_states_prenorm,
             }
             if storage == "segment":
-                metadata.update(storage=storage, segment=segment_layout())
+                metadata.update(storage=storage, segment=segment_layout(checksum=checksum))
             metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         if not metadata_path.is_file():
             raise FileNotFoundError(f"Offline dataset not found: {metadata_path}")
@@ -76,8 +82,13 @@ class OfflineDataset:
         self._rows: dict[str, list[dict[str, str]]] = {"train": [], "eval": []}
         self._by_id: dict[str, dict[str, str]] = {}
         self._segments: SegmentStore | None = None
+        if checksum and self.storage != "segment":
+            raise ValueError(
+                f"Offline dataset {self.root} uses the {self.storage!r} storage backend, which has "
+                "no checksums. Unset inference.offline.checksum."
+            )
         if self.storage == "segment":
-            self._segments = SegmentStore(self.root, self.metadata["segment"])
+            self._segments = SegmentStore(self.root, self.metadata["segment"], verify_data=checksum)
             for row in self._segments.entries:
                 self._add_row(row)
             return
@@ -134,6 +145,14 @@ class OfflineDataset:
         ):
             raise ValueError(f"Offline sample has missing tensors: {path}")
         return record
+
+    def direct_read_size(self, row: dict[str, Any]) -> int | None:
+        """Buffer size :meth:`read_into` needs for ``row``, or None if only ``load`` works."""
+        return row["length"] if self._segments is not None else None
+
+    def read_into(self, row: dict[str, Any], buffer: torch.Tensor) -> dict[str, Any]:
+        """Like :meth:`load`, but the tensors are views of ``buffer`` instead of a new one."""
+        return self._segments.read_into(row, buffer)
 
     def append(
         self,

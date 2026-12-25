@@ -158,6 +158,9 @@ class OfflineTrainingConfig:
     num_engines: int = 1
     # Format torchspec.offline.generate writes: "pt" or "segment". Training detects it.
     storage_backend: str = "pt"
+    # Checksum tensor data when capturing to "segment" and verify it on every load. Off by
+    # default because it slows down both.
+    checksum: bool = False
 
 
 @dataclass

@@ -66,8 +66,8 @@ python -m torchspec.offline.generate \
 
 With `segment`:
 
-- **Every sample has a checksum.** Training stops with the sample's id and file
-  if the stored bytes changed.
+- **Loading skips a copy.** Each sample is read from its file straight into the buffer
+  Mooncake sends from. With `pt`, it is mapped into memory and then copied there.
 - **An interrupted capture stays usable.** Samples are committed in batches of up
   to 16 samples or about 1 GiB. After a crash, the dataset holds every batch
   committed before it.
@@ -80,7 +80,18 @@ directory, capture again with `--overwrite` or to a new path. Resuming does not 
 that the model or dataset is the same as before, so keep the config unchanged. Only
 one process can write to a dataset at a time.
 
-The checksum is a CRC32. It detects accidental damage, not deliberate changes.
+### Optional checksums
+
+Tensor data is not checked by default, because hashing every byte slows down both
+capture and training. A changed byte in a hidden state then goes unnoticed. Lost or
+truncated files and damaged sample descriptions are always detected, and training
+stops with the sample's id and file.
+
+To check tensor data as well, set `inference.offline.checksum=true` for the capture,
+which stores a CRC32 for each sample. Set it again for training to verify every sample
+on each load. A dataset captured without checksums cannot be verified later, but one
+captured with them can still be trained without verifying. CRC32 detects accidental
+damage, not deliberate changes.
 
 ## Use your own data
 

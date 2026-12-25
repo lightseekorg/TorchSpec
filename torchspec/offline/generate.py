@@ -74,6 +74,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
         last_hidden_states_prenorm=args.last_hidden_states_prenorm,
         overwrite=overwrite,
         storage=args.offline_storage_backend,
+        checksum=args.offline_checksum,
     )
 
     _ensure_ray_initialized()
