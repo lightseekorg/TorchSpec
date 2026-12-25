@@ -201,6 +201,22 @@ def test_open_rejects_damage_before_the_last_commit(tmp_path):
         OfflineDataset(tmp_path)
 
 
+@pytest.mark.parametrize("commits", [1, 3])
+def test_damage_anywhere_in_the_last_commit_is_not_taken_for_an_unfinished_one(tmp_path, commits):
+    ends = [0]
+    for index in range(commits):
+        _write(tmp_path, [index])
+        ends.append((tmp_path / "journal.log").stat().st_size)
+    journal = bytearray((tmp_path / "journal.log").read_bytes())
+
+    for position in range(ends[-2], len(journal)):
+        journal[position] ^= 1
+        with pytest.raises(SegmentFormatError, match="damaged"):
+            scan_journal(bytes(journal))
+        journal[position] ^= 1
+    assert len(scan_journal(bytes(journal))[0]) == commits
+
+
 def test_a_killed_capture_keeps_its_commits_and_resumes(tmp_path):
     script = f"""
         import os, sys

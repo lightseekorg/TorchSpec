@@ -186,8 +186,7 @@ def _parse_frame(data: bytes, offset: int) -> tuple[int, list[dict[str, Any]], i
 def scan_journal(data: bytes) -> tuple[list[list[dict[str, Any]]], int]:
     """Return the entries of every committed frame and where the committed prefix ends.
 
-    Bytes after that are a commit that never finished. A complete frame after damaged bytes
-    means committed data was damaged instead, which raises.
+    Bytes after that are a commit that never finished. Damage to a finished commit raises.
     """
     commits: list[list[dict[str, Any]]] = []
     offset = 0
@@ -201,4 +200,19 @@ def scan_journal(data: bytes) -> tuple[list[list[dict[str, Any]]], int]:
                 f"journal is damaged at byte {offset}: a complete commit follows the damage"
             )
         probe = data.find(FRAME_MAGIC, probe + 1)
+    if _reaches_frame_end(data, offset):
+        raise SegmentFormatError(f"journal is damaged at byte {offset}, in its last commit")
     return commits, offset
+
+
+def _reaches_frame_end(data: bytes, offset: int) -> bool:
+    """Whether the invalid bytes from ``offset`` are a whole frame, not the start of one.
+
+    An interrupted append is shorter than its header says and has no end marker. Checking
+    both still detects damage when it hit the header or the marker itself.
+    """
+    if len(data) - offset < FRAME_HEADER.size + FRAME_MARKER.size:
+        return False
+    body_len = FRAME_HEADER.unpack_from(data, offset)[-1]
+    has_full_length = offset + FRAME_HEADER.size + body_len + FRAME_MARKER.size <= len(data)
+    return has_full_length or data.startswith(MARKER_MAGIC, len(data) - FRAME_MARKER.size)
