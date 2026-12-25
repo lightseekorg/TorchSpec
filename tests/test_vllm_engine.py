@@ -483,9 +483,18 @@ class TestConnectorFailClosed:
 class TestMaxModelLen:
     @pytest.mark.parametrize(
         ("max_seq_length", "context_limit", "expected"),
-        [(16384, 40960, 16385), (16384, None, 16385), (40960, 40960, 40960)],
+        [
+            (16384, 40960, 17408),
+            (16384, None, 17408),
+            (16383, None, 16384),
+            (46000, None, 46080),
+            (40500, 40600, 40600),
+            (40960, 40960, 40960),
+        ],
     )
-    def test_leaves_room_for_the_generated_token(self, max_seq_length, context_limit, expected):
+    def test_leaves_aligned_room_for_the_generated_token(
+        self, max_seq_length, context_limit, expected
+    ):
         from torchspec.inference.engine.vllm_engine import VllmEngine
 
         engine = VllmEngine.__new__(VllmEngine)
