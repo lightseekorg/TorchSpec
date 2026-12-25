@@ -388,11 +388,15 @@ class VllmEngine(InferenceEngine, RayActor):
             )
 
     def _max_model_len(self, max_seq_length: int) -> int:
-        """Leave room for the one token vLLM generates after the prompt.
+        """Pad the length so vLLM accepts prompts of ``max_seq_length`` tokens.
 
-        vLLM rejects a prompt that fills ``max_model_len``, and datasets
-        truncated to ``max_seq_length`` contain such prompts. vLLM also rejects
-        a ``max_model_len`` above the target's context limit.
+        Extraction is prefill only, but vLLM requires ``max_tokens >= 1`` and
+        rejects a prompt that fills ``max_model_len``, as truncated datasets
+        contain. It also rejects a value above the target's context limit.
+
+        The result is rounded up because, on hybrid models such as Qwen3.8, vLLM
+        sizes hidden-state cache blocks by the common divisor of this length and
+        the attention block size. An odd length gives one token per memory page.
         """
         limit = getattr(self, "_context_limit", None)
         if isinstance(limit, int) and max_seq_length >= limit:
@@ -401,7 +405,8 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"({limit}); vLLM will reject prompts of {max_seq_length} tokens or more"
             )
             return max_seq_length
-        return max_seq_length + 1
+        rounded = (max_seq_length // 1024 + 1) * 1024
+        return min(rounded, limit) if isinstance(limit, int) else rounded
 
     def _init_headless_executor(self, engine_kwargs: dict) -> None:
         """Start the vLLM MP follower protocol without creating an LLM front end.
