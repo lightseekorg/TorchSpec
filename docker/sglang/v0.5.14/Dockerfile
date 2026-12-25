@@ -38,4 +38,7 @@ RUN if [ -f /usr/local/lib/python3.12/dist-packages/mooncake/cli.py ]; then \
 
 RUN python3 -c "from sglang.srt.server_args import ServerArgs; from sglang.srt.speculative.spec_training_info import SpecTrainingInfo; assert 'enable_spec_training_mooncake' in ServerArgs.__dataclass_fields__; assert 'enable_aux_hidden_states' in ServerArgs.__dataclass_fields__"
 
+# Import from outside the checkout, so this fails if the wheel is missing modules.
+RUN cd / && python3 -c "import torchspec.models.target, torchspec.train_entry"
+
 WORKDIR /root/torchspec

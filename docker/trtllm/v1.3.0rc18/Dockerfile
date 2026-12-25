@@ -40,4 +40,7 @@ RUN if [ -f /usr/local/lib/python3.12/dist-packages/mooncake/cli.py ]; then \
       sed -i 's/os.chmod(bin_path, 0o755)/pass/' /usr/local/lib/python3.12/dist-packages/mooncake/cli.py; \
     fi
 
+# Import from outside the checkout, so this fails if the wheel is missing modules.
+RUN cd / && python3 -c "import torchspec.models.target, torchspec.train_entry"
+
 WORKDIR /root/torchspec
