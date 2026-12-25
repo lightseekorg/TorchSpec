@@ -211,36 +211,142 @@ def test_saving_actor_consumes_normal_train_sample(tmp_path):
     actor.store.remove_eagle3_tensors.assert_called_once()
 
 
-def test_saving_actor_rejects_vllm_pp_sample():
-    """PP writes per-layer fragments, never the base key the actor reads."""
-    from torchspec.offline.saving_actor import OfflineSavingActor
+class _FragmentStore:
+    """Mooncake stand-in holding vLLM per-layer fragments."""
+
+    def __init__(self, fragments):
+        self.fragments = dict(fragments)
+        self.removed = []
+
+    def get(self, key, shapes, dtypes, device):
+        from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
+
+        tensors = self.fragments[key]
+        for name, tensor in tensors.items():
+            assert tuple(tensor.shape) == shapes[name]
+            assert tensor.dtype == dtypes[name]
+        return Eagle3TargetOutput(target=None, **tensors)
+
+    def remove_eagle3_tensors(self, key, **_kwargs):
+        self.removed.append(key)
+        self.fragments.pop(key, None)
+
+
+def _vllm_sample():
     from torchspec.training.data_fetcher import TrainSample
 
-    actor_class = OfflineSavingActor.__ray_metadata__.modified_class
-    actor = object.__new__(actor_class)
-    actor.dataset = MagicMock()
-    actor.store = MagicMock()
-    actor.queues = {"train": Queue()}
-    actor.queues["train"].put(
-        TrainSample(
-            data_id="train-1",
-            mooncake_key="key",
-            tensor_shapes={"input_ids": (1, 4), "hidden_states": (1, 4, 6)},
-            tensor_dtypes={"input_ids": "int64"},
-            metadata={
-                "vllm_pp_complete": True,
-                "vllm_pp_layer_manifest": [
-                    {"layer_id": 4, "mooncake_key": "key_layer4", "role": "last_hidden_states"}
-                ],
-            },
-        )
+    seq_len, hidden_size = 5, 3
+    layers = {3: "hidden_states", 31: "hidden_states", 64: "last_hidden_states"}
+    fragments = {
+        f"key_layer{layer}": {
+            "hidden_states": torch.randn(seq_len, hidden_size).to(torch.bfloat16),
+            "input_ids": torch.arange(seq_len),
+        }
+        for layer in layers
+    }
+    sample = TrainSample(
+        data_id="train-1",
+        mooncake_key="key",
+        tensor_shapes={
+            "hidden_states": (seq_len, 2 * hidden_size),
+            "input_ids": (seq_len,),
+            "last_hidden_states": (seq_len, hidden_size),
+        },
+        tensor_dtypes={
+            "hidden_states": "bfloat16",
+            "input_ids": "int64",
+            "last_hidden_states": "bfloat16",
+        },
+        packed_loss_mask="2,3",
+        metadata={
+            "source": "test",
+            "vllm_pp_complete": True,
+            "vllm_pp_layer_manifest": [
+                {"layer_id": layer, "mooncake_key": f"key_layer{layer}", "role": role}
+                for layer, role in layers.items()
+            ],
+        },
     )
+    return sample, fragments
 
-    with pytest.raises(NotImplementedError, match="pipeline parallelism"):
+
+def _make_saving_actor(dataset, store, sample):
+    from torchspec.offline.saving_actor import OfflineSavingActor
+
+    actor = object.__new__(OfflineSavingActor.__ray_metadata__.modified_class)
+    actor.dataset = dataset
+    actor.store = store
+    actor.queues = {"train": Queue()}
+    actor.queues["train"].put(sample)
+    return actor
+
+
+def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path):
+    from torchspec.training.data_fetcher import MooncakeDataset
+
+    sample, fragments = _vllm_sample()
+    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True)
+    actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
+
+    assert actor.save_from_queue("train") == 1
+    assert sorted(actor.store.removed) == sorted(fragments)
+
+    record = OfflineDataset(tmp_path).load("train-1")
+    assert record["metadata"] == {"source": "test"}
+    assert record["packed_loss_mask"] == "2,3"
+
+    trainer = MooncakeDataset(Queue(), _FragmentStore(fragments), torch.device("cpu"))
+    streamed = trainer._load_from_mooncake(sample)
+    assert sorted(trainer.mooncake_store.removed) == sorted(fragments)
+    for name in ("input_ids", "hidden_states", "last_hidden_states"):
+        assert record[name].dtype == streamed[name].dtype
+        assert torch.equal(record[name], streamed[name]), name
+
+
+def test_saving_actor_removes_vllm_fragments_when_the_write_fails():
+    sample, fragments = _vllm_sample()
+    dataset = MagicMock()
+    dataset.append.side_effect = OSError("disk full")
+    actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
+
+    with pytest.raises(OSError, match="disk full"):
         actor.save_from_queue("train")
 
-    actor.store.get.assert_not_called()
-    actor.store.remove_eagle3_tensors.assert_not_called()
+    assert sorted(actor.store.removed) == sorted(fragments)
+
+
+def test_saving_actor_removes_vllm_fragments_when_a_read_fails():
+    sample, fragments = _vllm_sample()
+    store = _FragmentStore(fragments)
+    del store.fragments["key_layer31"]
+    actor = _make_saving_actor(MagicMock(), store, sample)
+
+    with pytest.raises(KeyError, match="key_layer31"):
+        actor.save_from_queue("train")
+
+    actor.dataset.append.assert_not_called()
+    assert sorted(store.removed) == sorted(fragments)
+
+
+@pytest.mark.parametrize("missing", ["commit", "hidden_layer", "last_layer", "all_layers"])
+def test_saving_actor_refuses_incomplete_vllm_manifest(missing):
+    sample, fragments = _vllm_sample()
+    manifest = sample.metadata["vllm_pp_layer_manifest"]
+    if missing == "commit":
+        sample.metadata["vllm_pp_complete"] = False
+    elif missing == "hidden_layer":
+        del manifest[0]
+    elif missing == "last_layer":
+        del manifest[-1]
+    else:
+        manifest.clear()
+    actor = _make_saving_actor(MagicMock(), _FragmentStore(fragments), sample)
+
+    with pytest.raises(RuntimeError, match="Incomplete vLLM PP|Invalid vLLM PP"):
+        actor.save_from_queue("train")
+
+    actor.dataset.append.assert_not_called()
+    assert actor.store.removed == [entry["mooncake_key"] for entry in manifest]
 
 
 def test_controller_sources_manifest_ids_without_retokenizing(tmp_path):
