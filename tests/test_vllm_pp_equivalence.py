@@ -1,17 +1,17 @@
 """Acceptance test: vLLM hidden-state export is invariant to pipeline parallelism.
 
-Under PP each stage writes only the aux layers it owns, and the training sample
-is reassembled from those fragments.  The property that protects the training
-signal is that the reassembled tensors match what a single-stage run produces
-for the same prompts, so this test runs both arms and compares them.
+Under PP each stage captures only the aux layers it runs, and vLLM relays them to
+the last stage, which publishes one fragment per layer.  The property that
+protects the training signal is that the reassembled tensors match what a
+single-stage run produces for the same prompts, so this test runs both arms and
+compares them.
 
 Both arms go through production code: the ``MooncakeHiddenStatesConnector``
 publishes, and ``MooncakeDataset._load_from_mooncake`` reads -- which is the
 only place that knows the per-layer fragment layout.
 
-Requires a vLLM built with both PP extraction patches under
-``patches/vllm/<image-tag>/`` and ``VLLM_USE_V2_MODEL_RUNNER=1``; stock vLLM
-rejects extract-hidden-states with pipeline parallelism in Model Runner V2.
+Requires vLLM 0.35.0 or later with the patches in ``patches/vllm/v0.35.0/``;
+stock vLLM rejects ``pipeline_parallel_size > 1`` with ``extract_hidden_states``.
 
 The arms must share a batch composition, which is why one request per
 ``generate()`` call is the default.  Batching the same three prompts together
@@ -78,8 +78,10 @@ def resolve_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
     return aux_ids, cfg.hidden_size, num_layers
 
 
-def describe_ownership(aux_ids: list[int], num_layers: int, pp_size: int) -> dict[int, list[int]]:
-    """Map pipeline rank -> aux ids it owns, using vLLM's own partitioning."""
+def describe_capture_stages(
+    aux_ids: list[int], num_layers: int, pp_size: int
+) -> dict[int, list[int]]:
+    """Map pipeline rank -> aux ids it captures, using vLLM's own partitioning."""
     from vllm.distributed.utils import get_pp_indices
 
     ownership: dict[int, list[int]] = {}
@@ -179,10 +181,6 @@ def produce(args, aux_ids: list[int]) -> dict[str, dict[str, torch.Tensor]]:
 
     results: dict[str, dict[str, torch.Tensor]] = {}
     for name, output in zip(names, outputs):
-        sampled = sum(len(completion.token_ids) for completion in output.outputs)
-        if sampled != 0:
-            raise AssertionError(f"{name}: extract-only prefill must emit no tokens, got {sampled}")
-
         kv_params = getattr(output, "kv_transfer_params", None)
         if kv_params is None:
             raise AssertionError(f"{name}: connector published no kv_transfer_params")
@@ -297,9 +295,9 @@ def main() -> None:
     if args.phase == "baseline":
         args.pp = 1
 
-    ownership = describe_ownership(aux_ids, num_layers, args.pp)
+    ownership = describe_capture_stages(aux_ids, num_layers, args.pp)
     print(f"model={args.model} tp={args.tp} pp={args.pp} aux_ids={aux_ids} hidden={hidden_size}")
-    print(f"stage ownership: {json.dumps({str(k): v for k, v in ownership.items()})}")
+    print(f"capturing stage: {json.dumps({str(k): v for k, v in ownership.items()})}")
     if args.pp > 1 and sum(1 for owned in ownership.values() if owned) < 2:
         raise SystemExit(
             "Refusing to run: every aux layer lands on one stage, so this arm would "

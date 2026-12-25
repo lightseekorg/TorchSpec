@@ -73,11 +73,11 @@ def test_save_kv_layer_is_noop_for_latest_vllm_lifecycle():
     connector.save_kv_layer("cache_only_layers.93", MagicMock(), MagicMock())
 
 
-def test_import_names_required_vllm_when_layout_api_is_missing(monkeypatch):
-    monkeypatch.setitem(sys.modules, "vllm.v1.kv_cache_layout", None)
+def test_import_names_required_vllm_when_cache_group_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm.v1.kv_cache_interface", SimpleNamespace())
     monkeypatch.delitem(sys.modules, MooncakeHiddenStatesConnector.__module__)
 
-    with pytest.raises(ImportError, match=r"requires vLLM >= 0\.29\.0"):
+    with pytest.raises(ImportError, match=r"requires vLLM >= 0\.35\.0"):
         importlib.import_module(MooncakeHiddenStatesConnector.__module__)
 
 
@@ -297,51 +297,113 @@ def test_build_connector_meta_includes_layer_manifest_for_tp():
     ]
 
 
-def test_get_finished_checks_errors_without_drain_before_pipeline_barrier(monkeypatch):
+def test_response_metadata_holds_plain_lists():
+    # vLLM 0.35.0 passes prompts as an array subclass its msgpack encoder rejects.
+    connector = _scheduler_connector()
+    prompt = array("i", [10, 20, 30])
+
+    connector.build_connector_meta(
+        SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(req_id="req", prompt_token_ids=prompt)])
+    )
+
+    input_ids = connector._req_metadata["req"]["input_ids_list"]
+    assert type(input_ids) is list
+    assert input_ids == [10, 20, 30]
+
+
+def _connector_with_pending(monkeypatch, pp_rank, pp_size=2):
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
-    connector._pp_size = 2
+    connector._pp_rank = pp_rank
+    connector._pp_size = pp_size
+    connector.num_hidden_states = 4
     connector._mooncake_store = MagicMock()
     pending = _PendingSave("req", torch.tensor([1]), [2])
     metadata = MooncakeConnectorMetadata(pending_saves=[pending])
     monkeypatch.setattr(connector, "has_connector_metadata", lambda: True)
     monkeypatch.setattr(connector, "_get_connector_metadata", lambda: metadata)
+    return connector
+
+
+def test_get_finished_checks_errors_without_drain(monkeypatch):
+    connector = _connector_with_pending(monkeypatch, pp_rank=1)
     events = []
     monkeypatch.setattr(connector, "_publish_pending_saves", lambda items: events.append("put"))
     connector._mooncake_store.check_async_errors.side_effect = lambda: events.append("check")
-    pp_group = MagicMock()
-    pp_group.barrier.side_effect = lambda: events.append("barrier")
-    monkeypatch.setattr("vllm.distributed.get_pp_group", lambda: pp_group)
 
     finished_sending, finished_receiving = connector.get_finished(set())
 
-    assert events == ["put", "check", "barrier"]
+    assert events == ["put", "check"]
     connector._mooncake_store.flush.assert_not_called()
     assert finished_sending == {"req"}
     assert finished_receiving is None
 
 
-def test_get_finished_reaches_barrier_then_propagates_put_failure(monkeypatch):
-    connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
-    connector._pp_size = 2
-    connector._mooncake_store = MagicMock()
-    pending = _PendingSave("req", torch.tensor([1]), [2])
-    metadata = MooncakeConnectorMetadata(pending_saves=[pending])
-    monkeypatch.setattr(connector, "has_connector_metadata", lambda: True)
-    monkeypatch.setattr(connector, "_get_connector_metadata", lambda: metadata)
+def test_get_finished_propagates_put_failure(monkeypatch):
+    connector = _connector_with_pending(monkeypatch, pp_rank=1)
     monkeypatch.setattr(
         connector,
         "_publish_pending_saves",
         MagicMock(side_effect=RuntimeError("put failed")),
     )
-    pp_group = MagicMock()
-    monkeypatch.setattr("vllm.distributed.get_pp_group", lambda: pp_group)
 
     with pytest.raises(RuntimeError, match="put failed"):
         connector.get_finished(set())
 
     connector._mooncake_store.check_async_errors.assert_not_called()
-    connector._mooncake_store.flush.assert_not_called()
-    pp_group.barrier.assert_called_once_with()
+
+
+def test_earlier_pp_stage_reports_without_publishing(monkeypatch):
+    connector = _connector_with_pending(monkeypatch, pp_rank=0)
+    connector._mooncake_store = None
+    connector._kv_cache = None
+
+    assert connector.get_finished(set()) == ({"req"}, None)
+
+
+@pytest.mark.parametrize("has_cache_layer", [False, True])
+def test_earlier_pp_stage_must_not_hold_the_cache(monkeypatch, has_cache_layer):
+    connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
+    connector._pp_rank = 0
+    connector._pp_size = 2
+    connector._vllm_config = MagicMock()
+    connector._kv_cache = None
+    module = "torchspec.inference.engine.mooncake_hidden_states_connector"
+    layers = {"cache_only_layers.0": MagicMock()} if has_cache_layer else {}
+    monkeypatch.setattr(f"{module}.get_layers_from_vllm_config", lambda *args: layers)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.models.extract_hidden_states",
+        SimpleNamespace(CacheOnlyAttentionLayer=object),
+    )
+
+    if has_cache_layer:
+        with pytest.raises(RuntimeError, match="0.35.0"):
+            connector.register_kv_caches({})
+    else:
+        connector.register_kv_caches({})
+        assert connector._kv_cache is None
+
+
+def test_cache_group_is_found_on_a_stage_without_the_cache_layer(monkeypatch):
+    class HiddenStateCacheSpec:
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.kv_cache_interface",
+        SimpleNamespace(HiddenStateCacheSpec=HiddenStateCacheSpec),
+    )
+    # vLLM keeps a group's specs in distinct_specs when a stage holds none of its layers.
+    groups = [
+        SimpleNamespace(kv_cache_specs={"layers.0": object()}, distinct_specs=(object(),)),
+        SimpleNamespace(kv_cache_specs={}, distinct_specs=(HiddenStateCacheSpec(),), block_size=8),
+    ]
+    config = SimpleNamespace(kv_cache_groups=groups)
+
+    group_id = MooncakeHiddenStatesConnector._find_cache_layer_group_id(config)
+
+    assert group_id == 1
+    assert MooncakeHiddenStatesConnector._get_cache_block_size(None, config, group_id) == 8
 
 
 def _cache_in_layout(layout: str) -> torch.Tensor:
@@ -398,17 +460,14 @@ def test_unfinished_prefill_releases_blocks_without_publishing(monkeypatch, stat
     monkeypatch.setattr(connector, "_get_connector_metadata", lambda: connector_meta)
     publish = MagicMock()
     monkeypatch.setattr(connector, "_publish_pending_saves", publish)
-    pp_group = MagicMock()
-    monkeypatch.setattr("vllm.distributed.get_pp_group", lambda: pp_group)
 
     finished_sending, _ = connector.get_finished(set())
 
     assert finished_sending == {"req", "ok"}
     assert [pending.req_id for pending in publish.call_args.args[0]] == ["ok"]
-    pp_group.barrier.assert_called_once_with()
 
 
-def test_only_aborted_requests_still_reach_pipeline_barrier(monkeypatch):
+def test_only_aborted_requests_are_reported_without_publishing(monkeypatch):
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._pp_size = 2
     connector._mooncake_store = MagicMock()
@@ -418,10 +477,7 @@ def test_only_aborted_requests_still_reach_pipeline_barrier(monkeypatch):
     monkeypatch.setattr(connector, "_get_connector_metadata", lambda: metadata)
     publish = MagicMock()
     monkeypatch.setattr(connector, "_publish_pending_saves", publish)
-    pp_group = MagicMock()
-    monkeypatch.setattr("vllm.distributed.get_pp_group", lambda: pp_group)
 
     assert connector.get_finished(set()) == ({"req"}, None)
 
     publish.assert_not_called()
-    pp_group.barrier.assert_called_once_with()

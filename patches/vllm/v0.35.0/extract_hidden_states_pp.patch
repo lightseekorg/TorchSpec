@@ -1,0 +1,29 @@
+Accept pipeline_parallel_size > 1 with extract_hidden_states.
+
+v0.35.0 relays the captured layers to the last stage, but validates the
+extraction drafter against the target's pipeline size and rejects it.
+--- a/vllm/v1/worker/gpu/spec_decode/extract_hidden_states_config.py
++++ b/vllm/v1/worker/gpu/spec_decode/extract_hidden_states_config.py
+@@ -22,6 +22,8 @@
+ 
+     @classmethod
+     def configure(cls, spec: "SpeculativeConfig") -> None:
++        from vllm.config.speculative import SpeculativeConfig
++
+         # ExtractHiddenStatesModel is instantiated manually in load_model()
+         # We just need to store the target model config for KV cache shape info
+         spec.model = "extract_hidden_states"
+@@ -43,7 +45,12 @@
+             spec.draft_model_config.hf_config, **hf_config
+         )
+         spec.update_arch_()
+-        spec.draft_parallel_config = spec.target_parallel_config
++        # Hidden states are cached on the last PP stage only, so the drafter
++        # itself is not pipeline parallel.
++        target_parallel_config = spec.target_parallel_config
++        spec.draft_parallel_config = SpeculativeConfig.create_draft_parallel_config(
++            target_parallel_config, target_parallel_config.tensor_parallel_size
++        )
+ 
+     @property
+     def uses_aux_hidden_states(self) -> bool:

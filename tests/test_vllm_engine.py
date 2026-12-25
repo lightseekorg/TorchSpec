@@ -92,13 +92,13 @@ class TestSanitizeMooncakeKey:
 @pytest.mark.parametrize(
     ("pp_rank", "expected_positions"),
     [
-        (0, [0]),
-        (1, [1]),
+        (0, []),
+        (1, []),
         (2, []),
-        (3, [2, 3]),
+        (3, [0, 1, 2, 3]),
     ],
 )
-def test_connector_assigns_each_layer_to_one_pp_rank(monkeypatch, pp_rank, expected_positions):
+def test_last_pp_stage_publishes_every_layer(monkeypatch, pp_rank, expected_positions):
     try:
         from torchspec.inference.engine.mooncake_hidden_states_connector import (
             MooncakeHiddenStatesConnector,
@@ -480,31 +480,19 @@ class TestConnectorFailClosed:
             connector._check_layer_layout()
 
 
-class TestPerStageCaptureGate:
-    """vllm_pp_size > 1 needs a target that emits aux states on every stage."""
-
-    @staticmethod
-    def _check(pp_size, architectures):
+class TestMaxModelLen:
+    @pytest.mark.parametrize(
+        ("max_seq_length", "context_limit", "expected"),
+        [(16384, 40960, 16385), (16384, None, 16385), (40960, 40960, 40960)],
+    )
+    def test_leaves_room_for_the_generated_token(self, max_seq_length, context_limit, expected):
         from torchspec.inference.engine.vllm_engine import VllmEngine
 
-        return VllmEngine._check_per_stage_capture_support(pp_size, architectures)
+        engine = VllmEngine.__new__(VllmEngine)
+        engine.rank = 0
+        engine._context_limit = context_limit
 
-    def test_pp1_accepts_any_architecture(self):
-        self._check(1, ["LlamaForCausalLM"])
-        self._check(1, None)
-
-    def test_supported_architecture_passes(self):
-        self._check(2, ["Qwen3ForCausalLM"])
-        self._check(2, ["Qwen3_5ForConditionalGeneration"])
-        self._check(4, ["KimiK3ForConditionalGeneration"])
-
-    def test_unsupported_architecture_is_rejected(self):
-        with pytest.raises(ValueError, match="LlamaForCausalLM"):
-            self._check(2, ["LlamaForCausalLM"])
-
-    def test_missing_architectures_is_rejected(self):
-        with pytest.raises(ValueError, match="declares no architectures"):
-            self._check(2, None)
+        assert engine._max_model_len(max_seq_length) == expected
 
 
 class TestVllmParallelSizes:
@@ -540,6 +528,8 @@ class TestAuxLayerIdResolution:
         monkeypatch,
         num_hidden_layers: int,
         aux_layers: list[int] | None = None,
+        pp_size: int = 1,
+        attn_res_block_size: int | None = None,
     ) -> list[int]:
         """Drive ``VllmEngine.init()`` with heavy deps stubbed and return
         the resolved ``aux_hidden_state_layer_ids``."""
@@ -557,7 +547,7 @@ class TestAuxLayerIdResolution:
         args.target_model_path = "mock-model"
         args.aux_hidden_states_layers = aux_layers
         args.trust_remote_code = True
-        args.vllm_pp_size = 1
+        args.vllm_pp_size = pp_size
         args.vllm_nnodes = 1
         args.vllm_mem_fraction_static = None
 
@@ -565,7 +555,7 @@ class TestAuxLayerIdResolution:
         engine.args = args
         engine.rank = 0
         engine.base_gpu_id = None
-        engine.num_gpus_per_engine = 1
+        engine.num_gpus_per_engine = pp_size
         engine.node_rank = 0
         engine._engine = None
         engine._mooncake_config = None
@@ -574,7 +564,9 @@ class TestAuxLayerIdResolution:
 
         # SimpleNamespace lacks `text_config`, so the production
         # `getattr(_cfg, "text_config", _cfg)` falls through to _cfg itself.
-        stub_cfg = SimpleNamespace(num_hidden_layers=num_hidden_layers)
+        stub_cfg = SimpleNamespace(
+            num_hidden_layers=num_hidden_layers, attn_res_block_size=attn_res_block_size
+        )
         monkeypatch.setattr(
             transformers.AutoConfig,
             "from_pretrained",
@@ -626,6 +618,41 @@ class TestAuxLayerIdResolution:
         """Sanity: a mid-layer post-layer id N maps to vllm capture index N+1."""
         result = self._run_init(monkeypatch, num_hidden_layers=36, aux_layers=[10])
         assert result == [11, 36]
+
+
+class TestAttnResStageBoundary:
+    """Kimi K3 cannot capture the last layer of a non-final pipeline stage."""
+
+    @staticmethod
+    def _init(monkeypatch, stage_sizes, aux_layers, attn_res_block_size=12):
+        def get_pp_indices(num_layers, rank, pp_size):
+            assert (num_layers, pp_size) == (sum(stage_sizes), len(stage_sizes))
+            return sum(stage_sizes[:rank]), sum(stage_sizes[: rank + 1])
+
+        utils = types.ModuleType("vllm.distributed.utils")
+        utils.get_pp_indices = get_pp_indices
+        monkeypatch.setitem(sys.modules, "vllm.distributed.utils", utils)
+        return TestAuxLayerIdResolution._run_init(
+            monkeypatch,
+            num_hidden_layers=sum(stage_sizes),
+            aux_layers=aux_layers,
+            pp_size=len(stage_sizes),
+            attn_res_block_size=attn_res_block_size,
+        )
+
+    def test_capturing_a_stage_end_fails_before_the_engine_starts(self, monkeypatch):
+        with pytest.raises(ValueError, match=r"Cannot capture layers \[45\].*PARTITION"):
+            self._init(monkeypatch, [23, 23, 24, 23], [1, 45, 89])
+
+    def test_moving_the_boundary_allows_the_capture(self, monkeypatch):
+        assert self._init(monkeypatch, [23, 24, 23, 23], [1, 45, 89]) == [2, 46, 90, 93]
+
+    def test_the_models_last_layer_is_allowed(self, monkeypatch):
+        assert self._init(monkeypatch, [47, 46], [92]) == [93]
+
+    def test_other_models_may_capture_a_stage_end(self, monkeypatch):
+        result = self._init(monkeypatch, [18, 18], [17], attn_res_block_size=None)
+        assert result == [18, 36]
 
 
 # =============================================================================

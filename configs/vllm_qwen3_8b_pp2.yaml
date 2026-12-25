@@ -5,9 +5,7 @@
 #   - 2 GPUs for training (DP/FSDP: model sharded across 2 GPUs)
 #   - Total: 4 GPUs
 #
-# Requires a vLLM built from patches/vllm/<image-tag>/, because every pipeline
-# stage has to return the aux hidden states it owns; released vLLM captures on
-# the last stage only. See docker/vllm/<image-tag>/Dockerfile.
+# Requires the patched vLLM image from docker/vllm/v0.35.0/Dockerfile.
 #
 # Usage:
 #   python -m torchspec.train_entry --config configs/vllm_qwen3_8b_pp2.yaml

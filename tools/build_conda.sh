@@ -116,9 +116,9 @@ if [ "$BACKEND" = "vllm" ] || [ "$BACKEND" = "both" ]; then
     echo "=========================================="
 
     if [ "$MODE" = "1" ]; then
-        "${ENV_RUN_CMD[@]}" uv pip install "vllm>=0.29.0,<0.35.0"
+        "${ENV_RUN_CMD[@]}" uv pip install "vllm>=0.35.0,<0.36.0"
     elif [ "$MODE" = "current" ]; then
-        pip install "vllm>=0.29.0,<0.35.0"
+        pip install "vllm>=0.35.0,<0.36.0"
     fi
 fi
 
@@ -248,11 +248,11 @@ else
         echo "  pip install -e \"${SGLANG_FOLDER_NAME}/python[all]\""
         echo "  pip install -e \".[dev]\""
     elif [ "$BACKEND" = "vllm" ]; then
-        echo "  pip install 'vllm>=0.29.0,<0.35.0'"
+        echo "  pip install 'vllm>=0.35.0,<0.36.0'"
         echo "  pip install -e \".[dev,vllm]\""
     elif [ "$BACKEND" = "both" ]; then
         echo "  pip install -e \"${SGLANG_FOLDER_NAME}/python[all]\""
-        echo "  pip install 'vllm>=0.29.0,<0.35.0'"
+        echo "  pip install 'vllm>=0.35.0,<0.36.0'"
         echo "  pip install -e \".[dev,vllm]\""
     elif [ "$BACKEND" = "tokenspeed" ]; then
         echo "  git clone https://github.com/lightseekorg/tokenspeed.git _tokenspeed"

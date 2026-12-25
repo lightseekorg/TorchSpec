@@ -1,0 +1,100 @@
+Relay Qwen3-Next/Qwen3.5/Qwen3.8 auxiliary hidden states across pipeline stages.
+
+vLLM 0.35.0 relays captured layers to the last pipeline stage only for models
+that declare supports_aux_hidden_states_over_pp and add their local captures to
+the tensors they send on. These models do neither. In sequence-parallel mode the
+captures are also gathered to full-token tensors before they are sent.
+
+Upstream candidate: vllm-project/vllm#61180 (open) covers the same relay but
+not the sequence-parallel gather. Drop this patch once a release includes both.
+
+--- a/vllm/models/qwen3_5/nvidia/model.py
++++ b/vllm/models/qwen3_5/nvidia/model.py
+@@ -485,6 +485,8 @@
+ 
+ 
+ class Qwen3_5Model(nn.Module, EagleModelMixin):
++    supports_aux_hidden_states_over_pp = True
++
+     # Qwen3.5 ships the GDN in_proj checkpoints separately (qwen3-next
+     # pre-fuses them); fuse them on top of the qwen3-next QKV/gate_up mapping.
+     hf_to_vllm_mapper = Qwen3NextModel.hf_to_vllm_mapper | WeightsMapper(
+@@ -623,11 +625,20 @@
+         if not get_pp_group().is_last_rank:
+             if self.use_sequence_parallel:
+                 # PP transport expects full-token tensors replicated across TP ranks.
+-                packed = torch.cat([hidden_states, residual], dim=-1)
++                hidden_size = hidden_states.shape[-1]
++                packed = torch.cat(
++                    [hidden_states, residual, *aux_hidden_states], dim=-1
++                )
+                 packed = tensor_model_parallel_all_gather(packed, 0)[:full_num_tokens]
+-                hidden_states, residual = packed.chunk(2, dim=-1)
++                hidden_states, residual, *aux_hidden_states = packed.split(
++                    hidden_size, dim=-1
++                )
+             return IntermediateTensors(
+-                {"hidden_states": hidden_states, "residual": residual}
++                {
++                    "hidden_states": hidden_states,
++                    "residual": residual,
++                    **self.pack_local_aux_hidden_states(aux_hidden_states),
++                }
+             )
+         if self.mlp_output_is_partial:
+             # The last layer's MLP/MoE output is an un-reduced TP partial;
+@@ -729,7 +740,7 @@
+         return self.model.embed_input_ids(input_ids)
+ 
+     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+-        self.model.aux_hidden_state_layers = layers
++        self.model._set_aux_hidden_state_layers(layers)
+ 
+     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+         num_layers = len(self.model.layers)
+--- a/vllm/model_executor/models/qwen3_5.py
++++ b/vllm/model_executor/models/qwen3_5.py
+@@ -371,7 +371,7 @@
+         return self.model.embed_input_ids(input_ids)
+ 
+     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+-        self.model.aux_hidden_state_layers = layers
++        self.model._set_aux_hidden_state_layers(layers)
+ 
+     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+         num_layers = len(self.model.layers)
+--- a/vllm/model_executor/models/qwen3_next.py
++++ b/vllm/model_executor/models/qwen3_next.py
+@@ -657,6 +657,8 @@
+ 
+ @support_torch_compile
+ class Qwen3NextModel(nn.Module, EagleModelMixin):
++    supports_aux_hidden_states_over_pp = True
++
+     hf_to_vllm_mapper = WeightsMapper(
+         orig_to_new_stacked={
+             # weight_name: (param_name, shard_id)
+@@ -765,11 +767,20 @@
+         if not get_pp_group().is_last_rank:
+             if self.use_sequence_parallel:
+                 # PP transport expects full-token tensors replicated across TP ranks.
+-                packed = torch.cat([hidden_states, residual], dim=-1)
++                hidden_size = hidden_states.shape[-1]
++                packed = torch.cat(
++                    [hidden_states, residual, *aux_hidden_states], dim=-1
++                )
+                 packed = tensor_model_parallel_all_gather(packed, 0)[:full_num_tokens]
+-                hidden_states, residual = packed.chunk(2, dim=-1)
++                hidden_states, residual, *aux_hidden_states = packed.split(
++                    hidden_size, dim=-1
++                )
+             return IntermediateTensors(
+-                {"hidden_states": hidden_states, "residual": residual}
++                {
++                    "hidden_states": hidden_states,
++                    "residual": residual,
++                    **self.pack_local_aux_hidden_states(aux_hidden_states),
++                }
+             )
+         hidden_states, _ = self.norm(hidden_states, residual)
+         if self.use_sequence_parallel:

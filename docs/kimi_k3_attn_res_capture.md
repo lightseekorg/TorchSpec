@@ -240,15 +240,16 @@ on the same multiples of 8 that make good block-aligned cuts.
 
 | | |
 |---|---|
-| model changes | `patches/vllm/nightly-7794b1e08.../vllm_k3.patch` |
-| tests | `patches/vllm/nightly-7794b1e08.../tests/vllm_k3_tests.patch` (not in `series`) |
+| model changes | upstream in vLLM 0.35.0, enabled by `VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=1`; the original patch is in Git history at `aa81e9b`, `patches/vllm/nightly-7794b1e08.../vllm_k3.patch` |
+| tests | Git history at `aa81e9b`, `patches/vllm/nightly-7794b1e08.../tests/vllm_k3_tests.patch` |
 | equivalence harness | `.tmp/attnres-pp/verify_boundary_tap.py` |
 | purity check | `.tmp/attnres-pp/verify_tap_is_pure_read.py` |
 | dispatch probe | `.tmp/attnres-pp/verify_native_vs_triton.py` |
 
-The nightly-7794b1e08 image predates the `KVCacheLayout` API that the Mooncake
-connector now requires, so the connector refuses to load there. The patch has not
-been ported to a supported vLLM.
+vLLM 0.35.0 captures the AttnRes stream itself. It cannot capture the last layer
+of a non-final pipeline stage, because the layer that scores it is on the next
+stage. TorchSpec and vLLM both refuse to start in that case; move the boundary
+with `VLLM_PP_LAYER_PARTITION`.
 
 Neither fix went upstream. Bug 2 would have made a clean standalone vLLM PR, and
 bug 1 belongs in #50487, which currently ships the fallback this replaces along

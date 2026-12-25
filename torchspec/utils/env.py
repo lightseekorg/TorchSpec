@@ -23,13 +23,14 @@ _TORCHSPEC_ENV_KEYS = [
     "TP_SOCKET_IFNAME",
     "CUTE_DSL_CACHE_DIR",
     "TORCHSPEC_FLASH_ATTN_OPT_LEVEL",
-    "VLLM_USE_V2_MODEL_RUNNER",
+    "VLLM_KIMI_K3_AUX_ATTN_RES_STREAM",
+    "VLLM_PP_LAYER_PARTITION",
 ]
 
 _TORCHSPEC_DEFAULT_ENV_VARS = {
-    # TorchSpec's vLLM hidden-state extraction path requires Model Runner V2.
-    # An explicit process environment value still takes precedence below.
-    "VLLM_USE_V2_MODEL_RUNNER": "1",
+    # Kimi K3 drafters train on the AttnRes stream; vLLM captures the plain
+    # residual by default. An explicit environment value takes precedence below.
+    "VLLM_KIMI_K3_AUX_ATTN_RES_STREAM": "1",
 }
 
 # Prevent Ray from overriding VISIBLE_DEVICES so actors manage GPU assignment themselves.

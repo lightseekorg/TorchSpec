@@ -3,24 +3,17 @@
 # patching. Select one with BACKEND plus the matching *_VERSION:
 #
 #   BACKEND=sglang just build
-#   BACKEND=vllm VLLM_VERSION=v0.29.0 just build
+#   BACKEND=vllm just build
 #
 # Since every backend builds to the same IMAGE_REPO:version tag, use
 # ARG_TAG_POSTFIX to keep two backends' images apart in one registry.
 #
-# Pipeline-parallel hidden-state export needs the patched nightly rather than a
-# released vLLM, because every pipeline stage has to return the aux hidden
-# states it owns and released vLLM captures on the last stage only:
-#
-#   BACKEND=vllm VLLM_VERSION=nightly-e9d1398d9edfd90fcc1cf783805240e3effec013 \
-#       ARG_TAG_POSTFIX=-vllm-pp just build
-#
-# That Dockerfile applies patches/vllm/<version>/series in order rather than
+# The vLLM Dockerfile applies patches/vllm/<version>/series in order rather than
 # globbing, so a patched image is reproducible from this repo alone; see the
-# series file for what each patch is for and which ones are upstream candidates.
+# series file for what each patch is for and which targets need it.
 BACKEND := env("BACKEND", "sglang")
 SGLANG_VERSION := env("SGLANG_VERSION", "v0.5.14")
-VLLM_VERSION := env("VLLM_VERSION", "v0.29.0")
+VLLM_VERSION := env("VLLM_VERSION", "v0.35.0")
 TRTLLM_VERSION := env("TRTLLM_VERSION", "v1.3.0rc18")
 IMAGE_REPO := env("IMAGE_REPO", "ghcr.io/torchspec-project/torchspec")
 IMAGE_TAG := env("IMAGE_TAG", "")
