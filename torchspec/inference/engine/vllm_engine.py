@@ -398,7 +398,7 @@ class VllmEngine(InferenceEngine, RayActor):
         if isinstance(limit, int) and max_seq_length >= limit:
             logger.warning(
                 f"max_seq_length={max_seq_length} reaches the target's context limit "
-                f"({limit}); vLLM will reject prompts of {max_seq_length} tokens or more"
+                f"({limit}); stock vLLM will reject prompts of {max_seq_length} tokens or more"
             )
             return max_seq_length
         return max_seq_length + 1
