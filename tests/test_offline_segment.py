@@ -162,6 +162,15 @@ def test_checksums_are_off_unless_requested(tmp_path):
         _create(tmp_path / "new-pt", storage="pt", checksum=True)
 
 
+def test_an_invalid_overwrite_keeps_the_existing_dataset(tmp_path):
+    _write(tmp_path, range(2))
+
+    with pytest.raises(ValueError, match="requires"):
+        _create(tmp_path, storage="pt", checksum=True, overwrite=True)
+
+    _assert_samples(tmp_path, range(2))
+
+
 def test_read_into_returns_views_of_the_callers_buffer(tmp_path):
     _write(tmp_path, range(2))
     dataset = OfflineDataset(tmp_path)

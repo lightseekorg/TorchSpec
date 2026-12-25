@@ -40,15 +40,16 @@ class OfflineDataset:
         checksum: bool = False,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
+        # Before the overwrite, so an invalid configuration does not delete the old dataset.
+        if create and checksum and storage != "segment":
+            raise ValueError(
+                "inference.offline.checksum requires inference.offline.storage_backend=segment"
+            )
         if overwrite and self.root.exists():
             shutil.rmtree(self.root)
 
         metadata_path = self.root / "dataset.json"
         if create and not metadata_path.exists():
-            if checksum and storage != "segment":
-                raise ValueError(
-                    "inference.offline.checksum requires inference.offline.storage_backend=segment"
-                )
             self.root.mkdir(parents=True, exist_ok=True)
             metadata = {
                 "version": _SCHEMA_VERSIONS[storage],
