@@ -12,15 +12,20 @@ from typing import Any
 
 import torch
 
+from torchspec.offline.segment_store import SegmentStore, segment_layout
+
 OFFLINE_SCHEMA_VERSION = 1
+# Readers that predate the segment backend reject this version instead of finding no samples.
+_SCHEMA_VERSIONS = {"pt": OFFLINE_SCHEMA_VERSION, "segment": 2}
 _TENSOR_NAMES = ("input_ids", "hidden_states", "target", "last_hidden_states")
 
 
 class OfflineDataset:
     """Read and append replay records.
 
-    The format intentionally has only three parts: ``dataset.json``, one
-    ``manifest.jsonl``, and self-describing ``samples/*.pt`` files.
+    ``dataset.json`` records which storage backend holds the samples. ``pt`` keeps one
+    ``manifest.jsonl`` and self-describing ``samples/*.pt`` files. ``segment`` packs
+    checksummed samples into larger files; see :mod:`torchspec.offline.segment_store`.
     """
 
     def __init__(
@@ -30,6 +35,7 @@ class OfflineDataset:
         create: bool = False,
         last_hidden_states_prenorm: bool | None = None,
         overwrite: bool = False,
+        storage: str = "pt",
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         if overwrite and self.root.exists():
@@ -38,24 +44,27 @@ class OfflineDataset:
         metadata_path = self.root / "dataset.json"
         if create and not metadata_path.exists():
             self.root.mkdir(parents=True, exist_ok=True)
-            metadata_path.write_text(
-                json.dumps(
-                    {
-                        "version": OFFLINE_SCHEMA_VERSION,
-                        "last_hidden_states_prenorm": last_hidden_states_prenorm,
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            metadata = {
+                "version": _SCHEMA_VERSIONS[storage],
+                "last_hidden_states_prenorm": last_hidden_states_prenorm,
+            }
+            if storage == "segment":
+                metadata.update(storage=storage, segment=segment_layout())
+            metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         if not metadata_path.is_file():
             raise FileNotFoundError(f"Offline dataset not found: {metadata_path}")
 
         self.metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        if self.metadata.get("version") != OFFLINE_SCHEMA_VERSION:
+        self.storage = self.metadata.get("storage", "pt")
+        if self.metadata.get("version") != _SCHEMA_VERSIONS.get(self.storage):
             raise ValueError(
                 f"Unsupported offline dataset version {self.metadata.get('version')!r}"
+            )
+        if create and storage != self.storage:
+            raise ValueError(
+                f"Offline dataset {self.root} uses the {self.storage!r} storage backend, not "
+                f"{storage!r}. Set inference.offline.storage_backend={self.storage} to add to it, "
+                "or replace it with --overwrite."
             )
         if (
             create
@@ -66,6 +75,12 @@ class OfflineDataset:
 
         self._rows: dict[str, list[dict[str, str]]] = {"train": [], "eval": []}
         self._by_id: dict[str, dict[str, str]] = {}
+        self._segments: SegmentStore | None = None
+        if self.storage == "segment":
+            self._segments = SegmentStore(self.root, self.metadata["segment"])
+            for row in self._segments.entries:
+                self._add_row(row)
+            return
         manifest = self.root / "manifest.jsonl"
         if manifest.exists():
             with manifest.open(encoding="utf-8") as stream:
@@ -91,6 +106,10 @@ class OfflineDataset:
                     self._rows[split].append(item)
                     self._by_id[data_id] = item
 
+    def _add_row(self, row: dict[str, Any]) -> None:
+        self._rows[row["split"]].append(row)
+        self._by_id[row["data_id"]] = row
+
     def rows(self, split: str) -> list[dict[str, str]]:
         return list(self._rows[split])
 
@@ -102,6 +121,8 @@ class OfflineDataset:
 
     def load(self, row_or_id: dict[str, str] | str) -> dict[str, Any]:
         row = self._by_id[str(row_or_id)] if isinstance(row_or_id, str) else row_or_id
+        if self._segments is not None:
+            return self._segments.load(row)
         path = self.root / row["file"]
         record = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         if not isinstance(record, dict):
@@ -139,6 +160,17 @@ class OfflineDataset:
         if not {"input_ids", "hidden_states"}.issubset(saved):
             raise ValueError(f"Offline sample {data_id!r} has missing tensors")
 
+        if self._segments is not None:
+            row = self._segments.append(
+                split,
+                data_id=data_id,
+                tensors=saved,
+                packed_loss_mask=packed_loss_mask,
+                metadata=dict(metadata or {}),
+            )
+            self._add_row(row)
+            return True
+
         relative = Path("samples") / f"{hashlib.sha1(data_id.encode()).hexdigest()}.pt"
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,9 +199,17 @@ class OfflineDataset:
             stream.write(json.dumps(row) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        self._rows[split].append(row)
-        self._by_id[data_id] = row
+        self._add_row(row)
         return True
+
+    def flush(self) -> None:
+        """Make every appended sample durable; ``pt`` storage has nothing to flush."""
+        if self._segments is not None:
+            self._segments.commit()
+
+    def close(self) -> None:
+        if self._segments is not None:
+            self._segments.close()
 
 
 def configure_offline_args(dataset: OfflineDataset, args) -> None:

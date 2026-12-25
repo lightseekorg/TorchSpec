@@ -80,5 +80,11 @@ class OfflineSavingActor:
     def counts(self) -> dict[str, int]:
         return {split: self.dataset.count(split) for split in ("train", "eval")}
 
+    def flush(self) -> None:
+        self.dataset.flush()
+
     def close(self) -> None:
-        self.store.close()
+        try:
+            self.dataset.close()
+        finally:
+            self.store.close()

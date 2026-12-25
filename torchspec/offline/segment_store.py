@@ -1,0 +1,259 @@
+"""Segment storage backend: many checksummed samples per file, committed through a journal.
+
+A record becomes part of the dataset when a journal frame naming it is on disk, and that frame
+is written only after the record itself has been synced. A capture killed at any point therefore
+reopens to its last commit.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from torchspec.offline.segment_format import (
+    CHECKSUM,
+    SegmentFormatError,
+    align_up,
+    decode_record,
+    encode_frame,
+    encode_record,
+    scan_journal,
+)
+from torchspec.utils.logging import logger
+
+SEGMENT_FORMAT_VERSION = 1
+JOURNAL_FILE = "journal.log"
+SEGMENTS_DIR = "segments"
+_SEGMENT_NAME = re.compile(r"seg-(\d{6,})\.dat")
+
+# A commit costs a sync of the data and one of the journal, so samples share it. The limits
+# also bound what a killed capture has to infer again.
+COMMIT_RECORDS = 16
+COMMIT_BYTES = 1 << 30
+
+
+def segment_layout() -> dict[str, Any]:
+    """Layout recorded in ``dataset.json`` when a dataset is created."""
+    return {
+        "format": SEGMENT_FORMAT_VERSION,
+        "alignment": 4096,
+        "segment_bytes": 1 << 30,
+        "checksum": CHECKSUM,
+    }
+
+
+def _write_all(fd: int, chunk: Any, offset: int) -> None:
+    view = memoryview(chunk)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        view = view[written:]
+        offset += written
+
+
+def _sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class SegmentStore:
+    """Committed records of one dataset, plus the single writer that may add to them."""
+
+    def __init__(self, root: Path, layout: dict[str, Any]) -> None:
+        if layout.get("format") != SEGMENT_FORMAT_VERSION or layout.get("checksum") != CHECKSUM:
+            raise ValueError(f"Unsupported segment layout {layout!r}")
+        self.alignment = int(layout["alignment"])
+        self.segment_bytes = int(layout["segment_bytes"])
+        self.root = root
+        self.segments_dir = root / SEGMENTS_DIR
+        self.journal_path = root / JOURNAL_FILE
+
+        data = self.journal_path.read_bytes() if self.journal_path.exists() else b""
+        try:
+            commits, self._journal_end = scan_journal(data)
+        except SegmentFormatError as exc:
+            raise SegmentFormatError(f"{self.journal_path}: {exc}") from exc
+        self._journal_size = len(data)
+        self._next_seq = len(commits)
+        self.entries = [entry for commit in commits for entry in commit]
+        if self._journal_end < len(data):
+            logger.warning(
+                "%s ends in an unfinished commit; using the %d samples committed before it",
+                self.journal_path,
+                len(self.entries),
+            )
+        self._check_segments()
+
+        self._journal_fd: int | None = None  # open only while writing
+        self._segment_fd: int | None = None
+        self._segment_name = ""
+        self._segment_end = 0
+        self._pending: list[dict[str, Any]] = []
+        self._pending_bytes = 0
+        self._failed = False
+
+    def _check_segments(self) -> None:
+        """Catch missing or truncated segment files on open instead of mid-training."""
+        ends: dict[str, int] = {}
+        for entry in self.entries:
+            name = entry["segment"]
+            if _SEGMENT_NAME.fullmatch(name) is None:
+                raise SegmentFormatError(f"Invalid segment name {name!r} in {self.journal_path}")
+            ends[name] = max(ends.get(name, 0), entry["offset"] + entry["length"])
+        for name, end in ends.items():
+            path = self.segments_dir / name
+            if not path.is_file():
+                raise FileNotFoundError(f"Offline segment not found: {path}")
+            if path.stat().st_size < end:
+                raise SegmentFormatError(f"Offline segment is truncated: {path}")
+
+    def _open_writer(self) -> None:
+        if self._failed:
+            raise RuntimeError(f"An earlier write to {self.root} failed; reopen it to continue")
+        if self._journal_fd is not None:
+            return
+        self.segments_dir.mkdir(exist_ok=True)
+        fd = os.open(self.journal_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"Another process is writing to {self.root}") from exc
+            except OSError as exc:
+                # Some network filesystems have no locks; write without one there.
+                if exc.errno not in (errno.ENOLCK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+                    raise
+            if os.fstat(fd).st_size != self._journal_size:
+                raise RuntimeError(f"{self.root} changed after it was opened; reopen it")
+            os.ftruncate(fd, self._journal_end)
+            os.fsync(fd)
+            _sync_dir(self.root)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._journal_fd = fd
+        self._journal_size = self._journal_end
+
+    def _start_segment(self) -> None:
+        # A resumed capture also starts a new file, so committed segments are never modified.
+        numbers = [
+            int(match[1])
+            for name in os.listdir(self.segments_dir)
+            if (match := _SEGMENT_NAME.fullmatch(name))
+        ]
+        name = f"seg-{max(numbers, default=-1) + 1:06d}.dat"
+        if self._segment_fd is not None:
+            os.fsync(self._segment_fd)
+            os.close(self._segment_fd)
+            self._segment_fd = None
+        self._segment_fd = os.open(
+            self.segments_dir / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+        )
+        _sync_dir(self.segments_dir)
+        self._segment_name = name
+        self._segment_end = 0
+
+    def append(
+        self,
+        split: str,
+        *,
+        data_id: str,
+        tensors: dict[str, torch.Tensor],
+        packed_loss_mask: str | None,
+        metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Write one record and return its entry; it is durable after the next commit."""
+        self._open_writer()
+        record = encode_record(
+            data_id=data_id,
+            split=split,
+            tensors=tensors,
+            packed_loss_mask=packed_loss_mask,
+            metadata=metadata,
+            alignment=self.alignment,
+        )
+        extent = align_up(record.length, self.alignment)
+        try:
+            # A record larger than a segment gets a file of its own.
+            if self._segment_fd is None or (
+                self._segment_end and self._segment_end + extent > self.segment_bytes
+            ):
+                self._start_segment()
+            offset = self._segment_end
+            for chunk in record.chunks:
+                _write_all(self._segment_fd, chunk, self._segment_end)
+                self._segment_end += len(chunk)
+            entry = {
+                "split": split,
+                "data_id": data_id,
+                "segment": self._segment_name,
+                "offset": offset,
+                "length": record.length,
+                "checksum": record.checksum,
+                "seq_len": int(tensors["input_ids"].numel()),
+            }
+            self._pending.append(entry)
+            self._pending_bytes += extent
+        except BaseException:
+            self._failed = True
+            raise
+        if len(self._pending) >= COMMIT_RECORDS or self._pending_bytes >= COMMIT_BYTES:
+            self.commit()
+        return entry
+
+    def commit(self) -> None:
+        """Make every appended record durable."""
+        if not self._pending:
+            return
+        self._open_writer()
+        frame = encode_frame(self._next_seq, self._pending)
+        try:
+            os.fsync(self._segment_fd)
+            _write_all(self._journal_fd, frame, self._journal_end)
+            os.fsync(self._journal_fd)
+        except BaseException:
+            self._failed = True
+            raise
+        self._journal_end += len(frame)
+        self._journal_size = self._journal_end
+        self._next_seq += 1
+        self.entries += self._pending
+        self._pending = []
+        self._pending_bytes = 0
+
+    def load(self, entry: dict[str, Any]) -> dict[str, Any]:
+        path = self.segments_dir / entry["segment"]
+        buffer = bytearray(entry["length"])
+        try:
+            with path.open("rb") as stream:
+                stream.seek(entry["offset"])
+                size = stream.readinto(buffer)
+            if size != len(buffer):
+                raise SegmentFormatError("segment file is truncated")
+            record = decode_record(buffer, expected_checksum=entry["checksum"])
+            if (record.pop("split"), record["data_id"]) != (entry["split"], entry["data_id"]):
+                raise SegmentFormatError("record belongs to another sample")
+        except (OSError, SegmentFormatError) as exc:
+            raise SegmentFormatError(
+                f"Offline sample {entry['data_id']!r} at {path}+{entry['offset']}: {exc}"
+            ) from exc
+        return record
+
+    def close(self) -> None:
+        """Commit what is pending, unless a write failed, and release the files."""
+        try:
+            if not self._failed:
+                self.commit()
+        finally:
+            for fd in (self._segment_fd, self._journal_fd):
+                if fd is not None:
+                    os.close(fd)
+            self._segment_fd = self._journal_fd = None

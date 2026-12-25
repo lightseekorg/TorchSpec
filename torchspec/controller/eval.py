@@ -220,7 +220,7 @@ def _eval_source_fingerprint(data_source: str, *, offline: bool) -> list | None:
         root = Path(expanded)
         if offline:
             entries = []
-            for name in ("dataset.json", "manifest.jsonl"):
+            for name in ("dataset.json", "manifest.jsonl", "journal.log"):
                 file_path = root / name
                 if file_path.is_file():
                     st = file_path.stat()

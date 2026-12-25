@@ -156,6 +156,8 @@ class OfflineTrainingConfig:
 
     data_path: Optional[str] = None
     num_engines: int = 1
+    # Format torchspec.offline.generate writes: "pt" or "segment". Training detects it.
+    storage_backend: str = "pt"
 
 
 @dataclass

@@ -53,6 +53,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 
 import ray
 from ray.util.queue import Queue
@@ -325,6 +326,27 @@ class AsyncTrainingController:
         logger.info(f"Controller loaded eval dataset: {count} samples")
         return count
 
+    def skip_saved(self, saved_ids: dict[str, set[str]]) -> tuple[int, int]:
+        """Drop samples an earlier capture saved; return the remaining train and eval sizes."""
+        self._stored_dataset = [
+            sample
+            for sample in self._stored_dataset
+            if str(sample["data_id"]) not in saved_ids["train"]
+        ]
+        self._stored_eval_dataset = [
+            sample
+            for sample in self._stored_eval_dataset
+            if self._eval_data_id(sample["data_id"]) not in saved_ids["eval"]
+        ]
+        sizes = len(self._stored_dataset), len(self._stored_eval_dataset)
+        logger.info("Samples left to capture: %d train, %d eval", *sizes)
+        return sizes
+
+    def _eval_data_id(self, raw_id: Any) -> str:
+        if getattr(self.args, "inference_engine_type", None) == "offline":
+            return str(raw_id)
+        return f"eval_{raw_id}"
+
     def get_dataset_size(self) -> int:
         if self._stored_dataset is None:
             raise RuntimeError(
@@ -586,12 +608,7 @@ class AsyncTrainingController:
         eval_entries: list[InferenceInput] = []
         for sample in dataset:
             if isinstance(sample, dict):
-                raw_id = sample.get("data_id") or self._generate_data_id()
-                data_id = (
-                    str(raw_id)
-                    if getattr(self.args, "inference_engine_type", None) == "offline"
-                    else f"eval_{raw_id}"
-                )
+                data_id = self._eval_data_id(sample.get("data_id") or self._generate_data_id())
                 self._eval_data_ids.add(data_id)
                 entry = InferenceInput(
                     data_id=data_id,

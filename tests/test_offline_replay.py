@@ -41,9 +41,11 @@ def _tensors(seq_len=4):
     }
 
 
-def _write_dataset(tmp_path):
+def _write_dataset(tmp_path, storage="pt"):
     args = _args(tmp_path)
-    writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+    writer = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
+    )
     writer.append(
         "train",
         data_id="train-1",
@@ -160,8 +162,10 @@ def _make_replay_engine(tmp_path, args):
     return engine
 
 
-def test_replay_engine_returns_live_engine_contract(tmp_path):
-    args, _writer = _write_dataset(tmp_path)
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_replay_engine_returns_live_engine_contract(tmp_path, storage):
+    args, writer = _write_dataset(tmp_path, storage)
+    writer.close()
     engine = _make_replay_engine(tmp_path, args)
 
     outputs = engine.generate(data_id=["train-1"])
@@ -323,6 +327,35 @@ def test_controller_preserves_data_id_in_train_queue(tmp_path):
 
     sample = controller.train_queues[0].put.call_args.args[0]
     assert sample.data_id == "source-id"
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, storage):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, storage)
+    writer.close()
+    args.offline_storage_backend = storage
+    controller = MagicMock()
+    controller.load_dataset.remote.return_value = 1
+    controller.load_eval_dataset.remote.return_value = 1
+    controller.skip_saved.remote.return_value = (0, 0)
+    names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
+    names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
+    names += ("AsyncTrainingController", "create_placement_groups")
+    with patch.multiple(generate, **{name: MagicMock() for name in names}):
+        generate.ray.get = lambda value: value
+        generate.AsyncTrainingController.options.return_value.remote.return_value = controller
+        generate.create_placement_groups.side_effect = RuntimeError("inference started")
+        if storage == "pt":
+            with pytest.raises(RuntimeError, match="inference started"):
+                generate.materialize(args, str(tmp_path))
+            controller.skip_saved.remote.assert_not_called()
+        else:
+            assert generate.materialize(args, str(tmp_path)) == {"train": 1, "eval": 1}
+            controller.skip_saved.remote.assert_called_once_with(
+                {"train": {"train-1"}, "eval": {"eval-1"}}
+            )
 
 
 def test_factory_creates_cpu_replay_actors(tmp_path):
