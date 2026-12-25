@@ -4,10 +4,10 @@ Record, stored as one aligned extent of a segment file::
 
     [header, 64 B][descriptor JSON, padded to 64 B][tensor data][padding to the extent alignment]
 
-The header holds the descriptor and data lengths, a checksum, and a crc32 of itself. The
-descriptor names the sample and gives each tensor's dtype, shape and position. The checksum is
-a crc32 of the descriptor and, only if the dataset asks for it, of the tensor data: hashing
-every tensor byte slows down both capture and replay.
+The header holds the descriptor and data lengths, the checksums, and a crc32 of itself. The
+descriptor names the sample and gives each tensor's dtype, shape and position. Its own crc32 is
+checked on every load. The record checksum also covers the tensor data, but only if the dataset
+asks for it: hashing every tensor byte slows down both capture and replay.
 
 Journal frame, appended to the journal once per commit::
 
@@ -30,7 +30,8 @@ import torch
 
 RECORD_MAGIC = b"TSSEGREC"
 RECORD_VERSION = 1
-# magic, version, checksum id, descriptor length, data length, checksum, reserved, header crc32
+# magic, version, checksum id, descriptor length, data length, record checksum,
+# descriptor crc32, header crc32
 RECORD_HEADER = struct.Struct(">8sHHIQ32sII")
 # What protects the tensor data, as named in ``dataset.json`` and stored in the record header.
 CHECKSUM_IDS = {"crc32": 1, "none": 2}
@@ -109,14 +110,21 @@ def encode_record(
     except TypeError as exc:
         raise ValueError(f"Metadata of sample {data_id!r} is not JSON-serializable: {exc}") from exc
 
-    crc = zlib.crc32(descriptor)
+    descriptor_crc = crc = zlib.crc32(descriptor)
     if checksum == "crc32":
         for chunk in data:
             crc = zlib.crc32(chunk, crc)
     digest = crc.to_bytes(4, "big")
     checksum_id = CHECKSUM_IDS[checksum]
     header = RECORD_HEADER.pack(
-        RECORD_MAGIC, RECORD_VERSION, checksum_id, len(descriptor), data_len, digest, 0, 0
+        RECORD_MAGIC,
+        RECORD_VERSION,
+        checksum_id,
+        len(descriptor),
+        data_len,
+        digest,
+        descriptor_crc,
+        0,
     )[:-4]
     header += zlib.crc32(header).to_bytes(4, "big")
     padded_descriptor = descriptor.ljust(align_up(len(descriptor), _TENSOR_ALIGN), b"\0")
@@ -135,7 +143,7 @@ def decode_record(
     view = memoryview(buffer.numpy())
     if len(view) < RECORD_HEADER.size:
         raise SegmentFormatError("record is shorter than its header")
-    magic, version, checksum_id, desc_len, data_len, checksum, _, header_crc = (
+    magic, version, checksum_id, desc_len, data_len, checksum, descriptor_crc, header_crc = (
         RECORD_HEADER.unpack_from(view)
     )
     if magic != RECORD_MAGIC or zlib.crc32(view[: RECORD_HEADER.size - 4]) != header_crc:
@@ -150,27 +158,22 @@ def decode_record(
     descriptor = view[RECORD_HEADER.size : RECORD_HEADER.size + desc_len]
     if checksum[:4].hex() != expected_checksum:
         raise SegmentFormatError("record checksum differs from the journal")
-    covers_data = checksum_id == CHECKSUM_IDS["crc32"]
-    if verify_data and not covers_data:
-        raise SegmentFormatError("record has no checksum of its tensor data")
-    if verify_data or not covers_data:
-        crc = zlib.crc32(descriptor)
-        if covers_data:
-            crc = zlib.crc32(view[data_start:], crc)
-        if crc.to_bytes(4, "big") != checksum[:4]:
+    crc = zlib.crc32(descriptor)
+    if crc != descriptor_crc:
+        raise SegmentFormatError("record descriptor is damaged")
+    if verify_data:
+        if checksum_id != CHECKSUM_IDS["crc32"]:
+            raise SegmentFormatError("record has no checksum of its tensor data")
+        if zlib.crc32(view[data_start:], crc).to_bytes(4, "big") != checksum[:4]:
             raise SegmentFormatError("record checksum mismatch")
 
-    try:
-        info = json.loads(bytes(descriptor))
-        record: dict[str, Any] = {}
-        for spec in info.pop("tensors"):
-            start = data_start + spec["offset"]
-            data = buffer[start : start + spec["nbytes"]]
-            record[spec["name"]] = data.view(getattr(torch, spec["dtype"])).reshape(spec["shape"])
-        return {**record, **info}
-    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-        # Only reachable when the checksum covers the tensor data and was not verified.
-        raise SegmentFormatError(f"record descriptor is damaged: {exc}") from exc
+    info = json.loads(bytes(descriptor))
+    record: dict[str, Any] = {}
+    for spec in info.pop("tensors"):
+        start = data_start + spec["offset"]
+        data = buffer[start : start + spec["nbytes"]]
+        record[spec["name"]] = data.view(getattr(torch, spec["dtype"])).reshape(spec["shape"])
+    return {**record, **info}
 
 
 def encode_frame(seq: int, entries: list[dict[str, Any]]) -> bytes:

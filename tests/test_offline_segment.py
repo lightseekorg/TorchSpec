@@ -124,6 +124,7 @@ def test_pt_is_the_default_and_its_layout_is_unchanged(tmp_path):
         (False, False, "descriptor", True),
         # Tensor bytes are hashed only on request, for speed.
         (False, False, "tensors", False),
+        (True, False, "descriptor", True),
         (True, False, "tensors", False),
     ],
 )
@@ -134,7 +135,7 @@ def test_load_detects_a_damaged_record(tmp_path, written, verified, region, dete
     writer.close()
     dataset = OfflineDataset(tmp_path, checksum=verified)
     row = dataset.rows("train")[1]
-    position = {"header": 57, "descriptor": 70, "tensors": row["length"] - 1}[region]
+    position = {"header": 34, "descriptor": 70, "tensors": row["length"] - 1}[region]
     _flip(tmp_path / "segments" / row["segment"], row["offset"] + position)
 
     if detected:
@@ -144,18 +145,6 @@ def test_load_detects_a_damaged_record(tmp_path, written, verified, region, dete
         dataset.load(row)
     dataset.load("train-0")
     dataset.load("train-2")
-
-
-def test_unverified_descriptor_damage_is_reported_as_damage(tmp_path):
-    writer = _create(tmp_path, checksum=True)
-    _append(writer, 0)
-    writer.close()
-    dataset = OfflineDataset(tmp_path)
-    (row,) = dataset.rows("train")
-    _flip(tmp_path / "segments" / row["segment"], row["offset"] + 64)  # the opening brace
-
-    with pytest.raises(SegmentFormatError, match="descriptor is damaged"):
-        dataset.load(row)
 
 
 def test_checksums_are_off_unless_requested(tmp_path):
