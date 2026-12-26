@@ -56,6 +56,25 @@ class DFlash2Model(DFlashModel):
             logits = torch.tanh(logits / softcap) * softcap
         return logits
 
+    def _drafted_token_ids(
+        self,
+        draft_hidden: torch.Tensor,
+        logits: torch.Tensor,
+        target_ids: torch.Tensor,
+        greedy_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """The selector's pick per slot, as serving drafts it."""
+        # Inside an accepted prefix serving's predecessor is the label, so teacher
+        # forcing the predecessor reproduces its lattice walk exactly.
+        batch, num_blocks, block_size = target_ids.shape
+        hidden = draft_hidden.reshape(batch, num_blocks, block_size, -1)[..., 1:, :]
+        unary_logits = logits.reshape(batch, num_blocks, block_size, -1)[..., 1:, :]
+        scores, candidate_ids = self.draft_model.candidate_selector.score_candidates(
+            hidden, unary_logits, target_ids[..., :-1]
+        )
+        picked = candidate_ids.gather(-1, scores.argmax(dim=-1, keepdim=True)).squeeze(-1)
+        return torch.cat([greedy_ids[..., :1], picked], dim=-1)
+
     def _extra_training_loss(
         self,
         draft_hidden: torch.Tensor,

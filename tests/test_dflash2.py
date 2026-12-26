@@ -594,6 +594,27 @@ class TestCandidateSelector(unittest.TestCase):
         self.assertTrue(torch.equal(candidate_ids, public_candidate_ids))
         self.assertTrue(torch.allclose(scores, torch.stack(realized_rows, dim=1), atol=1e-6))
 
+    def test_accept_counts_follow_the_selector_pick_not_the_unary_argmax(self):
+        from types import SimpleNamespace
+
+        selector = CandidateSelector(hidden_size=2, vocab_size=4, rank=1, top_k=2)
+        with torch.no_grad():
+            selector.hidden_projection.weight.copy_(torch.tensor([[1.0, 0.0]]))
+            selector.predecessor_codebook.copy_(torch.tensor([[1.0], [0.0], [0.0], [0.0]]))
+            selector.successor_codebook.copy_(torch.tensor([[0.0], [0.0], [1.0], [0.0]]))
+        model = SimpleNamespace(draft_model=SimpleNamespace(candidate_selector=selector))
+        # One block: anchor token 0, then a draft slot whose unary argmax is token 1
+        # (0.9) but whose selector score favours token 2 (0.8 + 1.0 bilinear).
+        logits = torch.tensor([[[0.5, 0.0, 0.0, 0.0], [0.0, 0.9, 0.8, 0.0]]])
+        hidden = torch.tensor([[[0.0, 0.0], [1.0, 0.0]]])
+        target_ids = torch.tensor([[[0, 2]]])
+        greedy = logits.argmax(dim=-1).view(1, 1, 2)
+        self.assertEqual(greedy[0, 0, 1].item(), 1)
+
+        drafted = DFlash2Model._drafted_token_ids(model, hidden, logits, target_ids, greedy)
+
+        self.assertEqual(drafted.tolist(), [[[0, 2]]])
+
     def test_training_candidates_replace_the_weakest_candidate_with_gold(self):
         selector = CandidateSelector(hidden_size=2, vocab_size=4, rank=2, top_k=2)
         hidden = torch.ones(1, 1, 2)

@@ -12,7 +12,7 @@ from torchspec.controller import loop
 from torchspec.training import checkpoint
 
 
-def _write_checkpoint(root, iteration, score=None):
+def _write_checkpoint(root, iteration, score=None, accept_len=None):
     checkpoint = root / f"iter_{iteration:07d}"
     dcp.save(
         {"weight": torch.tensor([iteration])}, checkpoint_id=checkpoint / "model", no_dist=True
@@ -20,6 +20,8 @@ def _write_checkpoint(root, iteration, score=None):
     metadata = {"iteration": iteration}
     if score is not None:
         metadata["eval/simulated_acc_len"] = score
+    if accept_len is not None:
+        metadata["eval/accept_len"] = accept_len
     (checkpoint / "meta.json").write_text(json.dumps(metadata))
 
 
@@ -52,6 +54,84 @@ def test_checkpoint_rotation_reselects_best_retained_checkpoint(tmp_path):
     _write_checkpoint(tmp_path, 4)
     eval_utils.update_checkpoint_eval_meta(str(tmp_path), 3, {"eval/simulated_acc_len": 0.6}, score)
     assert best_tracker.read_text() == "4"
+
+
+def test_checkpoint_rotation_ranks_by_accept_len_when_scored(tmp_path):
+    # The independence product can rank checkpoints the other way round.
+    _write_checkpoint(tmp_path, 1, 0.9, accept_len=3.0)
+    _write_checkpoint(tmp_path, 2, 0.5, accept_len=3.4)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("2")
+
+    score = loop._cleanup_old_checkpoints(str(tmp_path), 2)
+
+    assert (tmp_path / "best_checkpointed_iteration.txt").read_text() == "2"
+    assert score == 3.4
+
+
+def test_checkpoint_rotation_ignores_scores_from_the_old_key(tmp_path):
+    # A run resumed across the upgrade: iter 1 predates accept_len.
+    _write_checkpoint(tmp_path, 1, 5.0)
+    _write_checkpoint(tmp_path, 2, 0.4, accept_len=2.0)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("2")
+
+    score = loop._cleanup_old_checkpoints(str(tmp_path), 2)
+
+    assert (tmp_path / "best_checkpointed_iteration.txt").read_text() == "2"
+    assert score == 2.0
+
+
+def test_eval_meta_restarts_best_tracking_when_the_ranking_key_changes(tmp_path):
+    _write_checkpoint(tmp_path, 1, 5.0)
+    (tmp_path / "best_checkpointed_iteration.txt").write_text("1")
+    (tmp_path / "best_meta.json").write_text((tmp_path / "iter_0000001" / "meta.json").read_text())
+    _write_checkpoint(tmp_path, 2)
+
+    eval_metrics = {"eval/simulated_acc_len": 0.4, "eval/accept_len": 2.0}
+    best = eval_utils.update_checkpoint_eval_meta(str(tmp_path), 1, eval_metrics, 5.0)
+
+    assert best == 2.0
+    assert (tmp_path / "best_checkpointed_iteration.txt").read_text() == "2"
+    saved = json.loads((tmp_path / "iter_0000002" / "meta.json").read_text())
+    assert saved["eval/accept_len"] == 2.0
+    assert saved["eval/simulated_acc_len"] == 0.4
+
+
+def test_eval_meta_keeps_accept_len_best_when_an_eval_lacks_it(tmp_path):
+    # max_checkpoints=0 never rotates, so update_checkpoint_eval_meta alone decides.
+    for iteration in (1, 2, 3):
+        _write_checkpoint(tmp_path, iteration)
+    best = eval_utils.update_checkpoint_eval_meta(
+        str(tmp_path), 0, {"eval/accept_len": 3.5, "eval/simulated_acc_len": 2.0}, -float("inf")
+    )
+    best = eval_utils.update_checkpoint_eval_meta(
+        str(tmp_path), 1, {"eval/simulated_acc_len": 0.5}, best
+    )
+    best = eval_utils.update_checkpoint_eval_meta(
+        str(tmp_path), 2, {"eval/accept_len": 2.0, "eval/simulated_acc_len": 1.0}, best
+    )
+
+    assert best == 3.5
+    assert (tmp_path / "best_checkpointed_iteration.txt").read_text() == "1"
+
+
+def test_eval_meta_keeps_best_when_the_key_is_unchanged(tmp_path):
+    _write_checkpoint(tmp_path, 1, accept_len=3.0)
+    (tmp_path / "best_checkpointed_iteration.txt").write_text("1")
+    (tmp_path / "best_meta.json").write_text((tmp_path / "iter_0000001" / "meta.json").read_text())
+    _write_checkpoint(tmp_path, 2)
+
+    best = eval_utils.update_checkpoint_eval_meta(str(tmp_path), 1, {"eval/accept_len": 2.5}, 3.0)
+
+    assert best == 3.0
+    assert (tmp_path / "best_checkpointed_iteration.txt").read_text() == "1"
+
+
+def test_best_score_key_skips_non_finite_and_non_numeric_values():
+    assert eval_utils._best_score_key({"eval/accept_len": float("nan")}) is None
+    assert eval_utils._best_score_key({"eval/accept_len": True}) is None
+    metadata = {"eval/accept_len": float("inf"), "eval/simulated_acc_len": 0.7}
+    assert eval_utils._best_score_key(metadata) == "eval/simulated_acc_len"
+    assert eval_utils._best_score_key(None) is None
 
 
 def test_checkpoint_rotation_clears_best_when_no_retained_checkpoint_has_a_score(tmp_path):

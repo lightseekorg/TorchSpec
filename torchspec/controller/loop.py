@@ -412,7 +412,11 @@ def training_loop(
             postfix = {
                 "loss": f"{metrics.get('train/avg_loss', 0):.3f}",
                 "acc": f"{metrics.get('train/avg_acc', 0):.3f}",
-                "acc_len": f"{metrics.get('train/simulated_acc_len', 0):.2f}",
+                "acc_len": (
+                    f"{metrics['train/accept_len']:.2f}"
+                    if "train/accept_len" in metrics
+                    else f"{metrics.get('train/simulated_acc_len', 0):.2f}"
+                ),
                 "thru": f"{status['inference_speed']:.1f}",
             }
             if enable_perf:

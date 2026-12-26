@@ -439,6 +439,33 @@ class DFlashTrainer(Trainer):
         avg_loss = ((pred_loss_pp * weighted_counts).sum() / safe_weighted_count).item()
         return avg_loss, avg_acc
 
+    def _accept_metrics(self, all_step_metrics: list[dict], prefix: str) -> dict:
+        """Pool the models' ``accept_counts`` into ``accept_len`` and per-slot accept rates.
+
+        ``accept_len`` is 1 + the expected number of accepted draft tokens, the
+        accept length a greedy verifier reports; the 1 is the target's own token.
+        Counts are summed over micro-batches and ranks before dividing, and the
+        result is exact, unlike ``simulated_acc_len``, which multiplies each slot's
+        accuracy over all blocks and so assumes slots fail independently.
+        """
+        pairs = [m["accept_counts"] for m in all_step_metrics if "accept_counts" in m]
+        if not pairs:
+            return {}
+        packed = torch.stack(
+            [torch.stack((p.detach().float(), r.detach().float())) for p, r in pairs]
+        ).sum(dim=0)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+        passed, reached = packed[:, self._anchor_slot_offset :]
+        # A slot no block reached ends the run: no evidence carries it further.
+        rates = torch.where(reached > 0, passed / reached.clamp(min=1.0), torch.zeros_like(passed))
+        accept_len = 1.0 + torch.cumprod(rates, dim=0).sum()
+        values = torch.cat([accept_len.reshape(1), rates]).tolist()
+        metrics = {f"{prefix}accept_len": values[0]}
+        for i, rate in enumerate(values[1:]):
+            metrics[f"{prefix}accept_rate_{i}"] = rate
+        return metrics
+
     def _reduce_loss_components(self, all_step_metrics: list[dict], prefix: str) -> dict:
         """Reduce extra loss components into ``{prefix}{key}`` token-pooled means.
 
@@ -542,11 +569,14 @@ class DFlashTrainer(Trainer):
             metrics[f"eval/acc_{i}"] = pred_acc_pp[i].item()
 
         metrics.update(self._reduce_loss_components(all_step_metrics, "eval/"))
+        metrics.update(self._accept_metrics(all_step_metrics, "eval/"))
 
         if dist.get_rank() == 0:
+            accept_len = metrics.get("eval/accept_len")
             logger.info(
                 f"eval: loss={weighted_avg_loss:.4f}, acc={avg_acc:.4f}, "
                 f"sim_acc_len={simulated_acc_len:.2f}"
+                + (f", accept_len={accept_len:.3f}" if accept_len is not None else "")
             )
 
         return metrics
@@ -627,8 +657,9 @@ class DFlashTrainer(Trainer):
         pred_acc_pp = avg_acc_pp[self._anchor_slot_offset :]
         pred_count_pp = count_pp[self._anchor_slot_offset :]
 
-        # Simulated accepted length: acc_0 + acc_0*acc_1 + ... + prod(acc_0..acc_{B-2})
-        # Models the expected number of consecutively accepted draft tokens.
+        # acc_0 + acc_0*acc_1 + ...: treats slots as failing independently, so it
+        # underestimates the accepted run when failures cluster. Kept for continuity;
+        # accept_len is the exact figure.
         cumulative = 1.0
         simulated_acc_len = 0.0
         for i in range(pred_acc_pp.shape[0]):
@@ -656,6 +687,7 @@ class DFlashTrainer(Trainer):
             metrics[f"train/acc_{i}"] = pred_acc_pp[i].item()
 
         metrics.update(self._reduce_loss_components(all_step_metrics, "train/"))
+        metrics.update(self._accept_metrics(all_step_metrics, "train/"))
 
         # Sub-timing breakdown (forward vs backward)
         fwd_ms = sum(
