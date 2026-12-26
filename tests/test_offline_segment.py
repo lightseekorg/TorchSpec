@@ -681,6 +681,26 @@ def test_a_capture_holds_the_lock_before_its_first_sample(tmp_path):
     _create(tmp_path, overwrite=True).close()
 
 
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_a_second_new_capture_keeps_the_settings_of_the_first(tmp_path, monkeypatch, storage):
+    """Both start on an empty directory, and the first one creates the dataset in between."""
+    real_mkdir = Path.mkdir
+    first = []
+
+    def mkdir(path, *args, **kwargs):
+        real_mkdir(path, *args, **kwargs)
+        if not first:
+            first.append(None)
+            first[0] = _create(tmp_path, storage=storage)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    with pytest.raises(ValueError, match="different hidden-state representation"):
+        OfflineDataset(tmp_path, create=True, storage=storage, last_hidden_states_prenorm=True)
+
+    assert json.loads((tmp_path / "dataset.json").read_text()) == first[0].metadata
+    first[0].close()
+
+
 def test_storage_backend_must_match_an_existing_dataset(tmp_path):
     _write(tmp_path, range(1))
 

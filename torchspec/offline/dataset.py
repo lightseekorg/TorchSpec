@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -56,7 +57,9 @@ class OfflineDataset:
             }
             if storage == "segment":
                 metadata.update(storage=storage, segment=segment_layout(checksum=checksum))
-            metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+            # Another capture may have created the file since the check; its settings win.
+            with contextlib.suppress(FileExistsError), metadata_path.open("x") as stream:
+                stream.write(json.dumps(metadata, indent=2) + "\n")
         if not metadata_path.is_file():
             raise FileNotFoundError(f"Offline dataset not found: {metadata_path}")
 
