@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import argparse
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -330,6 +331,8 @@ def _validate_training_numeric_config(config: DictConfig) -> None:
             f"<=0 propagates into global_batch_size/lr_total_steps and crashes post-init "
             f"(ZeroDivisionError or bare total_steps assert)"
         )
+    if not math.isfinite(config.training.learning_rate):
+        raise ValueError(f"learning_rate must be finite (got {config.training.learning_rate})")
     if config.training.learning_rate <= 0:
         raise ValueError(
             f"learning_rate must be > 0 (got {config.training.learning_rate}); "

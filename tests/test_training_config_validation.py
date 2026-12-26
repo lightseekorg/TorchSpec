@@ -109,6 +109,13 @@ def test_load_config_rejects_zero_learning_rate():
         load_config(base_config=base)
 
 
+@pytest.mark.parametrize("rate", [".nan", ".inf", "-.inf"])
+def test_load_config_rejects_nonfinite_learning_rate(rate):
+    """AdamW rejects NaN late but can apply an infinite learning rate."""
+    with pytest.raises(ValueError, match="learning_rate"):
+        load_config(cli_args=[f"training.learning_rate={rate}"])
+
+
 def test_load_config_rejects_negative_learning_rate():
     """Negative learning rates hit a late scheduler assert; reject at load."""
     base = _resolved_training_config(learning_rate=-1e-4)
