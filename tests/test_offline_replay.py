@@ -675,25 +675,32 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     for engine in engines:
         used = engine.init.remote.call_args.kwargs["mooncake_config"]
         # Half of the setting, plus room for the sample the other engine has in progress.
-        assert used.global_segment_size == 4.25 * 1024**3
+        assert used.global_segment_size == 4.28125 * 1024**3
     assert config.global_segment_size == 8 * 1024**3
 
 
 @pytest.mark.parametrize("engines", [1, 2, 3, 8])
 @pytest.mark.parametrize("samples_per_engine", [1, 4])
-@pytest.mark.parametrize("total", [30, 34, 39])
+@pytest.mark.parametrize("total", [3000, 3400, 3900, 4125, 4500])
+@pytest.mark.parametrize("reserves_rounded_size", [True, False])
 def test_memory_enough_for_one_replay_engine_is_enough_for_several(
-    engines, samples_per_engine, total
+    engines, samples_per_engine, total, reserves_rounded_size
 ):
     """Whole samples must fit, since none can span two segments."""
-    sample_size = 10
+    sample_size = 1000
+    # Mooncake needs a free region of the rounded size, and may reserve all of it.
+    rounded_size = 1125
+    reserved = rounded_size if reserves_rounded_size else sample_size
+
+    def fits(segment):
+        return (segment - rounded_size) // reserved + 1
+
     config = SimpleNamespace(global_segment_size=total)
 
     segment = _replay_segment_size(config, engines, samples_per_engine, sample_size)
 
-    fits_with_one = total // sample_size
     waiting = (engines - 1) * samples_per_engine
-    assert engines * (segment // sample_size) >= fits_with_one + waiting
+    assert engines * fits(segment) >= fits(total) + waiting
 
 
 @pytest.mark.parametrize("storage", ["pt", "segment"])

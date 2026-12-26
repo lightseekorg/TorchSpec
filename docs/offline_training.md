@@ -52,8 +52,8 @@ Mooncake. Set `inference.offline.num_engines` to change the number.
   RDMA, the device in `mooncake.device_name`. If a CPU-only head node lacks these, start
   training from another node.
 - **They share `mooncake.global_segment_size`.** Each worker after the first adds
-  `inference.inference_batch_size` × `training.max_concurrent_batches` × twice the largest
-  saved sample to the total, for the samples it has in progress. With many workers or
+  `inference.inference_batch_size` × `training.max_concurrent_batches` × 2.25 times the
+  largest saved sample to the total, for the samples it has in progress. With many workers or
   large batches this can exceed the setting itself.
 - **Each worker also allocates its own buffers:** `mooncake.local_buffer_size`, and
   `mooncake.async_put_pool_size` staging buffers of `mooncake.host_buffer_size`. Check that

@@ -117,8 +117,9 @@ def _replay_segment_size(
     """Split the configured Mooncake memory between replay engines."""
     # Samples wait in Mooncake for earlier ones from another engine. Without room for them, a
     # setting that is enough for one engine could fill up before a training batch is complete.
-    # Twice their size, because each segment can end in a gap too small for another sample.
-    waiting = (num_engines - 1) * samples_per_engine * 2 * sample_size
+    # Twice their size, because each segment can end in a gap too small for another sample. An
+    # eighth more, because Mooncake rounds sizes up to steps of at most that much.
+    waiting = (num_engines - 1) * samples_per_engine * 2.25 * sample_size
     return math.ceil((mooncake_config.global_segment_size + waiting) / num_engines)
 
 
