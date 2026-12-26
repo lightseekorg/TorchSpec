@@ -338,6 +338,9 @@ def _validate_training_numeric_config(config: DictConfig) -> None:
             f"learning_rate must be > 0 (got {config.training.learning_rate}); "
             f"0 yields silent flat loss (untrained checkpoint), <0 hits a late assert"
         )
+    weight_decay = config.training.weight_decay
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError(f"weight_decay must be finite and >= 0 (got {weight_decay})")
     # NaN slips past <= 0 and corrupts finite gradients during clipping.
     if not (config.training.max_grad_norm > 0):
         raise ValueError(

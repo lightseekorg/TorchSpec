@@ -123,6 +123,13 @@ def test_load_config_rejects_negative_learning_rate():
         load_config(base_config=base)
 
 
+@pytest.mark.parametrize("decay", ["-0.01", ".nan", ".inf", "-.inf"])
+def test_load_config_rejects_invalid_weight_decay(decay):
+    """AdamW can apply infinite weight decay even when the gradient norm is finite."""
+    with pytest.raises(ValueError, match="weight_decay"):
+        load_config(cli_args=[f"training.weight_decay={decay}"])
+
+
 def test_load_config_rejects_zero_max_grad_norm():
     """max_grad_norm=0 zeroes all grads via clip_grad_norm_ (silent flat loss);
     reject at load."""
