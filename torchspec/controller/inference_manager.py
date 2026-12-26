@@ -41,6 +41,7 @@ Backpressure:
 import asyncio
 import itertools
 import time
+import traceback
 from collections import deque
 from typing import Any
 
@@ -504,27 +505,17 @@ class AsyncInferenceManager:
                 (engine, self._prepare_engine_inputs([entries[i] for i in positions]))
                 for engine, positions in groups
             ]
+            t0 = time.time()
+            # One shard can fail after another has put its samples in Mooncake. Those must still
+            # reach the trainers, which delete them.
+            results = await asyncio.gather(
+                *(self._generate(*call) for call in calls), return_exceptions=True
+            )
+            finished_at = time.time()
             try:
-                if self._enable_perf_metrics:
-                    t0 = time.time()
-                results = await asyncio.gather(*(self._generate(*call) for call in calls))
-                if self._enable_perf_metrics:
-                    now = time.time()
-                    self._batch_times.append((len(entries), now - t0, now))
-                outputs: list = [None] * len(entries)
-                for (_, positions), result in zip(groups, results, strict=True):
-                    if len(result) != len(positions):
-                        logger.error(
-                            f"Engine returned {len(result)} results for "
-                            f"{len(positions)} entries (expected equal)"
-                        )
-                        err = ValueError(
-                            f"output count mismatch: {len(result)} vs {len(positions)}"
-                        )
-                        return [(entry, err) for entry in entries]
-                    for position, output in zip(positions, result, strict=True):
-                        outputs[position] = output
-                return list(zip(entries, outputs, strict=True))
+                for result in results:
+                    if isinstance(result, (RayActorError, SegmentFormatError)):
+                        raise result
             except RayActorError as e:
                 logger.critical(f"Engine actor died, terminating inference manager: {e}")
                 self._running = False
@@ -536,11 +527,26 @@ class AsyncInferenceManager:
                 self._running = False
                 await self.controller.set_inference_error.remote(str(e))
                 raise
-            except Exception as e:
-                import traceback
 
-                logger.error(f"Engine dispatch failed: {e}\n{traceback.format_exc()}")
-                return [(entry, e) for entry in entries]
+            outputs: list = [None] * len(entries)
+            for (_, positions), result in zip(groups, results, strict=True):
+                if isinstance(result, BaseException):
+                    trace = "".join(traceback.format_exception(result))
+                    logger.error(f"Engine dispatch failed: {result}\n{trace}")
+                elif len(result) != len(positions):
+                    logger.error(
+                        f"Engine returned {len(result)} results for "
+                        f"{len(positions)} entries (expected equal)"
+                    )
+                    result = ValueError(f"output count mismatch: {len(result)} vs {len(positions)}")
+                if isinstance(result, BaseException):
+                    result = [result] * len(positions)
+                for position, output in zip(positions, result, strict=True):
+                    outputs[position] = output
+            succeeded = sum(not isinstance(output, BaseException) for output in outputs)
+            if self._enable_perf_metrics and succeeded:
+                self._batch_times.append((succeeded, finished_at - t0, finished_at))
+            return list(zip(entries, outputs, strict=True))
 
     # -- Result processing ---------------------------------------------------
 

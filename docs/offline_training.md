@@ -156,13 +156,17 @@ on the local disk of one node, at the same path on every node:
 |---|---|---|
 | `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
 | `shard.json` | Every node with a shard | The shard's name and digest |
-| `shards.json` | The node that starts training | All shards, and all samples in training order |
+| `shards.json` | The node that starts training | All shards, and all samples in dataset order |
+| `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
 
 Start training on the node that has `shards.json`, and set `inference.offline.data_path` to
 the shared path, as for any other capture. That node does not need a shard of its own. Every
 node with a shard must be in the Ray cluster before training starts. Each one runs
-`inference.offline.num_engines` workers, and each sample is read on the node that has it. The
-training order is the one in `shards.json`, whichever node a sample is on.
+`inference.offline.num_engines` workers, and each sample is read on the node that has it.
+
+Which node a sample is on does not affect the training order. It starts from the order in
+`shards.json`, and then `dataset.shuffle_dataset` and `dataset.length_group_size` apply as for
+any other capture. To train in exactly the order of `shards.json`, set them to `false` and 1.
 
 A node with a shard does not need a GPU, but it does need TorchSpec and a Mooncake build that
 loads without CUDA, such as `mooncake-transfer-engine-non-cuda`.

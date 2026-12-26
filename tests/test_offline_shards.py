@@ -5,6 +5,7 @@ import json
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ from torchspec.controller import inference_manager
 from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.inference import factory
 from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.shards import (
     ShardIndex,
     check_local_shard,
@@ -321,6 +323,51 @@ def test_the_driver_needs_no_samples_of_its_own(tmp_path, monkeypatch):
     assert [s["data_id"] for s in _load(driver, "eval")] == ["eval_0"]
     directories = {"driver": driver, "x": nodes[1], "y": nodes[0]}
     assert _locate(monkeypatch, load_shard_index(driver), directories) == ["y", "x"]
+
+
+def _dispatch(nodes, engines, monkeypatch):
+    """Replay all samples of ``_sharded`` as one batch, with one worker per node."""
+    monkeypatch.setattr(inference_manager.ray, "put", lambda value: value, raising=False)
+    manager = _actor_class(inference_manager.AsyncInferenceManager)(
+        Namespace(offline_engine_shards=["shard-00", "shard-01"]),
+        SimpleNamespace(set_inference_error=SimpleNamespace(remote=AsyncMock())),
+        inference_engines=engines,
+    )
+    entries = [
+        inference_manager.InferenceInput(data_id=s["data_id"], metadata=s["metadata"])
+        for s in _load(nodes[0])
+    ]
+    return manager, manager._dispatch_batch(entries)
+
+
+def test_samples_of_other_shards_are_kept_when_one_shard_fails(tmp_path, monkeypatch):
+    """Their tensors are in Mooncake already, and only the trainers delete them."""
+    nodes = _sharded(tmp_path)
+    engines = [_Engine(node) for node in nodes]
+    error = OSError("disk error")
+    engines[0].generate.remote = AsyncMock(side_effect=error)
+
+    manager, batch = _dispatch(nodes, engines, monkeypatch)
+    assert [(entry.data_id, output) for entry, output in asyncio.run(batch)] == [
+        ("a", {"mooncake_key": "key-a"}),
+        ("b", error),
+        ("c", {"mooncake_key": "key-c"}),
+        ("d", error),
+    ]
+    assert [samples for samples, *_ in manager._batch_times] == [2]
+
+
+def test_a_damaged_sample_in_any_shard_stops_training(tmp_path, monkeypatch):
+    nodes = _sharded(tmp_path)
+    engines = [_Engine(node) for node in nodes]
+    engines[0].generate.remote = AsyncMock(side_effect=OSError("disk error"))
+    engines[1].generate.remote = AsyncMock(side_effect=SegmentFormatError("damaged"))
+
+    manager, batch = _dispatch(nodes, engines, monkeypatch)
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        asyncio.run(batch)
+    assert not manager._running
+    manager.controller.set_inference_error.remote.assert_awaited_once_with("damaged")
 
 
 def _locate(monkeypatch, index, directories):

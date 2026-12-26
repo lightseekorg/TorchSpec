@@ -10,7 +10,7 @@ which lists every shard and every sample, and may hold no samples itself::
                   "rows": [{"split": "train", "data_id": "...", "seq_len": n,
                             "shard_id": "shard-00"}]}
 
-Rows are in training order. They also have ``input_digest`` when the dataset records it.
+Rows are in dataset order, before any shuffling. They also have ``input_digest`` when the dataset records it.
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ def write_shard_index(
 ) -> ShardIndex:
     """Write ``shards.json`` from the results of :func:`write_shard`.
 
-    ``order`` lists data ids in training order. Saved samples it leaves out go last.
+    ``order`` lists data ids in dataset order. Saved samples it leaves out go last.
     """
     if not shards:
         raise ValueError("A sharded capture needs at least one shard")
