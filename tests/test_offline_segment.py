@@ -701,6 +701,32 @@ def test_a_second_new_capture_keeps_the_settings_of_the_first(tmp_path, monkeypa
     first[0].close()
 
 
+def test_a_writer_rejects_a_replacement_with_the_same_settings(tmp_path):
+    """The driver may have skipped samples that only the replaced dataset had."""
+    _write(tmp_path, range(1))
+    metadata = OfflineDataset(tmp_path).metadata
+
+    _create(tmp_path, overwrite=True).close()
+
+    assert OfflineDataset(tmp_path).metadata != metadata
+
+
+def test_dataset_settings_are_synced_before_the_journal_exists(tmp_path, monkeypatch):
+    synced = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        real_fsync(fd)
+        info = os.fstat(fd)
+        synced.append((info.st_ino, info.st_size, (tmp_path / "journal.log").exists()))
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    _create(tmp_path).close()
+
+    settings = (tmp_path / "dataset.json").stat()
+    assert (settings.st_ino, settings.st_size, False) in synced
+
+
 def test_storage_backend_must_match_an_existing_dataset(tmp_path):
     _write(tmp_path, range(1))
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -56,10 +57,15 @@ class OfflineDataset:
                 "last_hidden_states_prenorm": last_hidden_states_prenorm,
             }
             if storage == "segment":
-                metadata.update(storage=storage, segment=segment_layout(checksum=checksum))
+                # The id tells a dataset from a replacement with the same settings.
+                metadata.update(
+                    id=uuid.uuid4().hex, storage=storage, segment=segment_layout(checksum=checksum)
+                )
             # Another capture may have created the file since the check; its settings win.
             with contextlib.suppress(FileExistsError), metadata_path.open("x") as stream:
                 stream.write(json.dumps(metadata, indent=2) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
         if not metadata_path.is_file():
             raise FileNotFoundError(f"Offline dataset not found: {metadata_path}")
 
