@@ -26,7 +26,7 @@ STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
 
 
 def _args(**overrides):
-    values = {"target_model_path": "org/model", "aux_hidden_states_layers": [1, 2, 3]}
+    values = {"target_model_path": "/models/org/model", "aux_hidden_states_layers": [1, 2, 3]}
     return Namespace(**{**values, **overrides})
 
 
@@ -60,7 +60,7 @@ def warnings():
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("target_model_path", "org/other"),
+        ("target_model_path", "/models/org/other"),
         ("aux_hidden_states_layers", [1, 2, 4]),
         ("store_last_hidden_states", False),
     ],
@@ -146,7 +146,7 @@ def test_training_checks_layers_and_warns_about_another_model_path(tmp_path):
     # A config that names no layers accepts whichever ones were captured.
     assert check_training_capture(dataset, _args(aux_hidden_states_layers=None)) == []
     (warning,) = check_training_capture(dataset, _args(target_model_path="/models/model"))
-    assert "'org/model'" in warning and "'/models/model'" in warning
+    assert "'/models/org/model'" in warning and "'/models/model'" in warning
     with pytest.raises(ValueError, match=r"layers \[1, 2, 3\], but"):
         check_training_capture(dataset, _args(aux_hidden_states_layers=[1, 2]))
 
@@ -429,7 +429,7 @@ def test_resume_does_not_change_engine_without_the_target_depth(tmp_path, before
         )
 
     _open(tmp_path / "data", "pt", args(before))
-    with pytest.raises(ValueError, match="target config could not be read"):
+    with pytest.raises(ValueError, match="target depth was not recorded or could not be read"):
         _open(tmp_path / "data", "pt", args(now))
     _open(tmp_path / "data", "pt", args(before))
 
@@ -445,16 +445,51 @@ def test_training_check_survives_a_failing_config_class(tmp_path, error, local_f
     assert str(error) in warning
 
 
-def test_trtllm_does_not_take_repeated_layers(tmp_path):
+@pytest.mark.parametrize("local_files_only", [True, False])
+def test_a_layer_mismatch_names_the_config_error_behind_it(tmp_path, local_files_only):
     args = _args(
         target_model_path=str(tmp_path),
-        aux_hidden_states_layers=[1, 1, 2],
-        inference_engine_type="trtllm",
+        aux_hidden_states_layers=[1, 17, 32, 35],  # vLLM saves 35 apart if it is the final layer.
+        inference_engine_type="vllm",
     )
-    with pytest.raises(ValueError, match="repeated layers"):
-        capture_settings(args)
-    args.inference_engine_type = "hf"
-    capture_settings(args)
+    dataset = _open(tmp_path / "data", "pt", args)
+    args.aux_hidden_states_layers = [1, 17, 31]
+    error = ImportError("missing package")
+    with patch("torchspec.utils.misc.AutoConfig.from_pretrained", side_effect=error):
+        with pytest.raises(ValueError, match="training expects layers .*missing package"):
+            check_training_capture(dataset, args, local_files_only=local_files_only)
+
+
+def test_a_layer_mismatch_says_that_the_depth_is_unknown(tmp_path):
+    args = _args(
+        target_model_path=str(tmp_path / "missing"),
+        aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type="vllm",
+    )
+    dataset = _open(tmp_path / "data", "pt", args)
+    args.aux_hidden_states_layers = [1, 17, 32]
+    with pytest.raises(ValueError, match="training expects layers .*could not be read"):
+        check_training_capture(dataset, args)
+
+
+@pytest.mark.parametrize(
+    ("engine", "layers"),
+    [
+        ("hf", [0, 35]),
+        ("tokenspeed", [0, 35]),
+        ("sgl", [-1, 35]),
+        ("vllm", [-1, 35, 36]),
+        ("trtllm", [-1, 35, 36]),
+    ],
+)
+def test_layers_at_the_edge_of_the_model_can_be_captured(tmp_path, engine, layers):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=layers,
+        inference_engine_type=engine,
+    )
+    assert capture_settings(args)["aux_hidden_states_layers"] == layers
 
 
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):

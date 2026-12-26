@@ -110,6 +110,33 @@ as Lustre with `localflock` or NFS with `nolock`. A second writer there is usual
 when it saves, but two saves at the same moment can still lose samples. `pt` has no such
 protection.
 
+### Disk space
+
+Before it creates a file, a `segment` capture checks that the whole file fits. It stops when
+the file would:
+
+- leave less than `inference.offline.disk_reserve_gb` free on the disk (default 10), or
+- grow the dataset's segment files past `inference.offline.disk_limit_gb` (default: no
+  limit). Set this on a shared disk or one with a quota, which the free space may not show.
+  The dataset's journal, a few hundred bytes per sample, is not counted.
+
+Both are in GiB. Free space is read again for every file, because other processes may write to
+the same disk. If the disk still fills up while a file is being written, the capture stops in
+the same way, but may lose the samples of the last unfinished batch.
+
+The capture then exits with an error that says how many samples are saved and why it stopped.
+Those samples stay valid. Free some space or change the setting, then run the same command
+again without `--overwrite` to capture the rest. If there is still no room for a file of
+1 GiB, it stops before loading the target model. A single sample larger than that is only
+checked when it is saved.
+
+`--overwrite` deletes nothing if there would be no room for a file of 1 GiB, or of the old
+dataset's largest sample file, even without the old dataset. It cannot tell in advance that the new
+samples are larger than that, or that a filesystem snapshot or a reflinked copy still holds the
+old files' space. It also deletes nothing when the disk has no free space at all.
+
+`pt` captures do not check the disk.
+
 ### Checks when resuming
 
 A resumed capture must continue the one it started as. It stops before capturing anything if:
@@ -131,12 +158,14 @@ unnoticed, as does changing an image or video behind an unchanged URL. Samples t
 decoded videos are not checked. A different inference engine or `extra_args` only gives
 a warning, because most engine options do not change the results. Changing the
 engine stops the resume if the new one would save other layers for the same list, if the list
-is not in ascending order, or if one of them is vLLM or TensorRT-LLM and the target config
-could not be read. Captures made before these checks existed resume with a warning.
+is not in ascending order, or if one of them is vLLM or TensorRT-LLM and the number of
+target layers was not recorded or could not be read. Captures made before these checks existed resume with a warning.
 
 Training stops if the capture holds other layers than the training config expects, or
 another number of layers than an EAGLE3 draft takes. The number is also checked before a
-capture starts. Training only warns when the target model path differs, because the same model can have another
+capture starts, and so is the list itself: no engine takes repeated layers or layers
+that the target model does not have, except that vLLM and TensorRT-LLM drop too high ones. vLLM
+needs ascending order. Training only warns when the target model path differs, because the same model can have another
 path on the training machine.
 
 ### Optional checksums

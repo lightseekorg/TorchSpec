@@ -20,7 +20,7 @@
 
 import ctypes
 import time
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -30,9 +30,6 @@ from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore
 from torchspec.utils.distributed import get_usp_rank_coords
 from torchspec.utils.logging import logger
 from torchspec.utils.usp import split_usp_batch
-
-if TYPE_CHECKING:
-    pass
 
 # Static lookup for dtype → element size in bytes (avoids creating a tensor
 # on every call to _compute_tensor_size).
