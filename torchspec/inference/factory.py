@@ -142,7 +142,7 @@ def _warn_if_batch_may_not_fit(args, mooncake_config) -> None:
         )
 
 
-def _locate_shards(data_path: str, index: ShardIndex, env_vars: dict) -> list[str]:
+def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     """Return the id of the one live node that holds each shard with samples, in index order."""
     nodes = [node for node in ray.nodes() if node["Alive"]]
     probe = ray.remote(read_shard)
@@ -150,7 +150,6 @@ def _locate_shards(data_path: str, index: ShardIndex, env_vars: dict) -> list[st
         [
             probe.options(
                 num_cpus=0,
-                runtime_env={"env_vars": env_vars},
                 scheduling_strategy=NodeAffinitySchedulingStrategy(
                     node_id=node["NodeID"], soft=False
                 ),
@@ -221,7 +220,7 @@ def _prepare_offline_replay_engines(
     else:
         # The other nodes do not share this process's working directory.
         args.offline_data_path = os.path.abspath(os.path.expanduser(args.offline_data_path))
-        node_ids = _locate_shards(args.offline_data_path, index, env_vars)
+        node_ids = _locate_shards(args.offline_data_path, index)
         shards = index.shards_with_samples()
         # The inference manager sends each sample to an engine that has its shard.
         args.offline_engine_shards = [

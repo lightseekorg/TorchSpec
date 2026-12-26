@@ -374,7 +374,8 @@ def _locate(monkeypatch, index, directories):
     """Find the shards on fake Ray nodes that each see their own directory."""
 
     class Probe:
-        def options(self, *, scheduling_strategy, **_kwargs):
+        def options(self, *, scheduling_strategy, **kwargs):
+            assert "runtime_env" not in kwargs  # it has HF_TOKEN, and this runs on every node
             node = directories[scheduling_strategy.node_id]
             return SimpleNamespace(remote=lambda _path: read_shard(node))
 
@@ -389,7 +390,7 @@ def _locate(monkeypatch, index, directories):
     monkeypatch.setattr(
         factory, "NodeAffinitySchedulingStrategy", lambda node_id, soft: Namespace(node_id=node_id)
     )
-    return factory._locate_shards("/data/capture", index, {})
+    return factory._locate_shards("/data/capture", index)
 
 
 def test_each_shard_is_found_on_its_node(tmp_path, monkeypatch):
