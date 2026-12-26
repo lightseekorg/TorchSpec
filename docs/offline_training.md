@@ -81,8 +81,9 @@ that the model or dataset is the same as before, so keep the config unchanged.
 
 Do not start two captures on the same directory. With `segment`, a file lock refuses the
 second one. Some network mounts have no locks, or apply them only within one node, such
-as Lustre with `localflock` or NFS with `nolock`; a second writer there is caught only
-when it saves. `pt` has no such protection.
+as Lustre with `localflock` or NFS with `nolock`. A second writer there is usually caught
+when it saves, but two saves at the same moment can still lose samples. `pt` has no such
+protection.
 
 ### Optional checksums
 
