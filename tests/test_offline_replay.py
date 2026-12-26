@@ -11,7 +11,11 @@ import torch
 
 from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.config.train_config import config_to_flat_args, load_config
-from torchspec.inference.factory import _prepare_offline_replay_engines, _replay_segment_size
+from torchspec.inference.factory import (
+    _prepare_offline_replay_engines,
+    _replay_segment_size,
+    _warn_if_batch_may_not_fit,
+)
 from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
     OfflineDataset,
@@ -643,6 +647,9 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     args, _writer = _write_dataset(tmp_path)
     args.offline_num_engines = 2
     args.inference_batch_size = 1
+    args.max_concurrent_batches = 1
+    args.per_dp_rank_batch_size = 1
+    args.dp_size = 1
     node_id = "a" * 56
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock(), MagicMock()]
@@ -660,27 +667,35 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     assert len(refs) == 2
     for call in actor_class.options.call_args_list:
         assert call.kwargs["num_gpus"] == 0
-        assert call.kwargs["num_cpus"] == 1
+        assert call.kwargs["num_cpus"] == 0  # must start when training has every CPU
         assert call.kwargs["scheduling_strategy"].node_id == node_id
         assert not call.kwargs["scheduling_strategy"].soft
     for engine in engines:
         used = engine.init.remote.call_args.kwargs["mooncake_config"]
-        assert used.global_segment_size == 4 * 1024**3
+        assert used.global_segment_size == 4.5 * 1024**3
     assert config.global_segment_size == 8 * 1024**3
 
 
-@pytest.mark.parametrize(
-    ("total", "engines", "batch_size", "expected"),
-    [
-        (64, 2, 4, 32),
-        (64, 1, 4, 64),
-        (10, 2, 4, 8),  # half would not hold a batch of 4 samples of 2
-        (6, 2, 4, 6),  # never more than configured for one engine
-    ],
-)
-def test_replay_engines_share_the_configured_memory(total, engines, batch_size, expected):
-    config = SimpleNamespace(global_segment_size=total, host_buffer_size=2)
-    assert _replay_segment_size(config, engines, batch_size) == expected
+@pytest.mark.parametrize("engines", [1, 2, 3])
+def test_replay_engines_share_memory_with_room_for_samples_that_wait(engines):
+    config = SimpleNamespace(global_segment_size=64, host_buffer_size=2)
+    samples_per_engine = 4
+
+    combined = engines * _replay_segment_size(config, engines, samples_per_engine)
+
+    waiting = (engines - 1) * samples_per_engine * config.host_buffer_size
+    assert 64 + waiting <= combined < 64 + waiting + engines
+
+
+@pytest.mark.parametrize(("batch_size", "warns"), [(1, False), (8, True)])
+def test_warns_when_a_training_batch_may_not_fit_in_mooncake(batch_size, warns):
+    config = MooncakeConfig(
+        global_segment_size="1GB", max_seq_len=8192, hidden_dim=4096, num_aux_layers=3
+    )  # the longest sample takes about 0.25 GiB
+    args = Namespace(per_dp_rank_batch_size=batch_size, dp_size=1)
+    with patch("torchspec.inference.factory.logger.warning") as warning:
+        _warn_if_batch_may_not_fit(args, config)
+    assert warning.called == warns
 
 
 def test_offline_training_uses_two_replay_engines_by_default(tmp_path):

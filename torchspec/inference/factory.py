@@ -21,6 +21,7 @@
 """Inference engine creation and initialization with Ray placement groups."""
 
 import dataclasses
+import math
 
 import ray
 from ray.util.scheduling_strategies import (
@@ -28,6 +29,7 @@ from ray.util.scheduling_strategies import (
     PlacementGroupSchedulingStrategy,
 )
 
+from torchspec.transfer.mooncake.helpers import calculate_eagle3_buffer_size
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
 
@@ -110,12 +112,31 @@ def prepare_inference_engines(args, inference_pg, mooncake_config, engine_group:
     return engines, init_refs
 
 
-def _replay_segment_size(mooncake_config, num_engines: int, batch_size: int) -> int:
+def _replay_segment_size(mooncake_config, num_engines: int, samples_per_engine: int) -> int:
     """Split the configured Mooncake memory between replay engines."""
-    total = mooncake_config.global_segment_size
-    # An engine that cannot hold a whole batch waits for space that is never freed.
-    batch = batch_size * mooncake_config.host_buffer_size
-    return min(total, max(total // num_engines, batch))
+    # Samples wait in Mooncake for earlier ones from another engine. Without room for them, a
+    # setting that is enough for one engine could fill up before a training batch is complete.
+    waiting = (num_engines - 1) * samples_per_engine * mooncake_config.host_buffer_size
+    return math.ceil((mooncake_config.global_segment_size + waiting) / num_engines)
+
+
+def _warn_if_batch_may_not_fit(args, mooncake_config) -> None:
+    """Warn when a training batch of the longest samples exceeds the configured memory."""
+    batch = calculate_eagle3_buffer_size(
+        max_seq_len=mooncake_config.max_seq_len,
+        batch_size=args.per_dp_rank_batch_size * args.dp_size,
+        hidden_dim=mooncake_config.hidden_dim,
+        num_aux_layers=mooncake_config.num_aux_layers,
+        safety_margin=1.0,
+    )
+    if batch > mooncake_config.global_segment_size:
+        logger.warning(
+            "A training batch of the longest samples needs %.1f GiB in Mooncake, but "
+            "mooncake.global_segment_size is %.1f GiB. When Mooncake is full, samples are "
+            "dropped and training can stall; raise mooncake.global_segment_size if that happens.",
+            batch / 1024**3,
+            mooncake_config.global_segment_size / 1024**3,
+        )
 
 
 def _prepare_offline_replay_engines(
@@ -129,11 +150,11 @@ def _prepare_offline_replay_engines(
         raise ValueError("inference.offline.num_engines must be positive")
     ReplayRayActor = ray.remote(OfflineReplayEngine)
     env_vars = get_torchspec_env_vars()
+    _warn_if_batch_may_not_fit(args, mooncake_config)
+    samples_per_engine = args.inference_batch_size * args.max_concurrent_batches
     mooncake_config = dataclasses.replace(
         mooncake_config,
-        global_segment_size=_replay_segment_size(
-            mooncake_config, num_engines, args.inference_batch_size
-        ),
+        global_segment_size=_replay_segment_size(mooncake_config, num_engines, samples_per_engine),
     )
     # The capture may be on a local disk, and this node has already read it for validation.
     scheduling = NodeAffinitySchedulingStrategy(
@@ -141,7 +162,9 @@ def _prepare_offline_replay_engines(
     )
     engines = [
         ReplayRayActor.options(
-            num_cpus=1,
+            # Training may have reserved this node's CPUs, and an engine that has to run here
+            # would then wait for one forever.
+            num_cpus=0,
             num_gpus=0,
             runtime_env={"env_vars": env_vars},
             scheduling_strategy=scheduling,
