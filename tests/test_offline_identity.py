@@ -272,6 +272,31 @@ def test_a_dflash_draft_needs_every_layer_it_names(tmp_path):
     assert check_training_capture(dataset, training) == []
 
 
+@STORAGES
+def test_resume_accepts_another_list_that_saves_the_same_layers(tmp_path, storage):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type="vllm",
+    )
+    # The first captures with settings recorded the saved layers, and no final layer.
+    older = capture_settings(args)
+    older["aux_hidden_states_layers"] = [1, 17, 32]
+    del older["engine"]["final_layer"]
+    data = tmp_path / "data"
+    dataset = OfflineDataset(
+        data, create=True, last_hidden_states_prenorm=False, storage=storage, capture=older
+    )
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+
+    _open(data, storage, args).close()
+    args.aux_hidden_states_layers = [1, 17, 31, 35]
+    with pytest.raises(ValueError, match="aux_hidden_states_layers was"):
+        _open(data, storage, args)
+
+
 @pytest.mark.parametrize(
     "draft",
     [
@@ -292,10 +317,12 @@ def test_an_eagle3_draft_needs_as_many_layers_as_it_takes(tmp_path, draft):
     three = Namespace()  # The default.
     assert check_training_capture(dataset, _args(**settings, draft_model_config_obj=three)) == []
 
-    settings["aux_hidden_states_layers"] = [1, 17, 35]
-    dataset = _open(tmp_path / "two", "pt", _args(**settings, inference_engine_type="vllm"))
-    with pytest.raises(ValueError, match="holds hidden states of 2 layers .* takes 3"):
-        check_training_capture(dataset, _args(**settings, draft_model_config_obj=three))
+    for last in (35, 36):  # vLLM drops 36, which the target does not have.
+        settings["aux_hidden_states_layers"] = [1, 17, last]
+        capture = _args(**settings, inference_engine_type="vllm")
+        dataset = _open(tmp_path / f"to-{last}", "pt", capture)
+        with pytest.raises(ValueError, match="holds hidden states of 2 layers .* takes 3"):
+            check_training_capture(dataset, _args(**settings, draft_model_config_obj=three))
 
 
 def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):

@@ -157,20 +157,23 @@ class OfflineDataset:
                 self.root,
             )
             return
+        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
+        same_engine = before.get("type") == now.get("type")
+        # Two engines can save different layers for one list, and one engine the same layers for
+        # two lists.
+        saved = _saved_layers(recorded), _saved_layers(capture)
         changed = [
             f"{name} was {recorded.get(name)!r} and is now {value!r}"
             for name, value in capture.items()
-            if name != "engine" and recorded.get(name) != value
+            if name != "engine"
+            and recorded.get(name) != value
+            and not (name == "aux_hidden_states_layers" and saved[0] == saved[1])
         ]
-        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
-        if not changed and before.get("type") != now.get("type"):
-            # Two engines can save different layers for the same list.
-            layers = _saved_layers(recorded), _saved_layers(capture)
-            if layers[0] != layers[1]:
-                changed.append(
-                    f"{before.get('type')} saved layers {layers[0]} and {now.get('type')} saves "
-                    f"{layers[1]}"
-                )
+        if not changed and not same_engine and saved[0] != saved[1]:
+            changed.append(
+                f"{before.get('type')} saved layers {saved[0]} and {now.get('type')} saves "
+                f"{saved[1]}"
+            )
         if changed and not self._by_id:
             raise ValueError(
                 f"Offline dataset {self.root} was created with other settings: "
@@ -186,7 +189,7 @@ class OfflineDataset:
             )
         old, new = before.get("extra_args") or {}, now.get("extra_args") or {}
         different = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
-        if before.get("type") != now.get("type"):
+        if not same_engine:
             different.insert(0, f"engine ({before.get('type')} before, {now.get('type')} now)")
         if different:
             # Most engine options only affect speed or memory, and nothing here can tell which.
@@ -466,9 +469,13 @@ def input_digest(
 
 
 def _saved_layers(capture: dict[str, Any]) -> list[int]:
-    """The configured layers without the one that the engine did not save with the others."""
+    """The configured layers without those that the engine did not save with the others.
+
+    That is vLLM's final layer and any number past it, which vLLM drops.
+    """
     final_layer = (capture.get("engine") or {}).get("final_layer")
-    return [layer for layer in capture["aux_hidden_states_layers"] if layer != final_layer]
+    layers = capture["aux_hidden_states_layers"]
+    return [layer for layer in layers if final_layer is None or layer < final_layer]
 
 
 def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
