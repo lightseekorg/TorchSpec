@@ -60,9 +60,9 @@ def block_accept_counts(
 
     A slot is reached only when every earlier slot of its block was accepted, so
     ``passed[j] / reached[j]`` is the acceptance rate of slot ``j`` given the prefix was
-    accepted, and the products of those rates sum to the mean accepted run. A block whose
+    accepted, and ``passed.sum() / reached[0]`` is the mean accepted run. A block whose
     slot is unsupervised (``valid`` false) drops out of that slot and every later one
-    instead of counting as a rejection.
+    instead of counting as a rejection there.
 
     Args:
         correct: ``[..., S]`` bool, the draft's argmax equals the label.
@@ -71,11 +71,12 @@ def block_accept_counts(
     Returns:
         ``(passed, reached)``, float ``[S]`` counts summed over the leading dimensions.
     """
+    slots = correct.shape[-1]
+    correct, valid = correct.reshape(-1, slots), valid.reshape(-1, slots)
     accepted = (correct & valid).to(torch.int32).cumprod(dim=-1)
-    alive = torch.cat([torch.ones_like(accepted[..., :1]), accepted[..., :-1]], dim=-1)
+    alive = torch.cat([torch.ones_like(accepted[:, :1]), accepted[:, :-1]], dim=-1)
     reached = alive.bool() & valid
-    dims = tuple(range(correct.dim() - 1))
-    return accepted.sum(dim=dims).float(), reached.sum(dim=dims).float()
+    return accepted.sum(dim=0).float(), reached.sum(dim=0).float()
 
 
 def _create_dflash_mask_mod(
@@ -327,16 +328,6 @@ class DFlashModel(nn.Module):
         objective_weights: torch.Tensor,
     ) -> tuple[torch.Tensor, dict]:
         return logits.new_zeros(()), {}
-
-    def _drafted_token_ids(
-        self,
-        draft_hidden: torch.Tensor,
-        logits: torch.Tensor,
-        target_ids: torch.Tensor,
-        greedy_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        """The ``[B, n_blocks, block_size]`` tokens serving would draft, given an accepted prefix."""
-        return greedy_ids
 
     def _draft_backbone(
         self,
@@ -590,12 +581,12 @@ class DFlashModel(nn.Module):
 
             # Slot 0 is the anchor, not a draft token: count the run from slot 1 and
             # keep the [block_size] layout the per-position metrics use.
-            drafted = self._drafted_token_ids(
-                draft_hidden, logits, target_ids, pred_ids.view(bsz, n_blocks, self.block_size)
-            )
-            passed, reached = block_accept_counts(
-                (drafted == target_ids)[..., 1:], binary_weights[..., 1:] > 0.5
-            )
+            # A subclass whose drafted token is not the argmax (DFlash2's selector)
+            # reports which draft slots serving would accept as ``_drafted_correct``.
+            drafted_correct = loss_components.pop("_drafted_correct", None)
+            if drafted_correct is None:
+                drafted_correct = correct.view(bsz, n_blocks, self.block_size)[..., 1:]
+            passed, reached = block_accept_counts(drafted_correct, binary_weights[..., 1:] > 0.5)
             zero = passed.new_zeros(1)
             loss_components = {
                 **loss_components,

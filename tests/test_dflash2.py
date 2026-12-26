@@ -594,27 +594,6 @@ class TestCandidateSelector(unittest.TestCase):
         self.assertTrue(torch.equal(candidate_ids, public_candidate_ids))
         self.assertTrue(torch.allclose(scores, torch.stack(realized_rows, dim=1), atol=1e-6))
 
-    def test_accept_counts_follow_the_selector_pick_not_the_unary_argmax(self):
-        from types import SimpleNamespace
-
-        selector = CandidateSelector(hidden_size=2, vocab_size=4, rank=1, top_k=2)
-        with torch.no_grad():
-            selector.hidden_projection.weight.copy_(torch.tensor([[1.0, 0.0]]))
-            selector.predecessor_codebook.copy_(torch.tensor([[1.0], [0.0], [0.0], [0.0]]))
-            selector.successor_codebook.copy_(torch.tensor([[0.0], [0.0], [1.0], [0.0]]))
-        model = SimpleNamespace(draft_model=SimpleNamespace(candidate_selector=selector))
-        # One block: anchor token 0, then a draft slot whose unary argmax is token 1
-        # (0.9) but whose selector score favours token 2 (0.8 + 1.0 bilinear).
-        logits = torch.tensor([[[0.5, 0.0, 0.0, 0.0], [0.0, 0.9, 0.8, 0.0]]])
-        hidden = torch.tensor([[[0.0, 0.0], [1.0, 0.0]]])
-        target_ids = torch.tensor([[[0, 2]]])
-        greedy = logits.argmax(dim=-1).view(1, 1, 2)
-        self.assertEqual(greedy[0, 0, 1].item(), 1)
-
-        drafted = DFlash2Model._drafted_token_ids(model, hidden, logits, target_ids, greedy)
-
-        self.assertEqual(drafted.tolist(), [[[0, 2]]])
-
     def test_training_candidates_replace_the_weakest_candidate_with_gold(self):
         selector = CandidateSelector(hidden_size=2, vocab_size=4, rank=2, top_k=2)
         hidden = torch.ones(1, 1, 2)
@@ -651,6 +630,53 @@ class TestDFlash2Forward(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(7)
         self.model = _make_model()
+
+    def _disagreeing_selector_model(self):
+        config = _make_config(
+            hidden_size=4, vocab_size=4, num_target_layers=1, selector_rank=1, selector_top_k=2
+        )
+        model = DFlash2Model(DFlash2DraftModel(config), block_size=2, num_anchors=1)
+        selector = model.draft_model.candidate_selector
+        with torch.no_grad():
+            selector.hidden_projection.weight.copy_(torch.tensor([[1.0, 0.0, 0.0, 0.0]]))
+            selector.predecessor_codebook.copy_(torch.tensor([[1.0], [0.0], [0.0], [0.0]]))
+            selector.successor_codebook.copy_(torch.tensor([[0.0], [0.0], [1.0], [5.0]]))
+        return model
+
+    def test_drafted_correct_follows_the_selector_pick_not_the_unary_argmax(self):
+        model = self._disagreeing_selector_model()
+        # Two blocks of [anchor 0, draft slot]. The slot's unary argmax is token 1
+        # (0.9), but the selector picks token 2 (0.8 + 1.0); token 3 is not a candidate.
+        hidden = torch.tensor([[[0.0] * 4, [1.0, 0.0, 0.0, 0.0]] * 2])
+        logits = torch.tensor([[[0.5, 0.0, 0.0, 0.0], [0.0, 0.9, 0.8, 0.0]] * 2])
+        targets = torch.tensor([[[0, 2], [0, 3]]])
+        weights = torch.ones(1, 2, 2)
+
+        _, components = model._extra_training_loss(hidden, logits, targets, weights)
+
+        # Block 1: serving drafts 2, the label. Block 2: training injects label 3 and
+        # its edge score wins, but serving never sees it as a candidate.
+        self.assertEqual(components["_drafted_correct"].tolist(), [[[True], [False]]])
+
+    def test_forward_accept_counts_use_the_drafted_correct_slots(self):
+        model = _make_model()
+        always = mock.patch.object(
+            DFlash2Model,
+            "_extra_training_loss",
+            lambda self, draft_hidden, logits, target_ids, objective_weights: (
+                logits.new_zeros(()),
+                {"_drafted_correct": torch.ones_like(target_ids[..., 1:], dtype=torch.bool)},
+            ),
+        )
+        with always:
+            components = model(**_batch(seed=3))[5]
+
+        passed, reached = components["accept_counts"]
+        self.assertNotIn("_drafted_correct", components)
+        self.assertGreater(reached[1].item(), 0)
+        # Every reached slot passes only because the counts read _drafted_correct;
+        # the untrained unary argmax over 32 tokens almost never matches.
+        self.assertTrue(torch.equal(passed, reached))
 
     def test_selector_loss_uses_teacher_forced_transitions_and_prefix_mask(self):
         config = _make_config(

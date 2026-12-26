@@ -675,6 +675,9 @@ class TestBlockAcceptCounts(unittest.TestCase):
         valid = torch.ones_like(correct) if valid is None else torch.tensor(valid, dtype=torch.bool)
         return [t.tolist() for t in block_accept_counts(correct, valid)]
 
+    def test_single_block_keeps_per_slot_counts(self):
+        self.assertEqual(self._counts([True, False, True]), [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]])
+
     def test_rejected_block_leaves_later_slots(self):
         # Blocks A, B pass both slots, C fails slot 1, D fails slot 0. D's slot 1 is
         # never verified, so slot 1's rate is 2 of the 3 blocks that reach it, not 2/4.
@@ -863,9 +866,23 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
                 self._step_metrics("loss_pp", "acc_pp", "count_pp"), "eval/"
             )
 
-        # Slot 1 becomes 4 of 16; later slots keep 2/4 and 1/2.
+        # Slot 1 becomes 4 of 16; 7 accepted tokens over 16 blocks.
         self.assertAlmostEqual(out["eval/accept_rate_0"], 0.25, places=6)
-        self.assertAlmostEqual(out["eval/accept_len"], 1 + 0.25 + 0.125 + 0.0625, places=6)
+        self.assertAlmostEqual(out["eval/accept_len"], 1 + 7 / 16, places=6)
+
+    def test_accept_len_is_the_observed_mean_when_supervision_ends_mid_block(self):
+        # Block 1 passes both slots; block 2 passes slot 1, then its response ends.
+        # Both rates are 1, but the observed runs are 2 and 1 draft tokens.
+        trainer = self._make_trainer()
+        counts = (torch.tensor([0.0, 2.0, 1.0]), torch.tensor([0.0, 2.0, 1.0]))
+        out = trainer._accept_metrics([{"accept_counts": counts}], "eval/")
+        self.assertAlmostEqual(out["eval/accept_len"], 2.5, places=6)
+        self.assertEqual((out["eval/accept_rate_0"], out["eval/accept_rate_1"]), (1.0, 1.0))
+
+    def test_no_block_reaching_a_draft_slot_reports_no_accept_metrics(self):
+        trainer = self._make_trainer()
+        counts = (torch.zeros(3), torch.zeros(3))
+        self.assertEqual(trainer._accept_metrics([{"accept_counts": counts}], "eval/"), {})
 
     def test_no_accept_counts_reports_no_accept_metrics(self):
         trainer = self._make_trainer()
