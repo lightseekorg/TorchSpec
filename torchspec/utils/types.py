@@ -22,6 +22,10 @@ from dataclasses import dataclass, field
 
 import torch
 
+# Metadata key for the addresses of the nodes whose engine produced a sample. Only a sharded
+# offline capture sets it, and it is not saved with the sample.
+ENGINE_NODES = "offline_engine_nodes"
+
 
 @dataclass
 class InferenceInput:

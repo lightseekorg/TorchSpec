@@ -108,6 +108,16 @@ def _open_locked_journal(root: Path, *, create: bool) -> int:
     return fd
 
 
+def _delete_manifest(root: Path) -> None:
+    """Delete the sample list of ``pt`` storage before anything else.
+
+    If ``dataset.json`` went first, an interrupted delete would let the next capture take over
+    the old samples as its own.
+    """
+    (root / "manifest.jsonl").unlink(missing_ok=True)
+    _sync_dir(root)
+
+
 def clear_dataset(root: Path) -> None:
     """Delete the contents of a dataset unless another process is writing segments to it.
 
@@ -117,12 +127,14 @@ def clear_dataset(root: Path) -> None:
     try:
         fd = _open_locked_journal(root, create=False)
     except FileNotFoundError:
+        _delete_manifest(root)
         shutil.rmtree(root)
         return
     try:
         # First, so an interrupted delete does not leave a dataset that lists missing samples.
         os.ftruncate(fd, 0)
         os.fsync(fd)
+        _delete_manifest(root)
         for path in root.iterdir():
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)

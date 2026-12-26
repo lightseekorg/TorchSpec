@@ -50,7 +50,7 @@ from ray.exceptions import RayActorError
 
 from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.utils.logging import logger
-from torchspec.utils.types import InferenceInput, InferenceOutput
+from torchspec.utils.types import ENGINE_NODES, InferenceInput, InferenceOutput
 
 MOONCAKE_BACKPRESSURE_POLL_INTERVAL = 0.5  # seconds
 MOONCAKE_BACKPRESSURE_LOG_INTERVAL = 5.0  # seconds
@@ -171,6 +171,7 @@ class AsyncInferenceManager:
         controller,
         inference_engines: list | None = None,
         max_concurrent_batches: int = 1,
+        engine_nodes: list[list[str]] | None = None,
     ):
         self.args = args
         self.controller = controller
@@ -179,6 +180,10 @@ class AsyncInferenceManager:
             inference_engines or [],
             max_concurrent_batches,
             shard_ids=getattr(args, "offline_engine_shards", None),
+        )
+        # Only a sharded offline capture passes these, to save samples where they were made.
+        self._engine_nodes = (
+            dict(zip(inference_engines, engine_nodes, strict=True)) if engine_nodes else None
         )
         self._metrics = MetricsCollector()
 
@@ -501,6 +506,13 @@ class AsyncInferenceManager:
         """
         async with self._engines.semaphore:
             groups = self._group_by_engine(entries)
+            if self._engine_nodes:
+                for engine, positions in groups:
+                    for i in positions:
+                        entries[i].metadata = {
+                            **(entries[i].metadata or {}),
+                            ENGINE_NODES: self._engine_nodes[engine],
+                        }
             calls = [
                 (engine, self._prepare_engine_inputs([entries[i] for i in positions]))
                 for engine, positions in groups

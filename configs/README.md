@@ -50,7 +50,7 @@ start in that case; move the stage boundary with `VLLM_PP_LAYER_PARTITION`.
 | `training` | `learning_rate`, `micro_batch_size`, `ttt_length` | Training hyperparameters |
 | `inference` | `inference_engine_type`, `inference_num_gpus` | Inference backend configuration |
 | `inference.sglang` | `tp_size`, `mem_fraction_static`, `extra_args` | SGLang engine settings (nested under inference) |
-| `inference.offline` | `data_path`, `num_engines`, `storage_backend`, `checksum`, `disk_reserve_gb`, `disk_limit_gb` | Offline training settings selected by `inference_engine_type: offline` |
+| `inference.offline` | `data_path`, `num_engines`, `storage_backend`, `checksum`, `disk_reserve_gb`, `disk_limit_gb`, `shard_across_nodes`, `storage_node_ips`, `storage_node_selectors` | Offline training settings selected by `inference_engine_type: offline` |
 | `mooncake` | `protocol`, `device_name` | Mooncake transfer engine settings |
 
 ## Custom online Ray placement
