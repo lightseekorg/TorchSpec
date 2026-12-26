@@ -40,6 +40,7 @@ jobs:
         id: detect
         env:
           PUBLISHED_IMAGE: ${{ env.IMAGE }}:nightly-vllm
+          ALIAS_IMAGE: ${{ env.IMAGE }}:nightly-vllm-pp
         run: |
           set -euo pipefail
           should_build=true
@@ -50,8 +51,12 @@ jobs:
             published="$(docker buildx imagetools inspect "${PUBLISHED_IMAGE}" --format '{{json .Image}}' \
               | jq -r '.["linux/arm64"].config.Labels["org.opencontainers.image.revision"] // empty')" \
               || published=""
+            digest="$(docker buildx imagetools inspect "${PUBLISHED_IMAGE}" --format '{{.Manifest.Digest}}')" || digest=""
+            alias_digest="$(docker buildx imagetools inspect "${ALIAS_IMAGE}" --format '{{.Manifest.Digest}}')" || alias_digest=""
             if [[ -z "${published}" ]] || ! git cat-file -e "${published}^{commit}" 2>/dev/null; then
               reason="Could not read the published commit, so building."
+            elif [[ -z "${digest}" || "${digest}" != "${alias_digest}" ]]; then
+              reason="nightly-vllm and nightly-vllm-pp differ after a failed push, so building."
             elif git diff --quiet "${published}" "${GITHUB_SHA}" -- \
               . ':(exclude)docs' ':(exclude)tests' ':(exclude).github' ':(exclude)skills'; then
               should_build=false
