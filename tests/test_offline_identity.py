@@ -279,7 +279,7 @@ def test_a_dflash_draft_needs_every_layer_it_names(tmp_path):
         {"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 17, 32, 35]}},
     ],
 )
-def test_an_eagle3_draft_needs_as_many_layers_as_it_states(tmp_path, draft):
+def test_an_eagle3_draft_needs_as_many_layers_as_it_takes(tmp_path, draft):
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
     settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
     dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
@@ -289,8 +289,13 @@ def test_an_eagle3_draft_needs_as_many_layers_as_it_states(tmp_path, draft):
         check_training_capture(
             dataset, _args(**settings, draft_model_config_obj=Namespace(**draft))
         )
-    three = Namespace(num_aux_hidden_states=3)
+    three = Namespace()  # The default.
     assert check_training_capture(dataset, _args(**settings, draft_model_config_obj=three)) == []
+
+    settings["aux_hidden_states_layers"] = [1, 17, 35]
+    dataset = _open(tmp_path / "two", "pt", _args(**settings, inference_engine_type="vllm"))
+    with pytest.raises(ValueError, match="holds hidden states of 2 layers .* takes 3"):
+        check_training_capture(dataset, _args(**settings, draft_model_config_obj=three))
 
 
 def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):

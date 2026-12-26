@@ -17,7 +17,11 @@ from omegaconf import OmegaConf
 
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
 from torchspec.utils.logging import logger
-from torchspec.utils.misc import default_eagle3_aux_layer_ids, get_target_num_hidden_layers
+from torchspec.utils.misc import (
+    default_eagle3_aux_layer_ids,
+    eagle3_num_aux_layers,
+    get_target_num_hidden_layers,
+)
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -478,25 +482,20 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     # A config that names no layers trains on whichever ones were captured.
     expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
     captured = _saved_layers(recorded)
-    if not hasattr(getattr(args, "draft_model_config_obj", None), "target_layer_ids"):
-        # These drafts train on what the engine saved for the list. DFlash-family ones need all of
-        # it, because their input size follows target_layer_ids.
+    draft = getattr(args, "draft_model_config_obj", None)
+    if not hasattr(draft, "target_layer_ids"):
+        # EAGLE3 trains on what the engine saved for the list, if the number fits. DFlash-family
+        # drafts need every layer that target_layer_ids names.
         expected = _saved_layers({**recorded, "aux_hidden_states_layers": expected})
+        if draft is not None and len(captured) != eagle3_num_aux_layers(draft):
+            raise ValueError(
+                f"Offline dataset {dataset.root} holds hidden states of {len(captured)} layers "
+                f"({captured}), but the draft model takes {eagle3_num_aux_layers(draft)}"
+            )
     if expected and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
             f"training expects layers {expected}"
-        )
-    # An EAGLE3 draft may also state how many layers it takes.
-    draft = getattr(args, "draft_model_config_obj", None)
-    inputs = getattr(draft, "num_aux_hidden_states", None)
-    if inputs is None:
-        eagle_config = getattr(draft, "eagle_config", None) or {}
-        inputs = len(eagle_config.get("eagle_aux_hidden_state_layer_ids") or []) or None
-    if inputs is not None and inputs != len(captured):
-        raise ValueError(
-            f"Offline dataset {dataset.root} holds hidden states of {len(captured)} layers "
-            f"({captured}), but the draft model takes {inputs}"
         )
     if recorded["target_model_path"] != str(args.target_model_path):
         # The same model often has another path on the training machine.

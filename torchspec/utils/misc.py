@@ -93,6 +93,15 @@ def default_eagle3_aux_layer_ids(num_layers: int) -> List[int]:
     return [1, num_layers // 2 - 1, num_layers - 4]
 
 
+def eagle3_num_aux_layers(draft_config) -> int:
+    """How many captured layers an EAGLE3 draft takes as input."""
+    count = getattr(draft_config, "num_aux_hidden_states", None)
+    if count is None:
+        eagle_config = getattr(draft_config, "eagle_config", None) or {}
+        count = len(eagle_config.get("eagle_aux_hidden_state_layer_ids") or []) or 3
+    return count
+
+
 def resolve_target_num_hidden_layers(
     args: argparse.Namespace, *, local_files_only: bool = True
 ) -> int | None:
