@@ -77,4 +77,7 @@ RUN MOONCAKE_VERSION="$(python3 -c 'from importlib.metadata import version; prin
     ldd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/mooncake/engine.so" \
       | grep -q 'libcudart.so.13'
 
+# Import from outside the checkout, so this fails if the wheel is missing modules.
+RUN cd / && python3 -c "import torchspec.models.target, torchspec.train_entry"
+
 WORKDIR /root/torchspec
