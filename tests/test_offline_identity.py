@@ -374,6 +374,27 @@ def test_resume_refuses_a_list_that_training_would_refuse(
     _open(tmp_path / "data", "pt", args(now, layers))
 
 
+@pytest.mark.parametrize(
+    ("before", "layers", "now", "new_layers"),
+    [("trtllm", [3, 2, 1, -1], "hf", [3, 2, 1]), ("hf", [3, 2, 1], "trtllm", [3, 2, 1])],
+)
+def test_resume_does_not_mix_layer_orders(tmp_path, before, layers, now, new_layers):
+    def args(engine, layers):
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    _open(tmp_path / "data", "pt", args(before, layers))
+    with pytest.raises(ValueError, match="in another order"):
+        _open(tmp_path / "data", "pt", args(now, new_layers))
+    _open(tmp_path / "data", "pt", args(before, layers))
+    _open(tmp_path / "sorted", "pt", args(before, [1, 2, 3]))
+    _open(tmp_path / "sorted", "pt", args(now, [1, 2, 3]))
+
+
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "gpt2").mkdir()

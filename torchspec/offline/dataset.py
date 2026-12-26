@@ -180,6 +180,13 @@ class OfflineDataset:
                 f"{before.get('type')} saved layers {saved[0]} and {now.get('type')} saves "
                 f"{saved[1]}"
             )
+        engines = before.get("type"), now.get("type")
+        if not changed and not same_engine and "trtllm" in engines and saved[1] != sorted(saved[1]):
+            # TensorRT-LLM takes the layers as a set, so it may save them in another order.
+            changed.append(
+                f"the engine was {engines[0]} and is now {engines[1]}, which can save layers "
+                f"{saved[1]} in another order"
+            )
         if changed and not self._by_id:
             raise ValueError(
                 f"Offline dataset {self.root} was created with other settings: "
