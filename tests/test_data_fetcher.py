@@ -275,6 +275,30 @@ class TestMooncakeDataset:
         with pytest.raises(RuntimeError, match="Incomplete vLLM PP sample"):
             dataset._load_from_mooncake(sample)
 
+    @pytest.mark.parametrize("missing", [0, 1, 2])
+    def test_vllm_pp_manifest_rejects_missing_layer(self, missing):
+        roles = ["hidden_states", "hidden_states", "last_hidden_states"]
+        manifest = [
+            {"layer_id": layer, "mooncake_key": f"req_layer{layer}", "role": role}
+            for layer, role in enumerate(roles)
+        ]
+        del manifest[missing]
+        store = MagicMock()
+        dataset = MooncakeDataset(MockRayQueue(), store, torch.device("cpu"))
+        sample = TrainSample(
+            mooncake_key="req",
+            tensor_shapes={
+                "hidden_states": (4, 4),
+                "input_ids": (4,),
+                "last_hidden_states": (4, 2),
+            },
+            metadata={"vllm_pp_complete": True, "vllm_pp_layer_manifest": manifest},
+        )
+
+        with pytest.raises(RuntimeError, match="Invalid vLLM PP layer manifest"):
+            dataset._load_from_mooncake(sample)
+        store.get.assert_not_called()
+
     def test_subthreshold_samples_neutralized_not_dropped(self):
         """Empty / sub-min_loss_tokens samples are kept as zero-mask micro-batches,
         not dropped — a per-rank drop would desync FSDP collectives."""
