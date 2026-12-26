@@ -10,7 +10,6 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
-import re
 import shutil
 import stat
 from pathlib import Path
@@ -18,8 +17,10 @@ from typing import Any
 
 import torch
 
+from torchspec.offline.disk_budget import DiskBudget, disk_full_errors
 from torchspec.offline.segment_format import (
     CHECKSUM_IDS,
+    SEGMENT_NAME,
     SegmentFormatError,
     align_up,
     decode_record,
@@ -32,7 +33,6 @@ from torchspec.utils.logging import logger
 SEGMENT_FORMAT_VERSION = 1
 JOURNAL_FILE = "journal.log"
 SEGMENTS_DIR = "segments"
-_SEGMENT_NAME = re.compile(r"seg-(\d{6,})\.dat")
 
 # A commit costs a sync of the data and one of the journal, so samples share it. The limits
 # also bound what a killed capture has to infer again.
@@ -135,7 +135,14 @@ def clear_dataset(root: Path) -> None:
 class SegmentStore:
     """Committed records of one dataset, plus the single writer that may add to them."""
 
-    def __init__(self, root: Path, layout: dict[str, Any], *, verify_data: bool = False) -> None:
+    def __init__(
+        self,
+        root: Path,
+        layout: dict[str, Any],
+        *,
+        verify_data: bool = False,
+        disk: DiskBudget | None = None,
+    ) -> None:
         self.checksum = layout.get("checksum")
         if layout.get("format") != SEGMENT_FORMAT_VERSION or self.checksum not in CHECKSUM_IDS:
             raise ValueError(f"Unsupported segment layout {layout!r}")
@@ -145,6 +152,7 @@ class SegmentStore:
                 "inference.offline.checksum, or capture again with it set."
             )
         self.verify_data = verify_data
+        self.disk = disk or DiskBudget()
         self.alignment = int(layout["alignment"])
         self.segment_bytes = int(layout["segment_bytes"])
         self.root = root
@@ -181,7 +189,7 @@ class SegmentStore:
         ends: dict[str, int] = {}
         for entry in self.entries:
             name = entry["segment"]
-            if _SEGMENT_NAME.fullmatch(name) is None:
+            if SEGMENT_NAME.fullmatch(name) is None:
                 raise SegmentFormatError(f"Invalid segment name {name!r} in {self.journal_path}")
             ends[name] = max(ends.get(name, 0), entry["offset"] + entry["length"])
         for name, end in ends.items():
@@ -213,16 +221,19 @@ class SegmentStore:
         self._journal_fd = fd
         self._journal_size = self._journal_end
 
+    def check_disk(self, new_bytes: int = 0) -> None:
+        """Raise ``DiskFullError`` unless a new segment, or a larger record, still fits."""
+        self.disk.check(self.segments_dir, max(new_bytes, self.segment_bytes))
+
     def _start_segment(self) -> None:
         # A resumed capture also starts a new file, so committed segments are never modified.
         numbers = [
             int(match[1])
             for name in os.listdir(self.segments_dir)
-            if (match := _SEGMENT_NAME.fullmatch(name))
+            if (match := SEGMENT_NAME.fullmatch(name))
         ]
         name = f"seg-{max(numbers, default=-1) + 1:06d}.dat"
         if self._segment_fd is not None:
-            os.fsync(self._segment_fd)
             os.close(self._segment_fd)
             self._segment_fd = None
         self._segment_fd = os.open(
@@ -254,16 +265,22 @@ class SegmentStore:
             checksum=self.checksum,
         )
         extent = align_up(record.length, self.alignment)
+        # A record larger than a segment gets a file of its own.
+        new_segment = self._segment_fd is None or (
+            self._segment_end and self._segment_end + extent > self.segment_bytes
+        )
+        if new_segment:
+            # Commit first, so the finished segment is synced and a full disk loses no sample.
+            self.commit()
+            self.check_disk(extent)
         try:
-            # A record larger than a segment gets a file of its own.
-            if self._segment_fd is None or (
-                self._segment_end and self._segment_end + extent > self.segment_bytes
-            ):
-                self._start_segment()
-            offset = self._segment_end
-            for chunk in record.chunks:
-                _write_all(self._segment_fd, chunk, self._segment_end)
-                self._segment_end += len(chunk)
+            with disk_full_errors(self.root):
+                if new_segment:
+                    self._start_segment()
+                offset = self._segment_end
+                for chunk in record.chunks:
+                    _write_all(self._segment_fd, chunk, self._segment_end)
+                    self._segment_end += len(chunk)
             entry = {
                 "split": split,
                 "data_id": data_id,
@@ -291,10 +308,16 @@ class SegmentStore:
         self.open_writer()
         frame = encode_frame(self._next_seq, self._pending)
         try:
-            os.fsync(self._segment_fd)
-            self._check_journal_unchanged()
-            _write_all(self._journal_fd, frame, self._journal_end)
-            os.fsync(self._journal_fd)
+            with disk_full_errors(self.root):
+                os.fsync(self._segment_fd)
+                self._check_journal_unchanged()
+                try:
+                    _write_all(self._journal_fd, frame, self._journal_end)
+                    os.fsync(self._journal_fd)
+                except BaseException:
+                    # Else a complete frame that never reached the disk counts as a commit.
+                    self._drop_unsynced_frame()
+                    raise
         except BaseException:
             self._failed = True
             raise
@@ -304,6 +327,16 @@ class SegmentStore:
         self.entries += self._pending
         self._pending = []
         self._pending_bytes = 0
+
+    def _drop_unsynced_frame(self) -> None:
+        try:
+            os.ftruncate(self._journal_fd, self._journal_end)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Saving samples to {self.root} failed, and so did removing them from "
+                f"{JOURNAL_FILE}. The last {len(self._pending)} samples may be listed as saved "
+                "without being on the disk."
+            ) from exc
 
     def _check_journal_unchanged(self) -> None:
         """Catch a second writer or an overwrite where the filesystem has no locks."""

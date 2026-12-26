@@ -20,9 +20,11 @@ from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 class OfflineSavingActor:
     """Consume the normal training queues and persist their tensors."""
 
-    def __init__(self, output_dir, mooncake_config, dataset_metadata, input_digests) -> None:
+    def __init__(
+        self, output_dir, mooncake_config, dataset_metadata, input_digests, disk=None
+    ) -> None:
         self.input_digests = input_digests
-        self.dataset = OfflineDataset(output_dir)
+        self.dataset = OfflineDataset(output_dir, disk=disk)
         self.dataset.open_writer()
         try:
             # The driver released the lock for this actor, so another capture may have come between.

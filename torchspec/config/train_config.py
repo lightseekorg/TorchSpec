@@ -295,6 +295,12 @@ def _validate_offline_config(config: DictConfig) -> None:
         raise ValueError(
             f"inference.offline.storage_backend must be 'pt' or 'segment', got {storage_backend!r}"
         )
+    if config.inference.offline.disk_limit_gb is not None and (
+        storage_backend != "segment" and config.inference.inference_engine_type != "offline"
+    ):
+        raise ValueError(
+            "inference.offline.disk_limit_gb requires inference.offline.storage_backend=segment"
+        )
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:
             raise ValueError(

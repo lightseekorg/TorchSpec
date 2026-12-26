@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from torchspec.offline.disk_budget import DiskBudget
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import (
@@ -37,7 +38,7 @@ class OfflineDataset:
     samples into larger files; see :mod:`torchspec.offline.segment_store`. ``checksum``
     writes checksums into a new ``segment`` dataset and verifies them on every load.
     ``capture`` is the :func:`capture_settings` of a run that adds samples; it must match
-    the run that created the dataset.
+    the run that created the dataset. ``disk`` limits what ``segment`` may write.
     """
 
     def __init__(
@@ -50,6 +51,7 @@ class OfflineDataset:
         storage: str = "pt",
         checksum: bool = False,
         capture: dict[str, Any] | None = None,
+        disk: DiskBudget | None = None,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         # Before the overwrite, so an invalid configuration does not delete the old dataset.
@@ -58,6 +60,8 @@ class OfflineDataset:
                 "inference.offline.checksum requires inference.offline.storage_backend=segment"
             )
         if overwrite and self.root.exists():
+            if disk is not None and storage == "segment":
+                disk.check_overwrite(self.root, segment_layout(checksum=checksum)["segment_bytes"])
             clear_dataset(self.root)
 
         metadata_path = self.root / "dataset.json"
@@ -110,7 +114,9 @@ class OfflineDataset:
                 "no checksums. Unset inference.offline.checksum."
             )
         if self.storage == "segment":
-            self._segments = SegmentStore(self.root, self.metadata["segment"], verify_data=checksum)
+            self._segments = SegmentStore(
+                self.root, self.metadata["segment"], verify_data=checksum, disk=disk
+            )
             for row in self._segments.entries:
                 self._add_row(row)
             if create:
@@ -398,6 +404,11 @@ class OfflineDataset:
         except BaseException:
             self.close()
             raise
+
+    def check_disk(self) -> None:
+        """Raise ``DiskFullError`` if there is no room to add samples; ``pt`` has no limit."""
+        if self._segments is not None:
+            self._segments.check_disk()
 
     def flush(self) -> None:
         """Make every appended sample durable; ``pt`` storage has nothing to flush."""

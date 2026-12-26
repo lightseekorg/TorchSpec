@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from ray.exceptions import RayTaskError
 
 from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
@@ -30,6 +31,8 @@ def _args(tmp_path, **overrides):
         "sp_ulysses_size": 1,
         "sp_ring_size": 1,
         "ttt_length": 7,
+        "offline_disk_limit_gb": None,
+        "offline_disk_reserve_gb": 0.0,
     }
     values.update(overrides)
     return Namespace(**values)
@@ -262,6 +265,30 @@ def test_saving_actor_rejects_a_dataset_replaced_since_the_driver_opened_it(tmp_
             with pytest.raises(RuntimeError, match="Another process is writing"):
                 OfflineDataset(tmp_path, create=True, storage=storage)
         actor.close()
+
+
+def test_saving_actor_stops_at_the_disk_limit(tmp_path, monkeypatch):
+    from torchspec.offline import saving_actor
+    from torchspec.offline.disk_budget import DiskBudget, DiskFullError
+    from torchspec.offline.segment_store import segment_layout
+
+    layout = segment_layout(checksum=False) | {"segment_bytes": 8192}  # two samples
+    monkeypatch.setattr("torchspec.offline.dataset.segment_layout", lambda **_: layout)
+    dataset = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage="segment"
+    )
+    dataset.close()
+    actor_class = saving_actor.OfflineSavingActor.__ray_metadata__.modified_class
+    with patch.object(actor_class, "_connect"):
+        actor = actor_class(
+            tmp_path, MagicMock(), dataset.metadata, {}, DiskBudget(limit_gb=8192 / (1 << 30))
+        )
+    sample = {"tensors": _tensors(), "packed_loss_mask": "2,2"}
+    actor.dataset.append("train", data_id="0", **sample)
+    actor.dataset.append("train", data_id="1", **sample)
+    with pytest.raises(DiskFullError):
+        actor.dataset.append("train", data_id="2", **sample)
+    actor.close()
 
 
 def test_a_capture_the_draft_cannot_use_keeps_the_dataset_it_would_overwrite(tmp_path):
@@ -666,6 +693,91 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
         with pytest.raises(ValueError, match="target_model_path was '/models/target/model'"):
             generate.materialize(args, str(tmp_path))
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
+
+
+class _DirectSaver:
+    """The saving actor without Ray and Mooncake: saves ``samples`` missing from the dataset."""
+
+    def __init__(self, samples, output_dir, _mooncake_config, _metadata, _digests, disk):
+        self.dataset = OfflineDataset(output_dir, disk=disk)
+        self.dataset.open_writer()
+        self.left = [name for name in samples if name not in self.dataset.ids("train")]
+        self.set_queues = MagicMock()
+        for name in ("set_queues", "save_from_queue", "flush", "counts", "close"):
+            setattr(self, name, SimpleNamespace(remote=getattr(self, name)))
+
+    def save_from_queue(self, split):
+        try:
+            return self.dataset.append(
+                split, data_id=self.left.pop(0), tensors=_tensors(), packed_loss_mask="2,2"
+            )
+        except Exception as exc:  # as ray.get raises it
+            raise RayTaskError("save", "actor traceback", exc).as_instanceof_cause() from None
+
+    def flush(self):
+        self.dataset.flush()
+
+    def counts(self):
+        return {split: self.dataset.count(split) for split in ("train", "eval")}
+
+    def close(self):
+        self.dataset.close()
+
+
+def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
+    from torchspec.offline import generate
+    from torchspec.offline.segment_store import segment_layout
+
+    layout = segment_layout(checksum=False) | {"segment_bytes": 8192}  # two samples
+    monkeypatch.setattr("torchspec.offline.dataset.segment_layout", lambda **_: layout)
+    args = _args(tmp_path, offline_storage_backend="segment", offline_checksum=False)
+    args.offline_disk_limit_gb = 2 * 8192 / (1 << 30)
+    samples = [str(index) for index in range(7)]
+
+    controller = MagicMock()
+    controller.load_dataset.remote.return_value = 7
+    controller.load_eval_dataset.remote.return_value = 0
+    controller.input_digests.remote.return_value = {"train": dict.fromkeys(samples), "eval": {}}
+    controller.skip_saved.remote.side_effect = lambda saved: (7 - len(saved["train"]), 0)
+    names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
+    names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
+    names += ("AsyncTrainingController", "create_placement_groups", "launch_mooncake_master")
+    names += ("build_mooncake_config", "create_inference_engines", "AsyncInferenceManager")
+    names += ("_safe_training_cleanup", "OfflineSavingActor", "_parse_args")
+    with patch.multiple(generate, **{name: MagicMock() for name in names}):
+        generate.ray.get = lambda value: value
+        generate.AsyncTrainingController.options.return_value.remote.return_value = controller
+        generate.OfflineSavingActor.remote = lambda *actor: _DirectSaver(samples, *actor)
+        cli = Namespace(output=str(tmp_path), overwrite=False, allow_changed_input=False)
+        generate._parse_args.return_value = (cli, args)
+
+        with pytest.raises(SystemExit, match="4 of 7 samples are saved.*disk_limit_gb") as stop:
+            generate.main()
+        assert "actor traceback" not in str(stop.value)
+        assert OfflineDataset(tmp_path).ids("train") == set(samples[:4])
+        generate._safe_training_cleanup.assert_called_once()
+
+        # Without more room, a resume stops before it writes a file or loads the target model.
+        generate.create_inference_engines.reset_mock()
+        generate._save_vocab_mapping.reset_mock()
+        with pytest.raises(SystemExit, match="4 of 7 samples are saved"):
+            generate.main()
+        generate.create_inference_engines.assert_not_called()
+        generate._save_vocab_mapping.assert_not_called()
+
+        args.offline_disk_limit_gb = None
+        generate.main()
+        assert OfflineDataset(tmp_path).ids("train") == set(samples)
+
+        # A complete capture needs no room.
+        args.offline_disk_limit_gb = 2 * 8192 / (1 << 30)
+        generate.main()
+
+        cli.overwrite = True
+        args.offline_disk_limit_gb = 4096 / (1 << 30)
+        with pytest.raises(SystemExit, match="Not overwriting"):
+            generate.main()
+        assert OfflineDataset(tmp_path).ids("train") == set(samples)
 
 
 def test_training_rejects_a_capture_of_other_layers_before_starting_ray(tmp_path):

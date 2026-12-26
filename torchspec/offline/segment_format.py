@@ -29,6 +29,8 @@ from typing import Any
 
 import torch
 
+SEGMENT_NAME = re.compile(r"seg-(\d{6,})\.dat")
+
 RECORD_MAGIC = b"TSSEGREC"
 RECORD_VERSION = 1
 # magic, version, checksum id, descriptor length, data length, record checksum,
