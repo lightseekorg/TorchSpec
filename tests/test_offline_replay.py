@@ -13,9 +13,10 @@ from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.config.preflight import resolve_batch_size
 from torchspec.config.train_config import config_to_flat_args, load_config
 from torchspec.inference.factory import (
+    _largest_sample_size,
     _prepare_offline_replay_engines,
     _replay_segment_size,
-    _warn_if_batch_may_not_fit,
+    _warn_if_step_may_not_fit,
 )
 from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
@@ -650,6 +651,7 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     args.inference_batch_size = 1
     args.max_concurrent_batches = 1
     args.global_batch_size = 1
+    args.draft_model_config_obj = SimpleNamespace(hidden_size=4096)
     node_id = "a" * 56
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock(), MagicMock()]
@@ -660,7 +662,7 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
         patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
     ):
         context.return_value.get_node_id.return_value = node_id
-        config = MooncakeConfig(global_segment_size="8GB", host_buffer_size="1GB")
+        config = MooncakeConfig(global_segment_size="8GB")
         engines, refs = _prepare_offline_replay_engines(args, config)
 
     assert len(engines) == 2
@@ -672,26 +674,44 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
         assert not call.kwargs["scheduling_strategy"].soft
     for engine in engines:
         used = engine.init.remote.call_args.kwargs["mooncake_config"]
-        assert used.global_segment_size == 4.5 * 1024**3
+        # Half of the setting, plus room for the sample the other engine has in progress.
+        assert 4 * 1024**3 < used.global_segment_size < 5 * 1024**3
     assert config.global_segment_size == 8 * 1024**3
 
 
-@pytest.mark.parametrize("engines", [1, 2, 3])
-def test_replay_engines_share_memory_with_room_for_samples_that_wait(engines):
-    config = SimpleNamespace(global_segment_size=64, host_buffer_size=2)
-    samples_per_engine = 4
+@pytest.mark.parametrize("engines", [1, 2, 3, 8])
+@pytest.mark.parametrize("samples_per_engine", [1, 4])
+@pytest.mark.parametrize("total", [30, 34, 39])
+def test_memory_enough_for_one_replay_engine_is_enough_for_several(
+    engines, samples_per_engine, total
+):
+    """Whole samples must fit, since none can span two segments."""
+    sample_size = 10
+    config = SimpleNamespace(global_segment_size=total)
 
-    combined = engines * _replay_segment_size(config, engines, samples_per_engine)
+    segment = _replay_segment_size(config, engines, samples_per_engine, sample_size)
 
-    waiting = (engines - 1) * samples_per_engine * config.host_buffer_size
-    assert 64 + waiting <= combined < 64 + waiting + engines
+    fits_with_one = total // sample_size
+    waiting = (engines - 1) * samples_per_engine
+    assert engines * (segment // sample_size) >= fits_with_one + waiting
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        SimpleNamespace(hidden_size=5120),
+        SimpleNamespace(hidden_size=1024, target_hidden_size=5120),
+    ],
+)
+def test_largest_sample_uses_the_target_hidden_size(draft):
+    config = MooncakeConfig(max_seq_len=16384, num_aux_layers=5)  # hidden_dim left at 4096
+    size = _largest_sample_size(Namespace(draft_model_config_obj=draft), config)
+    assert size == 16384 * (5120 * 6 * 2 + 8)
 
 
 @pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])
 def test_warns_when_a_training_step_may_not_fit_in_mooncake(accumulation_steps, warns):
-    config = MooncakeConfig(
-        global_segment_size="1GB", max_seq_len=8192, hidden_dim=4096, num_aux_layers=3
-    )  # the longest sample takes about 0.25 GiB
+    config = MooncakeConfig(global_segment_size="1GB")
     args = Namespace(
         training_num_nodes=1,
         training_num_gpus_per_node=1,
@@ -700,7 +720,7 @@ def test_warns_when_a_training_step_may_not_fit_in_mooncake(accumulation_steps, 
     )
     resolve_batch_size(args)
     with patch("torchspec.inference.factory.logger.warning") as warning:
-        _warn_if_batch_may_not_fit(args, config)
+        _warn_if_step_may_not_fit(args, config, sample_size=256 * 1024**2)
     assert warning.called == warns
 
 
