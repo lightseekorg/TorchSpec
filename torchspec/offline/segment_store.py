@@ -122,12 +122,12 @@ def clear_dataset(root: Path) -> None:
     try:
         # First, so an interrupted delete does not leave a dataset that lists missing samples.
         os.ftruncate(fd, 0)
+        os.fsync(fd)
         for path in root.iterdir():
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             elif path.name != JOURNAL_FILE:
                 path.unlink()
-        os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -202,7 +202,8 @@ class SegmentStore:
         try:
             if os.fstat(fd).st_size != self._journal_size:
                 raise RuntimeError(f"{self.root} changed after it was opened; reopen it")
-            os.ftruncate(fd, self._journal_end)
+            if self._journal_end < self._journal_size:
+                os.ftruncate(fd, self._journal_end)
             os.fsync(fd)
             _sync_dir(self.root)
             self._segments_dir_fd = os.open(self.segments_dir, os.O_RDONLY)

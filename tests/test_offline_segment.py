@@ -727,6 +727,33 @@ def test_dataset_settings_are_synced_before_the_journal_exists(tmp_path, monkeyp
     assert (settings.st_ino, settings.st_size, False) in synced
 
 
+def test_reopening_a_complete_capture_leaves_the_journal_alone(tmp_path):
+    """The eval cache is rebuilt when the journal's modification time changes."""
+    _write(tmp_path, range(1))
+    journal = tmp_path / "journal.log"
+    os.utime(journal, ns=(1, 1))
+
+    _create(tmp_path).close()
+
+    assert journal.stat().st_mtime_ns == 1
+
+
+def test_overwrite_syncs_the_empty_journal_before_deleting_samples(tmp_path, monkeypatch):
+    _write(tmp_path, range(1))
+    (segment,) = (tmp_path / "segments").iterdir()
+    synced = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        real_fsync(fd)
+        synced.append((os.fstat(fd).st_ino, os.fstat(fd).st_size, segment.exists()))
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    segment_store.clear_dataset(tmp_path)
+
+    assert ((tmp_path / "journal.log").stat().st_ino, 0, True) in synced
+
+
 def test_storage_backend_must_match_an_existing_dataset(tmp_path):
     _write(tmp_path, range(1))
 

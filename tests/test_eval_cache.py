@@ -64,6 +64,17 @@ def test_prefill_cache_key_tracks_sharding_and_sample_representation(settings, c
     assert before != after
 
 
+def test_prefill_cache_key_tracks_checksum_verification():
+    """Otherwise batches cached without verification would skip it."""
+    offline = {"inference_engine_type": "offline", "offline_data_path": ""}
+    offline["last_hidden_states_prenorm"] = True
+    unset, off, on = (
+        eval_utils._build_eval_cache_key(_args(**offline, **checksum), eval_dataset_size=4)
+        for checksum in ({}, {"offline_checksum": False}, {"offline_checksum": True})
+    )
+    assert unset == off != on
+
+
 def test_prefill_cache_key_is_stable_and_tracks_sample_count():
     args = _args()
     key = eval_utils._build_eval_cache_key(args, eval_dataset_size=4)
