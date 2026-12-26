@@ -1358,6 +1358,7 @@ def validate_offline_dataset_config(
     args: argparse.Namespace,
     draft_model_config: Any | None = None,
     warnings: list[str] | None = None,
+    allow_remote_target_config: bool = True,
 ) -> dict[str, str]:
     """Validate offline replay dataset metadata on CPU.
 
@@ -1371,7 +1372,9 @@ def validate_offline_dataset_config(
         args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
     )
     configure_offline_args(offline_dataset, args)
-    capture_warnings = check_training_capture(offline_dataset, args)
+    capture_warnings = check_training_capture(
+        offline_dataset, args, local_files_only=not allow_remote_target_config
+    )
     if warnings is not None:
         warnings.extend(capture_warnings)
     metadata_path = offline_dataset.root / "dataset.json"
@@ -1792,7 +1795,10 @@ def resolve_and_validate_config(
     prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
     offline_warnings: list[str] = []
     offline_sources = validate_offline_dataset_config(
-        flat_args, draft_model_config, warnings=offline_warnings
+        flat_args,
+        draft_model_config,
+        warnings=offline_warnings,
+        allow_remote_target_config=allow_remote_target_config,
     )
     sources.update(offline_sources)
     if (

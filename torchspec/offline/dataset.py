@@ -162,12 +162,16 @@ class OfflineDataset:
         # Two engines can save different layers for one list, and one engine the same layers for
         # two lists.
         saved = _saved_layers(recorded), _saved_layers(capture)
+        same_layers = saved[0] == saved[1] and (
+            # Training will read the new list by the rules of the recorded engine.
+            same_engine or saved[0] == _saved_layers({**capture, "engine": before})
+        )
         changed = [
             f"{name} was {recorded.get(name)!r} and is now {value!r}"
             for name, value in capture.items()
             if name != "engine"
             and recorded.get(name) != value
-            and not (name == "aux_hidden_states_layers" and saved[0] == saved[1])
+            and not (name == "aux_hidden_states_layers" and same_layers)
         ]
         # Without a depth, the saved layers of one of the runs are only a guess.
         unknown = None in (before.get("layer_limit"), now.get("layer_limit"))
@@ -499,10 +503,13 @@ def check_draft_layers(capture: dict[str, Any], draft, *, source: str = "This ca
         )
 
 
-def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
+def check_training_capture(
+    dataset: OfflineDataset, args, *, local_files_only: bool = False
+) -> list[str]:
     """Reject a capture of other layers than training expects; return warnings.
 
-    Call it once ``args`` holds the final layers.
+    Call it once ``args`` holds the final layers. ``local_files_only`` keeps it from reading the
+    target config from the Hugging Face Hub.
     """
     recorded = dataset.metadata.get("capture")
     if recorded is None:
@@ -510,7 +517,7 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     engine = dict(recorded.get("engine") or {})
     if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
         # The capture could not read the target config, or is older than this field.
-        depth = get_target_num_hidden_layers(args)
+        depth = get_target_num_hidden_layers(args, local_files_only=local_files_only)
         if depth:
             engine["layer_limit"] = depth + _LAYER_LIMIT_OFFSETS[engine["type"]]
         recorded = {**recorded, "engine": engine}

@@ -125,16 +125,18 @@ def resolve_target_num_hidden_layers(
         return None
 
 
-def get_target_num_hidden_layers(args) -> int | None:
+def get_target_num_hidden_layers(args, *, local_files_only: bool = False) -> int | None:
     """Read target depth, through the config class if the config data does not state it."""
-    depth = resolve_target_num_hidden_layers(args, local_files_only=False)
-    if depth:
+    depth = resolve_target_num_hidden_layers(args, local_files_only=local_files_only)
+    target_model_path = getattr(args, "target_model_path", None)
+    if depth or not target_model_path:
         return depth
     # A config may leave the depth to its class, or name it differently. Most engines also read it
     # from the default cache, not from model_download_dir.
     try:
         config = AutoConfig.from_pretrained(
-            args.target_model_path,
+            str(Path(target_model_path).expanduser()),
+            local_files_only=local_files_only,
             trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
         )
     except (OSError, ValueError):

@@ -10,6 +10,7 @@ import torch
 from omegaconf import OmegaConf
 from PIL import Image
 
+from torchspec.config.preflight import validate_offline_dataset_config
 from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.models.draft.dflash import DFlashConfig
 from torchspec.offline.dataset import (
@@ -19,6 +20,7 @@ from torchspec.offline.dataset import (
     check_training_capture,
     input_digest,
 )
+from torchspec.utils.misc import get_target_num_hidden_layers
 
 STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
 
@@ -346,6 +348,64 @@ def test_resume_refuses_a_target_whose_depth_changed(tmp_path, storage):
         _open(data, storage, args)
     config.unlink()
     _open(data, storage, args).close()  # Nothing to compare with.
+
+
+@pytest.mark.parametrize(
+    ("before", "layers", "now", "new_layers"),
+    [("hf", [1, 17, 32], "trtllm", [1, 17, 32, -1]), ("sgl", [1, 17, 32], "vllm", [1, 17, 32, 35])],
+)
+def test_resume_refuses_a_list_that_training_would_refuse(
+    tmp_path, before, layers, now, new_layers
+):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+
+    def args(engine, layers):
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    dataset = _open(tmp_path / "data", "pt", args(before, layers))
+    with pytest.raises(ValueError, match="training expects layers"):
+        check_training_capture(dataset, args("offline", new_layers))
+    with pytest.raises(ValueError, match="aux_hidden_states_layers was"):
+        _open(tmp_path / "data", "pt", args(now, new_layers))
+    _open(tmp_path / "data", "pt", args(now, layers))
+
+
+def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "gpt2").mkdir()
+    config = {"model_type": "gpt2", "n_layer": 36}  # No literal num_hidden_layers.
+    (tmp_path / "gpt2" / "config.json").write_text(json.dumps(config))
+    assert get_target_num_hidden_layers(Namespace(target_model_path="~/gpt2")) == 36
+    assert get_target_num_hidden_layers(Namespace(target_model_path=None)) is None
+
+
+def test_validation_does_not_read_the_target_config_from_the_hub(tmp_path):
+    args = _args(
+        target_model_path="example-org/not-cached",
+        inference_engine_type="vllm",
+    )
+    allowed = []
+
+    def read(*_args, local_files_only=False, **_kwargs):
+        allowed.append(not local_files_only)
+        raise OSError("not cached")
+
+    with (
+        patch("transformers.PretrainedConfig.get_config_dict", side_effect=read),
+        patch("transformers.AutoConfig.from_pretrained", side_effect=read),
+    ):
+        _open(tmp_path / "data", "pt", args)
+        training = {"inference_engine_type": "offline", "offline_data_path": tmp_path / "data"}
+        training = Namespace(**{**vars(args), **training})
+        allowed.clear()
+        validate_offline_dataset_config(training, allow_remote_target_config=False)
+        assert allowed == [False, False]
+        validate_offline_dataset_config(training)
+        assert allowed[2:] == [True, True]
 
 
 def test_training_accepts_a_capture_made_without_the_target_depth(tmp_path):
