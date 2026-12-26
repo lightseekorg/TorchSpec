@@ -1,0 +1,295 @@
+"""Tests that a resumed capture continues the one it started as."""
+
+import io
+import json
+from argparse import Namespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    capture_settings,
+    check_training_capture,
+    input_digest,
+)
+
+STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
+
+
+def _args(**overrides):
+    values = {"target_model_path": "org/model", "aux_hidden_states_layers": [1, 2, 3]}
+    return Namespace(**{**values, **overrides})
+
+
+def _open(root, storage, args=None, **kwargs):
+    return OfflineDataset(
+        root,
+        create=True,
+        last_hidden_states_prenorm=False,
+        storage=storage,
+        capture=capture_settings(args or _args()),
+        **kwargs,
+    )
+
+
+def _append(dataset, data_id, digest):
+    tensors = {"input_ids": torch.arange(4)[None], "hidden_states": torch.zeros(1, 4, 6)}
+    dataset.append(
+        "train", data_id=data_id, tensors=tensors, packed_loss_mask="2,2", input_digest=digest
+    )
+
+
+@pytest.fixture
+def warnings():
+    messages = []
+    with patch("torchspec.offline.dataset.logger") as logger:
+        logger.warning.side_effect = lambda message, *args: messages.append(message % args)
+        yield messages
+
+
+@STORAGES
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("target_model_path", "org/other"),
+        ("aux_hidden_states_layers", [1, 2, 4]),
+        ("store_last_hidden_states", False),
+    ],
+)
+def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
+    _open(tmp_path, storage).close()
+    with pytest.raises(
+        ValueError, match="no saved samples yet.*deletes everything in that directory"
+    ):
+        _open(tmp_path, storage, _args(**{name: value}))
+
+    dataset = _open(tmp_path, storage)
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    with pytest.raises(ValueError, match=f"captured with other settings: {name} was"):
+        _open(tmp_path, storage, _args(**{name: value}))
+    _open(tmp_path, storage).close()
+    _open(tmp_path, storage, _args(**{name: value}), overwrite=True).close()
+
+
+@STORAGES
+def test_resume_warns_about_other_engine_options(tmp_path, storage, warnings):
+    from omegaconf import OmegaConf
+
+    def args(tokenizer):
+        extra = OmegaConf.create({"tokenizer": tokenizer, "hf_token": "secret-value"})
+        return _args(inference_engine_type="sgl", sglang_extra_args=extra)
+
+    dataset = _open(tmp_path, storage, args("one"))
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    _open(tmp_path, storage, args("one")).close()
+    assert warnings == []
+    assert "secret-value" not in (tmp_path / "dataset.json").read_text()
+    _open(tmp_path, storage, args("two")).close()
+    assert "settings: tokenizer. Make sure" in warnings.pop()
+    _open(tmp_path, storage, _args(inference_engine_type="hf")).close()
+    assert "engine (sgl before, hf now), hf_token, tokenizer" in warnings.pop()
+
+
+@STORAGES
+def test_resume_compares_the_input_of_saved_samples(tmp_path, storage, warnings):
+    dataset = _open(tmp_path, storage)
+    _append(dataset, "a", "digest-a")
+    _append(dataset, "b", "digest-b")
+    dataset.close()
+
+    resumed = _open(tmp_path, storage)
+    # A dataset may grow between runs.
+    same = {"a": "digest-a", "b": "digest-b"}
+    resumed.check_inputs({"train": {**same, "c": "digest-c"}, "eval": {}})
+    assert warnings == []
+    with pytest.raises(ValueError, match="1 samples .* for example 'b'"):
+        resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}})
+    resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}}, allow_changed=True)
+    assert "'b'" in warnings.pop() and warnings == []
+    resumed.check_inputs({"train": {"a": "digest-a"}, "eval": {}})
+    assert "1 samples" in warnings[0] and "draft vocabulary" in warnings.pop()
+    # Media without a stable encoding has no digest to compare.
+    resumed.check_inputs({"train": {**same, "b": None}, "eval": {}})
+    assert "1 samples" in warnings[0] and "cannot check" in warnings.pop()
+
+
+@STORAGES
+def test_a_capture_without_identity_resumes_with_warnings(tmp_path, storage, warnings):
+    dataset = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
+    )
+    _append(dataset, "a", None)
+    dataset.close()
+
+    resumed = _open(tmp_path, storage)
+    resumed.check_inputs({"train": {"a": "digest"}, "eval": {}})
+    resumed.close()
+
+    assert "does not record which model" in warnings[0]
+    assert "have no digest to compare" in warnings[1]
+    assert check_training_capture(resumed, _args(target_model_path="other")) == []
+
+
+def test_training_checks_layers_and_warns_about_another_model_path(tmp_path):
+    dataset = _open(tmp_path, "pt")
+
+    assert check_training_capture(dataset, _args()) == []
+    # A config that names no layers accepts whichever ones were captured.
+    assert check_training_capture(dataset, _args(aux_hidden_states_layers=None)) == []
+    (warning,) = check_training_capture(dataset, _args(target_model_path="/models/model"))
+    assert "'org/model'" in warning and "'/models/model'" in warning
+    with pytest.raises(ValueError, match=r"layers \[1, 2, 3\], but"):
+        check_training_capture(dataset, _args(aux_hidden_states_layers=[1, 2]))
+
+
+def test_a_capture_with_default_layers_records_the_layers_it_captured(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "llama", "num_hidden_layers": 32}))
+    capture = _args(target_model_path=str(model), aux_hidden_states_layers=None)
+    dataset = _open(tmp_path / "data", "pt", capture)
+
+    training = {"target_model_path": str(model)}
+    assert (
+        check_training_capture(dataset, _args(**training, aux_hidden_states_layers=[1, 15, 28]))
+        == []
+    )
+    with pytest.raises(ValueError, match=r"layers \[1, 15, 28\], but training expects"):
+        check_training_capture(dataset, _args(**training, aux_hidden_states_layers=[2, 15, 28]))
+
+
+def test_default_layers_need_a_readable_target_config(tmp_path):
+    args = _args(target_model_path=str(tmp_path / "mistyped"), aux_hidden_states_layers=None)
+    with pytest.raises(ValueError, match="mistyped.*could not be read"):
+        capture_settings(args)
+
+
+def test_default_layers_never_run_the_models_own_config_code(tmp_path):
+    marker = tmp_path / "ran"
+    (tmp_path / "configuration_custom.py").write_text(f"open({str(marker)!r}, 'w')\n")
+    config = {"model_type": "custom", "num_hidden_layers": 32}
+    config["auto_map"] = {"AutoConfig": "configuration_custom.CustomConfig"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    args = _args(target_model_path=str(tmp_path), aux_hidden_states_layers=None)
+    assert capture_settings(args)["aux_hidden_states_layers"] == [1, 15, 28]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(("engine", "saved"), [("vllm", [1, 17, 32]), ("sgl", [1, 17, 32, 35])])
+def test_capture_settings_leave_out_the_layer_vllm_saves_separately(tmp_path, engine, saved):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type=engine,
+    )
+    assert capture_settings(args)["aux_hidden_states_layers"] == saved
+
+
+def test_capture_settings_accept_config_lists():
+    from omegaconf import OmegaConf
+
+    layers = OmegaConf.create([1, 2, 3])
+    settings = capture_settings(_args(aux_hidden_states_layers=layers))
+    assert json.loads(json.dumps(settings)) == capture_settings(_args())
+
+
+def test_input_digest_covers_everything_the_model_and_loss_see():
+    sample = {
+        "data_id": "a",
+        "input_ids": torch.arange(4),
+        "packed_loss_mask": "2,2",
+        "formatted_prompt": "text",
+        "multimodal_inputs": None,
+        "metadata": {"source": "x"},
+    }
+    digest = input_digest(sample)
+
+    assert digest == input_digest({**sample, "input_ids": [0, 1, 2, 3], "metadata": {}})
+    changes = {
+        "input_ids": torch.arange(5),
+        "packed_loss_mask": "1,3",
+        "formatted_prompt": "other",
+        "multimodal_inputs": {"images": ["a.png"]},
+    }
+    changed = [input_digest({**sample, name: value}) for name, value in changes.items()]
+    # Deferred tokenization has no input_ids.
+    changed.append(input_digest({**sample, "input_ids": None}))
+    assert len({digest, *changed}) == len(changes) + 2
+
+
+def test_input_digest_covers_which_turns_a_later_built_mask_supervises():
+    def digest(mask, **metadata):
+        sample = {"input_ids": None, "formatted_prompt": "text", "packed_loss_mask": mask}
+        return input_digest({**sample, "metadata": metadata})
+
+    assert digest(None, has_thinking=True) != digest(None, has_thinking=False)
+    assert digest(None, has_thinking=True) == digest(None, has_thinking=True, source="x")
+    # A stored mask already holds the decision.
+    assert digest("2,2", has_thinking=True) == digest("2,2", has_thinking=False)
+
+
+def _media_sample(image):
+    media = {"images": [image], "videos": None}
+    return {"input_ids": None, "formatted_prompt": "text", "multimodal_inputs": media}
+
+
+@pytest.mark.parametrize("mode", ["RGB", "P"])
+def test_input_digest_of_a_decoded_image_depends_on_its_pixels_only(mode):
+    from PIL import Image
+
+    def load(color):
+        stream = io.BytesIO()
+        Image.new("RGB", (4, 3), color).convert(mode).save(stream, "PNG")
+        return Image.open(stream)
+
+    # Both stay alive, so they cannot share an address.
+    first, again, other = load("red"), load("red"), load("blue")
+    assert input_digest(_media_sample(first)) == input_digest(_media_sample(again))
+    assert input_digest(_media_sample(first)) != input_digest(_media_sample(other))
+    raw = {name: {"bytes": name, "path": None} for name in (b"one", b"two")}
+    assert input_digest(_media_sample(raw[b"one"])) != input_digest(_media_sample(raw[b"two"]))
+
+
+def test_a_sample_without_a_stable_encoding_has_no_digest():
+    assert input_digest(_media_sample(object())) is None
+
+
+def test_controller_digests_use_the_captured_ids():
+    from torchspec.controller.training_controller import AsyncTrainingController
+
+    # Another test module may have replaced ray.remote before this class was imported.
+    metadata = getattr(AsyncTrainingController, "__ray_metadata__", None)
+    controller_class = metadata.modified_class if metadata else AsyncTrainingController
+    args = Namespace(per_dp_rank_batch_size=1, inference_engine_type="sgl")
+    with patch("torchspec.controller.training_controller.Queue", side_effect=lambda: MagicMock()):
+        controller = controller_class(args, dp_size=1)
+    first, second = ({"data_id": 7, "input_ids": torch.arange(n)} for n in (3, 4))
+    controller._stored_eval_dataset = [first]
+
+    # Only one sample per id is saved, and which one depends on timing, so the digest covers both.
+    controller._stored_dataset = [first, second]
+    digests = controller.input_digests()
+    assert digests["eval"] == {"eval_7": input_digest(first)}
+    assert digests["train"] == {"7": input_digest(second, previous=input_digest(first))}
+
+    controller._stored_dataset = [{**_media_sample(object()), "data_id": 7}, second]
+    assert controller.input_digests()["train"] == {"7": None}
+
+    # The engine truncates text it tokenizes itself.
+    controller._stored_dataset = [{"data_id": 7, "input_ids": None, "formatted_prompt": "text"}]
+    limits = {}
+    for args.max_seq_length in (128, 256):
+        limits[args.max_seq_length] = controller.input_digests()
+    assert limits[128]["train"] != limits[256]["train"]
+    assert limits[128]["eval"] == limits[256]["eval"] == digests["eval"]
+
+
+def test_input_digest_covers_the_length_limit_when_the_engine_expands_media():
+    sample = {"input_ids": [1, 2], "packed_loss_mask": None, "multimodal_inputs": {"images": ["a"]}}
+    assert input_digest(sample, max_seq_length=128) != input_digest(sample, max_seq_length=256)

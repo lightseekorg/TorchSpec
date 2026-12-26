@@ -637,7 +637,7 @@ def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config
     return True
 
 
-def _resolve_target_num_hidden_layers(
+def resolve_target_num_hidden_layers(
     args: argparse.Namespace, *, local_files_only: bool = True
 ) -> int | None:
     """Read target depth from configuration data without loading model code."""
@@ -719,6 +719,7 @@ def _resolve_dflash_target_depths(
     *,
     algo: str,
     fetch_target_config: bool,
+    require_target_config: bool,
 ) -> tuple[int | None, int | None]:
     """Return the draft-declared and target-resolved decoder depths."""
     raw_target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
@@ -729,10 +730,10 @@ def _resolve_dflash_target_depths(
         else None
     )
     target_path = getattr(args, "target_model_path", None)
-    resolved_target_depth = _resolve_target_num_hidden_layers(
+    resolved_target_depth = resolve_target_num_hidden_layers(
         args, local_files_only=not fetch_target_config
     )
-    if resolved_target_depth is None and fetch_target_config and target_path:
+    if resolved_target_depth is None and require_target_config and target_path:
         raise ValueError(
             f"Could not resolve {algo} target model depth from model.target_model_path="
             f"{target_path!r}. Supply a readable target config before launching training."
@@ -784,7 +785,9 @@ def _configure_dflash_capture(
         args,
         draft_model_config,
         algo=algo,
-        fetch_target_config=allow_remote_target_config and engine_type != "offline",
+        fetch_target_config=allow_remote_target_config,
+        # Offline training starts no engine here, so only the trainers must be able to read it.
+        require_target_config=allow_remote_target_config and engine_type != "offline",
     )
     target_path = getattr(args, "target_model_path", None)
     effective_target_num_hidden = (
@@ -1363,7 +1366,9 @@ def validate_checkpoint_config(args: argparse.Namespace) -> tuple[CheckpointPlan
 
 
 def validate_offline_dataset_config(
-    args: argparse.Namespace, draft_model_config: Any | None = None
+    args: argparse.Namespace,
+    draft_model_config: Any | None = None,
+    warnings: list[str] | None = None,
 ) -> dict[str, str]:
     """Validate offline replay dataset metadata on CPU.
 
@@ -1373,12 +1378,19 @@ def validate_offline_dataset_config(
     if getattr(args, "inference_engine_type", None) != "offline":
         return {}
 
-    from torchspec.offline.dataset import OfflineDataset, configure_offline_args
+    from torchspec.offline.dataset import (
+        OfflineDataset,
+        check_training_capture,
+        configure_offline_args,
+    )
 
     offline_dataset = OfflineDataset(
         args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
     )
     configure_offline_args(offline_dataset, args)
+    capture_warnings = check_training_capture(offline_dataset, args)
+    if warnings is not None:
+        warnings.extend(capture_warnings)
     metadata_path = offline_dataset.root / "dataset.json"
     derived_sources = {
         "inference.last_hidden_states_prenorm": f"offline_dataset:{metadata_path}",
@@ -1795,7 +1807,10 @@ def resolve_and_validate_config(
         validate_eagle3_config(flat_args)
 
     prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
-    offline_sources = validate_offline_dataset_config(flat_args, draft_model_config)
+    offline_warnings: list[str] = []
+    offline_sources = validate_offline_dataset_config(
+        flat_args, draft_model_config, warnings=offline_warnings
+    )
     sources.update(offline_sources)
     if (
         "inference.last_hidden_states_prenorm" not in offline_sources
@@ -1805,7 +1820,7 @@ def resolve_and_validate_config(
         sources["inference.last_hidden_states_prenorm"] = "derived"
 
     checkpoint_plan, checkpoint_warnings = validate_checkpoint_config(flat_args)
-    warnings = [*dflash_warnings, *checkpoint_warnings]
+    warnings = [*dflash_warnings, *offline_warnings, *checkpoint_warnings]
     if (
         "inference.last_hidden_states_prenorm" in offline_sources
         and raw_last_hs_prenorm is not None

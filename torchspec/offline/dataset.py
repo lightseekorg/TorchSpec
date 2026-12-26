@@ -11,9 +11,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
+from torchspec.utils.logging import logger
+from torchspec.utils.misc import default_eagle3_aux_layer_ids
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -28,6 +32,8 @@ class OfflineDataset:
     ``manifest.jsonl`` and self-describing ``samples/*.pt`` files. ``segment`` packs
     samples into larger files; see :mod:`torchspec.offline.segment_store`. ``checksum``
     writes checksums into a new ``segment`` dataset and verifies them on every load.
+    ``capture`` is the :func:`capture_settings` of a run that adds samples; it must match
+    the run that created the dataset.
     """
 
     def __init__(
@@ -39,6 +45,7 @@ class OfflineDataset:
         overwrite: bool = False,
         storage: str = "pt",
         checksum: bool = False,
+        capture: dict[str, Any] | None = None,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         # Before the overwrite, so an invalid configuration does not delete the old dataset.
@@ -56,6 +63,8 @@ class OfflineDataset:
                 "version": _SCHEMA_VERSIONS[storage],
                 "last_hidden_states_prenorm": last_hidden_states_prenorm,
             }
+            if capture is not None:
+                metadata["capture"] = capture
             if storage == "segment":
                 # The id tells a dataset from a replacement with the same settings.
                 metadata.update(
@@ -101,6 +110,8 @@ class OfflineDataset:
             for row in self._segments.entries:
                 self._add_row(row)
             if create:
+                if capture is not None:
+                    self._check_capture(capture)
                 self.open_writer()
             return
         manifest = self.root / "manifest.jsonl"
@@ -125,8 +136,100 @@ class OfflineDataset:
                         "file": row["file"],
                         "seq_len": row["seq_len"],
                     }
+                    if "input_digest" in row:
+                        item["input_digest"] = row["input_digest"]
                     self._rows[split].append(item)
                     self._by_id[data_id] = item
+        if create and capture is not None:
+            self._check_capture(capture)
+
+    def _check_capture(self, capture: dict[str, Any]) -> None:
+        """Refuse to add samples made with other settings than the ones already here."""
+        recorded = self.metadata.get("capture")
+        if recorded is None:
+            logger.warning(
+                "%s does not record which model it was captured with, so this run cannot check "
+                "that it uses the same one",
+                self.root,
+            )
+            return
+        changed = [
+            f"{name} was {recorded.get(name)!r} and is now {value!r}"
+            for name, value in capture.items()
+            if name != "engine" and recorded.get(name) != value
+        ]
+        if changed and not self._by_id:
+            raise ValueError(
+                f"Offline dataset {self.root} was created with other settings: "
+                f"{'; '.join(changed)}. It has no saved samples yet. To replace it, pass "
+                "--overwrite, which deletes everything in that directory."
+            )
+        if changed:
+            raise ValueError(
+                f"Offline dataset {self.root} was captured with other settings: "
+                f"{'; '.join(changed)}. Restore them, capture to a new path, or replace the "
+                "dataset with --overwrite. If the same model only moved, update "
+                "capture.target_model_path in dataset.json."
+            )
+        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
+        old, new = before.get("extra_args") or {}, now.get("extra_args") or {}
+        different = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+        if before.get("type") != now.get("type"):
+            different.insert(0, f"engine ({before.get('type')} before, {now.get('type')} now)")
+        if different:
+            # Most engine options only affect speed or memory, and nothing here can tell which.
+            logger.warning(
+                "%s was captured with other inference settings: %s. Make sure they do not change "
+                "the hidden states or the tokens",
+                self.root,
+                ", ".join(different),
+            )
+
+    def check_inputs(
+        self, digests: dict[str, dict[str, str | None]], *, allow_changed: bool = False
+    ) -> int:
+        """Refuse to resume when a saved sample was made from a different model input.
+
+        ``digests`` maps each split to the :func:`input_digest` of every sample in this run.
+        ``allow_changed`` warns instead, and keeps the saved samples. Returns how many changed.
+        """
+        changed, unchecked, absent = [], 0, 0
+        for split, rows in self._rows.items():
+            for row in rows:
+                current = digests[split].get(row["data_id"])
+                if row["data_id"] not in digests[split]:
+                    absent += 1
+                elif current is None or "input_digest" not in row:
+                    unchecked += 1
+                elif row["input_digest"] != current:
+                    changed.append(row["data_id"])
+        if changed:
+            message = (
+                f"{len(changed)} samples saved in {self.root} have different input in this run, "
+                f"for example {changed[0]!r}."
+            )
+            if not allow_changed:
+                raise ValueError(
+                    f"{message} The data, tokenizer, chat template or a dataset setting changed, "
+                    "or the template prints the current date. Restore it, capture to a new path, "
+                    "or replace the dataset with --overwrite. If the difference does not matter, "
+                    "keep the saved samples with --allow-changed-input."
+                )
+            logger.warning("%s Keeping them, as --allow-changed-input asks", message)
+        if unchecked:
+            logger.warning(
+                "%d samples saved in %s have no digest to compare, so this run cannot check them",
+                unchecked,
+                self.root,
+            )
+        if absent:
+            logger.warning(
+                "%d samples saved in %s are not in this run's data. Training will still use them, "
+                "but a reduced draft vocabulary is chosen from this run's data alone",
+                absent,
+                self.root,
+            )
+        return len(changed)
 
     def _add_row(self, row: dict[str, Any]) -> None:
         self._rows[row["split"]].append(row)
@@ -173,6 +276,7 @@ class OfflineDataset:
         tensors: dict[str, torch.Tensor | None],
         packed_loss_mask: str | None,
         metadata: dict[str, Any] | None = None,
+        input_digest: str | None = None,
     ) -> bool:
         if split not in self._rows:
             raise ValueError(f"Unknown offline split: {split!r}")
@@ -197,6 +301,7 @@ class OfflineDataset:
                 tensors=saved,
                 packed_loss_mask=packed_loss_mask,
                 metadata=dict(metadata or {}),
+                input_digest=input_digest,
             )
             self._add_row(row)
             return True
@@ -225,6 +330,8 @@ class OfflineDataset:
             "file": relative.as_posix(),
             "seq_len": int(saved["input_ids"].numel()),
         }
+        if input_digest is not None:
+            row["input_digest"] = input_digest
         with (self.root / "manifest.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row) + "\n")
             stream.flush()
@@ -265,3 +372,109 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
     if value is None:
         raise ValueError("Offline dataset does not declare last_hidden_states_prenorm")
     args.last_hidden_states_prenorm = bool(value)
+
+
+def capture_settings(args) -> dict[str, Any]:
+    """The settings that change what the target model saves for a given input."""
+    layers = getattr(args, "aux_hidden_states_layers", None)
+    engine = getattr(args, "inference_engine_type", None)
+    if layers is None or engine == "vllm":
+        from torchspec.config.preflight import resolve_target_num_hidden_layers
+
+        # Reads data only, so it cannot run a model's own config code.
+        depth = resolve_target_num_hidden_layers(args, local_files_only=False)
+        if layers is None:
+            if not depth:
+                raise ValueError(
+                    "Cannot tell which layers this capture saves, because the config of target "
+                    f"model {str(args.target_model_path)!r} could not be read. Fix "
+                    "model.target_model_path, or set inference.aux_hidden_states_layers."
+                )
+            layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
+        if depth and engine == "vllm":
+            # vLLM saves the final layer as the last hidden state, not with these.
+            layers = [layer for layer in layers if layer < depth - 1]
+    options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
+    if OmegaConf.is_config(options):
+        options = OmegaConf.to_container(options, resolve=True)
+    return {
+        "target_model_path": str(args.target_model_path),
+        "aux_hidden_states_layers": [int(layer) for layer in layers],
+        "store_last_hidden_states": bool(getattr(args, "store_last_hidden_states", True)),
+        # Hashed, because options can hold secrets such as an access token.
+        "engine": {
+            "type": engine,
+            "extra_args": {
+                str(name): hashlib.sha256(
+                    json.dumps(value, sort_keys=True, default=str).encode()
+                ).hexdigest()[:32]
+                for name, value in options.items()
+            },
+        },
+    }
+
+
+def _encode_media(value: Any) -> dict[str, Any]:
+    """JSON form of a decoded media value that is the same in every process."""
+    if isinstance(value, bytes):
+        shape, data = "bytes", value
+    elif isinstance(value, np.ndarray) and not value.dtype.hasobject:
+        shape, data = [value.dtype.str, value.shape], value.tobytes()
+    elif type(value).__module__.startswith("PIL."):  # Pillow is optional.
+        value.load()
+        shape, data = [value.mode, value.size, value.getpalette()], value.tobytes()
+    else:
+        raise TypeError(f"No stable encoding for {type(value).__name__}")
+    return {"media": shape, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def input_digest(
+    sample: dict[str, Any], *, max_seq_length: int | None = None, previous: str = ""
+) -> str | None:
+    """Digest of what the target model and the loss see of one tokenized or formatted sample.
+
+    None if the sample holds media without a stable encoding, such as a video decoder.
+    ``previous`` chains the digests of samples that share a data id.
+    """
+    digest = hashlib.sha256(previous.encode())
+    fields = [sample.get(k) for k in ("formatted_prompt", "packed_loss_mask", "multimodal_inputs")]
+    if sample.get("packed_loss_mask") is None:
+        # Training then builds the mask, and this decides which assistant turns it covers.
+        fields.append((sample.get("metadata") or {}).get("has_thinking"))
+    if sample.get("input_ids") is None or sample.get("multimodal_inputs") is not None:
+        # The engine makes the final tokens, so it is what applies the length limit.
+        fields.append({"max_seq_length": max_seq_length})
+    try:
+        digest.update(json.dumps(fields, sort_keys=True, default=_encode_media).encode())
+    except TypeError:
+        return None
+    input_ids = sample.get("input_ids")
+    if input_ids is not None:
+        digest.update(torch.as_tensor(input_ids, dtype=torch.int64).contiguous().numpy())
+    return digest.hexdigest()[:32]
+
+
+def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
+    """Reject a capture of other layers than training expects; return warnings.
+
+    Call it once ``args`` holds the final layers.
+    """
+    recorded = dataset.metadata.get("capture")
+    if recorded is None:
+        return []
+    captured = recorded["aux_hidden_states_layers"]
+    # A config that names no layers trains on whichever ones were captured.
+    expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
+    if captured and expected and captured != expected:
+        raise ValueError(
+            f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
+            f"training expects layers {expected}"
+        )
+    if recorded["target_model_path"] != str(args.target_model_path):
+        # The same model often has another path on the training machine.
+        return [
+            f"Offline dataset {dataset.root} was captured with target model "
+            f"{recorded['target_model_path']!r}, and training uses "
+            f"{str(args.target_model_path)!r}. Make sure they are the same model."
+        ]
+    return []

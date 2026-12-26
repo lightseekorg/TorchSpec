@@ -240,6 +240,7 @@ class SegmentStore:
         tensors: dict[str, torch.Tensor],
         packed_loss_mask: str | None,
         metadata: dict[str, Any],
+        input_digest: str | None = None,
     ) -> dict[str, Any]:
         """Write one record and return its entry; it is durable after the next commit."""
         self.open_writer()
@@ -272,6 +273,8 @@ class SegmentStore:
                 "checksum": record.checksum,
                 "seq_len": int(tensors["input_ids"].numel()),
             }
+            if input_digest is not None:
+                entry["input_digest"] = input_digest
             self._pending.append(entry)
             self._pending_bytes += extent
         except BaseException:

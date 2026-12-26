@@ -20,7 +20,8 @@ from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 class OfflineSavingActor:
     """Consume the normal training queues and persist their tensors."""
 
-    def __init__(self, output_dir, mooncake_config, dataset_metadata) -> None:
+    def __init__(self, output_dir, mooncake_config, dataset_metadata, input_digests) -> None:
+        self.input_digests = input_digests
         self.dataset = OfflineDataset(output_dir)
         self.dataset.open_writer()
         try:
@@ -63,6 +64,7 @@ class OfflineSavingActor:
                 for key, value in (sample.tensor_dtypes or {}).items()
             }
             metadata = dict(sample.metadata or {})
+            input_digest = self.input_digests[split].get(str(sample.data_id))
             manifest = metadata.get("vllm_pp_layer_manifest")
             if manifest is not None:
                 # Replay writes one packed object, so a saved manifest would send
@@ -78,6 +80,7 @@ class OfflineSavingActor:
                         ),
                         packed_loss_mask=sample.packed_loss_mask,
                         metadata=metadata,
+                        input_digest=input_digest,
                     )
                 finally:
                     remove_vllm_layer_fragments(self.store, manifest)
@@ -95,6 +98,7 @@ class OfflineSavingActor:
                     tensors=output.to_tensor_dict(),
                     packed_loss_mask=sample.packed_loss_mask,
                     metadata=metadata,
+                    input_digest=input_digest,
                 )
             finally:
                 self.store.remove_eagle3_tensors(

@@ -208,6 +208,7 @@ def test_saving_actor_consumes_normal_train_sample(tmp_path):
     actor.dataset.append.return_value = True
     actor.store = MagicMock()
     actor.store.get.return_value.to_tensor_dict.return_value = _tensors()
+    actor.input_digests = {"train": {"train-1": "digest"}}
     actor.queues = {"train": Queue()}
     actor.queues["train"].put(
         TrainSample(
@@ -222,6 +223,7 @@ def test_saving_actor_consumes_normal_train_sample(tmp_path):
 
     assert actor.save_from_queue("train") == 1
     assert actor.dataset.append.call_args.kwargs["data_id"] == "train-1"
+    assert actor.dataset.append.call_args.kwargs["input_digest"] == "digest"
     actor.store.remove_eagle3_tensors.assert_called_once()
 
 
@@ -247,14 +249,14 @@ def test_saving_actor_rejects_a_dataset_replaced_since_the_driver_opened_it(tmp_
         patch.object(saving_actor, "EagleMooncakeStore"),
     ):
         with pytest.raises(RuntimeError, match="replaced"):
-            actor_class(tmp_path, MagicMock(), metadata[True])
+            actor_class(tmp_path, MagicMock(), metadata[True], {})
         saving_actor.EagleMooncakeStore.return_value.setup.side_effect = OSError("no store")
         with pytest.raises(OSError, match="no store"):
-            actor_class(tmp_path, MagicMock(), metadata[False])
+            actor_class(tmp_path, MagicMock(), metadata[False], {})
         saving_actor.EagleMooncakeStore.return_value.setup.side_effect = None
 
         # Neither failure kept the writer lock.
-        actor = actor_class(tmp_path, MagicMock(), metadata[False])
+        actor = actor_class(tmp_path, MagicMock(), metadata[False], {})
         if storage == "segment":
             with pytest.raises(RuntimeError, match="Another process is writing"):
                 OfflineDataset(tmp_path, create=True, storage=storage)
@@ -344,6 +346,7 @@ def _make_saving_actor(dataset, store, sample):
     actor = object.__new__(OfflineSavingActor.__ray_metadata__.modified_class)
     actor.dataset = dataset
     actor.store = store
+    actor.input_digests = {"train": {sample.data_id: "digest"}}
     actor.queues = {"train": Queue()}
     actor.queues["train"].put(sample)
     return actor
@@ -515,6 +518,7 @@ def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, stor
     controller.load_dataset.remote.return_value = 1
     controller.load_eval_dataset.remote.return_value = 1
     controller.skip_saved.remote.return_value = (0, 0)
+    controller.input_digests.remote.return_value = {"train": {}, "eval": {}}
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
     names += ("AsyncTrainingController", "create_placement_groups")
@@ -531,6 +535,76 @@ def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, stor
             controller.skip_saved.remote.assert_called_once_with(
                 {"train": {"train-1"}, "eval": {"eval-1"}}
             )
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, storage):
+    from torchspec.offline import generate
+    from torchspec.offline.dataset import capture_settings
+
+    args = _args(tmp_path, offline_storage_backend=storage, offline_checksum=False)
+    dataset = OfflineDataset(
+        tmp_path,
+        create=True,
+        last_hidden_states_prenorm=False,
+        storage=storage,
+        capture=capture_settings(args),
+    )
+    dataset.append(
+        "train", data_id="a", tensors=_tensors(), packed_loss_mask="2,2", input_digest="before"
+    )
+    dataset.close()
+    files = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    controller = MagicMock()
+    controller.load_dataset.remote.return_value = 1
+    controller.load_eval_dataset.remote.return_value = 0
+    controller.input_digests.remote.return_value = {"train": {"a": "after"}, "eval": {}}
+    controller.skip_saved.remote.return_value = (1, 0)
+    names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
+    names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
+    names += ("AsyncTrainingController", "create_placement_groups")
+    with patch.multiple(generate, **{name: MagicMock() for name in names}):
+        generate.ray.get = lambda value: value
+        generate.AsyncTrainingController.options.return_value.remote.return_value = controller
+        with pytest.raises(ValueError, match="different input in this run, for example 'a'"):
+            generate.materialize(args, str(tmp_path))
+        generate._save_vocab_mapping.assert_not_called()
+        generate.create_placement_groups.assert_not_called()
+        generate.create_placement_groups.side_effect = RuntimeError("inference started")
+        draft = generate._get_draft_model_config.return_value
+        draft.vocab_size, draft.draft_vocab_size = 100, 10
+        with pytest.raises(ValueError, match="does not work with a reduced draft vocabulary"):
+            generate.materialize(args, str(tmp_path), allow_changed_input=True)
+        generate._save_vocab_mapping.assert_not_called()
+        draft.draft_vocab_size = 100
+        with pytest.raises(RuntimeError, match="inference started"):
+            generate.materialize(args, str(tmp_path), allow_changed_input=True)
+
+        args.target_model_path = "other/model"
+        with pytest.raises(ValueError, match="target_model_path was 'target/model'"):
+            generate.materialize(args, str(tmp_path))
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
+
+
+def test_training_rejects_a_capture_of_other_layers_before_starting_ray(tmp_path):
+    from torchspec import train_entry
+    from torchspec.offline.dataset import capture_settings
+
+    OfflineDataset(
+        tmp_path,
+        create=True,
+        last_hidden_states_prenorm=False,
+        capture=capture_settings(_args(tmp_path)),
+    )
+    args = _args(tmp_path, inference_engine_type="offline", draft_model_config_obj=MagicMock())
+
+    def resolve_layers(args, _config):
+        args.aux_hidden_states_layers = [4, 5, 6]
+
+    with patch.object(train_entry, "_validate_and_configure_dflash", resolve_layers):
+        with pytest.raises(ValueError, match=r"layers \[1, 2, 3\], but training expects"):
+            train_entry.train_async_no_generation(args)
 
 
 def test_training_rejects_missing_checksums_before_starting_ray(tmp_path):

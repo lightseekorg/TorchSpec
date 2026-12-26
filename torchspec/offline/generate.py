@@ -17,7 +17,7 @@ from torchspec.controller.loop import _safe_training_cleanup
 from torchspec.controller.setup import build_mooncake_config
 from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.inference.factory import create_inference_engines
-from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.dataset import OfflineDataset, capture_settings
 from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.ray.placement_group import _ensure_ray_initialized, create_placement_groups
 from torchspec.train_entry import (
@@ -35,6 +35,11 @@ def _parse_args():
     parser.add_argument("--config", "-c", required=True)
     parser.add_argument("--output", "-o", required=True)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--allow-changed-input",
+        action="store_true",
+        help="resume even if the input of saved samples changed, and keep those samples",
+    )
     cli, unknown = parser.parse_known_args()
     args = config_to_flat_args(load_config(cli.config, cli_args=unknown or None))
     args.rank = 0
@@ -45,20 +50,27 @@ def _parse_args():
     return cli, args
 
 
+def _has_reduced_vocab(draft_config) -> bool:
+    return getattr(draft_config, "draft_vocab_size", None) not in (None, draft_config.vocab_size)
+
+
 def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
-    draft_vocab_size = getattr(draft_config, "draft_vocab_size", None)
-    if draft_vocab_size is None or draft_vocab_size == draft_config.vocab_size:
+    if not _has_reduced_vocab(draft_config):
         return
     path = Path(output_dir) / "vocab_mapping.pt"
     d2t, t2d = ray.get(
-        controller.compute_vocab_mapping.remote(draft_config.vocab_size, draft_vocab_size)
+        controller.compute_vocab_mapping.remote(
+            draft_config.vocab_size, draft_config.draft_vocab_size
+        )
     )
     temporary = path.with_suffix(".pt.tmp")
     torch.save({"d2t": d2t.cpu(), "t2d": t2d.cpu()}, temporary)
     os.replace(temporary, path)
 
 
-def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, int]:
+def materialize(
+    args, output_dir: str, *, overwrite: bool = False, allow_changed_input: bool = False
+) -> dict[str, int]:
     if getattr(args, "inference_engine_type", None) == "offline":
         raise ValueError("Materialization requires a live inference engine")
 
@@ -75,6 +87,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
         overwrite=overwrite,
         storage=args.offline_storage_backend,
         checksum=args.offline_checksum,
+        capture=capture_settings(args),
     )
 
     try:
@@ -87,6 +100,15 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
         train_size, eval_size = ray.get(
             [controller.load_dataset.remote(args), controller.load_eval_dataset.remote(args)]
         )
+        input_digests = ray.get(controller.input_digests.remote())
+        # Before anything is written, so a refused resume leaves the dataset as it was.
+        changed = dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
+        if changed and _has_reduced_vocab(draft_config):
+            raise ValueError(
+                "--allow-changed-input does not work with a reduced draft vocabulary. It would be "
+                "chosen from the changed input, not from the saved samples that training uses. "
+                "Restore the input, capture to a new path, or replace the dataset with --overwrite."
+            )
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         _save_vocab_mapping(controller, output_dir, draft_config)
         if dataset.storage == "segment":
@@ -105,7 +127,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
     finally:
         dataset.close()  # the saver takes the writer lock next
 
-    saver = OfflineSavingActor.remote(output_dir, mooncake_config, dataset.metadata)
+    saver = OfflineSavingActor.remote(output_dir, mooncake_config, dataset.metadata, input_digests)
     train_queues, eval_queues = ray.get(
         [controller.get_train_queues.remote(), controller.get_eval_queues.remote()]
     )
@@ -185,7 +207,12 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
 
 def main() -> None:
     cli, args = _parse_args()
-    materialize(args, cli.output, overwrite=cli.overwrite)
+    materialize(
+        args,
+        cli.output,
+        overwrite=cli.overwrite,
+        allow_changed_input=cli.allow_changed_input,
+    )
 
 
 if __name__ == "__main__":

@@ -509,6 +509,50 @@ def test_unknown_target_depth_offline_uncached_defers_and_launch_resolves_remote
     assert launch_report.get("draft.target_layer_ids").value == [1, 8, 15, 22, 29]
 
 
+@pytest.mark.parametrize("readable", [True, False])
+def test_offline_launch_derives_dflash_layers_and_checks_the_capture(
+    tmp_path, monkeypatch, readable
+):
+    """The draft names no layers, and the target config is not cached on the driver."""
+    monkeypatch.chdir(ROOT)
+    raw = json.loads((ROOT / "torchspec/config/dflash_draft_config.json").read_text())
+    draft = tmp_path / "draft.json"
+    draft.write_text(json.dumps(dict(raw, target_num_hidden_layers=None, target_layer_ids=None)))
+    model = "example-org/nonexistent-uncached-32l-model"
+    capture = {"target_model_path": model, "aux_hidden_states_layers": [2, 8, 14, 20, 26]}
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "dataset.json").write_text(
+        json.dumps({"version": 1, "last_hidden_states_prenorm": False, "capture": capture})
+    )
+
+    def launch():
+        return resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[
+                f"model.target_model_path={model}",
+                f"model.draft_model_config={draft}",
+                "inference.inference_engine_type=offline",
+                f"inference.offline.data_path={data}",
+            ],
+            allow_remote_target_config=True,
+        )
+
+    def get_config_dict(*_args, local_files_only=False, **_kwargs):
+        if local_files_only or not readable:
+            raise OSError("not cached or not reachable")
+        return {"num_hidden_layers": 32}, {}
+
+    with mock.patch("transformers.PretrainedConfig.get_config_dict", side_effect=get_config_dict):
+        if readable:
+            with pytest.raises(
+                ValueError, match=r"but training expects layers \[1, 8, 15, 22, 29\]"
+            ):
+                launch()
+        else:
+            assert any("equality check are deferred" in w for w in launch()[2].warnings)
+
+
 @pytest.mark.parametrize(
     ("draft_depth", "taps", "error"),
     [

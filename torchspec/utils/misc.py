@@ -84,5 +84,8 @@ def get_default_eagle3_aux_layer_ids(model_path: str) -> List[int]:
     """
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     config = getattr(config, "text_config", config)
-    num_layers = config.num_hidden_layers
+    return default_eagle3_aux_layer_ids(config.num_hidden_layers)
+
+
+def default_eagle3_aux_layer_ids(num_layers: int) -> List[int]:
     return [1, num_layers // 2 - 1, num_layers - 4]
