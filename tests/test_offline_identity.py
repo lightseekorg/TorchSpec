@@ -73,6 +73,26 @@ def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
 
 
 @STORAGES
+def test_resume_warns_about_other_engine_options(tmp_path, storage, warnings):
+    from omegaconf import OmegaConf
+
+    def args(tokenizer):
+        extra = OmegaConf.create({"tokenizer": tokenizer, "hf_token": "secret-value"})
+        return _args(inference_engine_type="sgl", sglang_extra_args=extra)
+
+    dataset = _open(tmp_path, storage, args("one"))
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    _open(tmp_path, storage, args("one")).close()
+    assert warnings == []
+    assert "secret-value" not in (tmp_path / "dataset.json").read_text()
+    _open(tmp_path, storage, args("two")).close()
+    assert "settings: tokenizer. Make sure" in warnings.pop()
+    _open(tmp_path, storage, _args(inference_engine_type="hf")).close()
+    assert "engine (sgl before, hf now), hf_token, tokenizer" in warnings.pop()
+
+
+@STORAGES
 def test_resume_compares_the_input_of_saved_samples(tmp_path, storage, warnings):
     dataset = _open(tmp_path, storage)
     _append(dataset, "a", "digest-a")
@@ -138,6 +158,29 @@ def test_a_capture_with_default_layers_records_the_layers_it_captured(tmp_path):
     )
     with pytest.raises(ValueError, match=r"layers \[1, 15, 28\], but training expects"):
         check_training_capture(dataset, _args(**training, aux_hidden_states_layers=[2, 15, 28]))
+
+
+def test_default_layers_never_run_the_models_own_config_code(tmp_path):
+    marker = tmp_path / "ran"
+    (tmp_path / "configuration_custom.py").write_text(f"open({str(marker)!r}, 'w')\n")
+    config = {"model_type": "custom", "num_hidden_layers": 32}
+    config["auto_map"] = {"AutoConfig": "configuration_custom.CustomConfig"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    args = _args(target_model_path=str(tmp_path), aux_hidden_states_layers=None)
+    assert capture_settings(args)["aux_hidden_states_layers"] == [1, 15, 28]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(("engine", "saved"), [("vllm", [1, 17, 32]), ("sgl", [1, 17, 32, 35])])
+def test_capture_settings_leave_out_the_layer_vllm_saves_separately(tmp_path, engine, saved):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type=engine,
+    )
+    assert capture_settings(args)["aux_hidden_states_layers"] == saved
 
 
 def test_capture_settings_accept_config_lists():

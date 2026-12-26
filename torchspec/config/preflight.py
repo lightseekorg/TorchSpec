@@ -637,7 +637,7 @@ def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config
     return True
 
 
-def _resolve_target_num_hidden_layers(
+def resolve_target_num_hidden_layers(
     args: argparse.Namespace, *, local_files_only: bool = True
 ) -> int | None:
     """Read target depth from configuration data without loading model code."""
@@ -730,7 +730,7 @@ def _resolve_dflash_target_depths(
         else None
     )
     target_path = getattr(args, "target_model_path", None)
-    resolved_target_depth = _resolve_target_num_hidden_layers(
+    resolved_target_depth = resolve_target_num_hidden_layers(
         args, local_files_only=not fetch_target_config
     )
     if resolved_target_depth is None and require_target_config and target_path:

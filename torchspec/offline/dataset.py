@@ -13,10 +13,11 @@ from typing import Any
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
 from torchspec.utils.logging import logger
-from torchspec.utils.misc import get_default_eagle3_aux_layer_ids
+from torchspec.utils.misc import default_eagle3_aux_layer_ids
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -155,7 +156,7 @@ class OfflineDataset:
         changed = [
             f"{name} was {recorded.get(name)!r} and is now {value!r}"
             for name, value in capture.items()
-            if recorded.get(name) != value
+            if name != "engine" and recorded.get(name) != value
         ]
         if changed and not self._by_id:
             raise ValueError(
@@ -168,6 +169,19 @@ class OfflineDataset:
                 f"{'; '.join(changed)}. Restore them, capture to a new path, or replace the "
                 "dataset with --overwrite. If the same model only moved, update "
                 "capture.target_model_path in dataset.json."
+            )
+        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
+        old, new = before.get("extra_args") or {}, now.get("extra_args") or {}
+        different = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+        if before.get("type") != now.get("type"):
+            different.insert(0, f"engine ({before.get('type')} before, {now.get('type')} now)")
+        if different:
+            # Most engine options only affect speed or memory, and nothing here can tell which.
+            logger.warning(
+                "%s was captured with other inference settings: %s. Make sure they do not change "
+                "the hidden states or the tokens",
+                self.root,
+                ", ".join(different),
             )
 
     def check_inputs(
@@ -361,13 +375,34 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
 def capture_settings(args) -> dict[str, Any]:
     """The settings that change what the target model saves for a given input."""
     layers = getattr(args, "aux_hidden_states_layers", None)
-    if layers is None:
-        # The engines capture these when the config names none.
-        layers = get_default_eagle3_aux_layer_ids(args.target_model_path)
+    engine = getattr(args, "inference_engine_type", None)
+    if layers is None or engine == "vllm":
+        from torchspec.config.preflight import resolve_target_num_hidden_layers
+
+        # Reads data only, so it cannot run a model's own config code.
+        depth = resolve_target_num_hidden_layers(args, local_files_only=False)
+        if layers is None and depth:
+            layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
+        if layers is not None and depth and engine == "vllm":
+            # vLLM saves the final layer as the last hidden state, not with these.
+            layers = [layer for layer in layers if layer < depth - 1]
+    options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
+    if OmegaConf.is_config(options):
+        options = OmegaConf.to_container(options, resolve=True)
     return {
         "target_model_path": str(args.target_model_path),
-        "aux_hidden_states_layers": [int(layer) for layer in layers],
+        "aux_hidden_states_layers": None if layers is None else [int(layer) for layer in layers],
         "store_last_hidden_states": bool(getattr(args, "store_last_hidden_states", True)),
+        # Hashed, because options can hold secrets such as an access token.
+        "engine": {
+            "type": engine,
+            "extra_args": {
+                str(name): hashlib.sha256(
+                    json.dumps(value, sort_keys=True, default=str).encode()
+                ).hexdigest()[:32]
+                for name, value in options.items()
+            },
+        },
     }
 
 
@@ -422,7 +457,7 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     captured = recorded["aux_hidden_states_layers"]
     # A config that names no layers trains on whichever ones were captured.
     expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
-    if expected and captured != expected:
+    if captured and expected and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
             f"training expects layers {expected}"

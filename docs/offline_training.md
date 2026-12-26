@@ -100,7 +100,8 @@ the current date, adding samples on a later day changes the input of the saved o
 
 The model is compared by path only,
 so replacing the weights at the same path goes unnoticed, as does changing an image or
-video behind an unchanged URL. Samples that hold decoded videos are not checked. Captures made before these checks existed resume with a
+video behind an unchanged URL. Samples that hold decoded videos are not checked. A different inference engine or `extra_args`
+only gives a warning, because most engine options do not change the results. Captures made before these checks existed resume with a
 warning.
 
 Training stops if the capture holds other layers than the training config expects. It
