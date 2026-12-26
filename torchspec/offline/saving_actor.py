@@ -10,6 +10,7 @@ import torch
 from torchspec.offline.dataset import OfflineDataset
 from torchspec.ray.ray_actor import RayActor
 from torchspec.training.data_fetcher import (
+    TrainSample,
     load_vllm_layer_fragments,
     remove_vllm_layer_fragments,
 )
@@ -54,61 +55,58 @@ class OfflineSavingActor:
 
     def save_from_queue(self, split: str, count: int = 1) -> int:
         """Save exactly ``count`` items and return the number newly written."""
-        written = 0
-        for _ in range(count):
-            sample = self.queues[split].get()
-            if not sample.data_id:
-                raise ValueError("Offline saving requires TrainSample.data_id")
-            dtypes = {
-                key: getattr(torch, value.replace("torch.", ""))
-                if isinstance(value, str)
-                else value
-                for key, value in (sample.tensor_dtypes or {}).items()
-            }
-            metadata = dict(sample.metadata or {})
-            input_digest = self.input_digests[split].get(str(sample.data_id))
-            manifest = metadata.get("vllm_pp_layer_manifest")
-            if manifest is not None:
-                # Replay writes one packed object, so a saved manifest would send
-                # the trainer to fragments that no longer exist.
-                for name in ("vllm_pp_layer_manifest", "vllm_pp_complete"):
-                    metadata.pop(name, None)
-                try:
-                    written += self.dataset.append(
-                        split,
-                        data_id=sample.data_id,
-                        tensors=load_vllm_layer_fragments(
-                            self.store, sample, manifest, dtypes, torch.device("cpu")
-                        ),
-                        packed_loss_mask=sample.packed_loss_mask,
-                        metadata=metadata,
-                        input_digest=input_digest,
-                    )
-                finally:
-                    remove_vllm_layer_fragments(self.store, manifest)
-                continue
-            output = self.store.get(
-                key=sample.mooncake_key,
-                shapes=sample.tensor_shapes,
-                dtypes=dtypes,
-                device=torch.device("cpu"),
-            )
+        return sum(self.save(split, self.queues[split].get()) for _ in range(count))
+
+    def save(self, split: str, sample: TrainSample) -> bool:
+        """Save one sample and return whether it was newly written."""
+        if not sample.data_id:
+            raise ValueError("Offline saving requires TrainSample.data_id")
+        dtypes = {
+            key: getattr(torch, value.replace("torch.", "")) if isinstance(value, str) else value
+            for key, value in (sample.tensor_dtypes or {}).items()
+        }
+        metadata = dict(sample.metadata or {})
+        input_digest = self.input_digests[split].get(str(sample.data_id))
+        manifest = metadata.get("vllm_pp_layer_manifest")
+        if manifest is not None:
+            # Replay writes one packed object, so a saved manifest would send
+            # the trainer to fragments that no longer exist.
+            for name in ("vllm_pp_layer_manifest", "vllm_pp_complete"):
+                metadata.pop(name, None)
             try:
-                written += self.dataset.append(
+                return self.dataset.append(
                     split,
                     data_id=sample.data_id,
-                    tensors=output.to_tensor_dict(),
+                    tensors=load_vllm_layer_fragments(
+                        self.store, sample, manifest, dtypes, torch.device("cpu")
+                    ),
                     packed_loss_mask=sample.packed_loss_mask,
                     metadata=metadata,
                     input_digest=input_digest,
                 )
             finally:
-                self.store.remove_eagle3_tensors(
-                    sample.mooncake_key,
-                    has_last_hidden_states="last_hidden_states" in sample.tensor_shapes,
-                    has_target="target" in sample.tensor_shapes,
-                )
-        return written
+                remove_vllm_layer_fragments(self.store, manifest)
+        output = self.store.get(
+            key=sample.mooncake_key,
+            shapes=sample.tensor_shapes,
+            dtypes=dtypes,
+            device=torch.device("cpu"),
+        )
+        try:
+            return self.dataset.append(
+                split,
+                data_id=sample.data_id,
+                tensors=output.to_tensor_dict(),
+                packed_loss_mask=sample.packed_loss_mask,
+                metadata=metadata,
+                input_digest=input_digest,
+            )
+        finally:
+            self.store.remove_eagle3_tensors(
+                sample.mooncake_key,
+                has_last_hidden_states="last_hidden_states" in sample.tensor_shapes,
+                has_target="target" in sample.tensor_shapes,
+            )
 
     def counts(self) -> dict[str, int]:
         return {split: self.dataset.count(split) for split in ("train", "eval")}

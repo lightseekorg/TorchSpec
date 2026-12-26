@@ -167,6 +167,13 @@ class OfflineTrainingConfig:
     # free on the disk, or before its segment files grow past the limit.
     disk_reserve_gb: float = 10.0
     disk_limit_gb: Optional[float] = None
+    # Make torchspec.offline.generate write one shard to the local disk of every node that runs
+    # inference, instead of everything to the driver's node.
+    shard_across_nodes: bool = False
+    # Store the shards on these nodes instead; they need no GPU. Set at most one of the two. A
+    # selector stands for every node with these Ray labels.
+    storage_node_ips: Optional[list[str]] = None
+    storage_node_selectors: Optional[list[dict[str, str]]] = None
 
 
 @dataclass

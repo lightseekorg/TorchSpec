@@ -1,0 +1,514 @@
+"""Write one capture across the local disks of several Ray nodes.
+
+Every storage node gets one shard: a normal offline dataset at the same path on its own disk.
+:mod:`torchspec.offline.shards` defines the files that a complete capture ends with. While a
+capture is running or stopped, ``shard_plan.json`` names all of its shards, so a resumed capture
+notices when one is gone. It is on every node with a shard and on the driver's node, which gets
+the index and may have no shard.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from collections import Counter
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import Any
+
+import ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.disk_budget import DiskFullError
+from torchspec.offline.saving_actor import OfflineSavingActor
+from torchspec.offline.segment_store import SEGMENTS_DIR, clear_dataset, segment_layout
+from torchspec.offline.shards import (
+    SHARD_FILE,
+    SHARD_INDEX_FILE,
+    SHARD_PLAN_FILE,
+    read_shard,
+    shard_digest,
+    write_shard,
+    write_shard_index,
+)
+from torchspec.ray.ray_actor import try_on_nodes
+from torchspec.utils.logging import logger
+from torchspec.utils.misc import get_current_node_ip
+from torchspec.utils.types import ENGINE_NODES
+
+
+def _root(output_dir: str) -> Path:
+    return Path(output_dir).expanduser().resolve()
+
+
+# The functions below run on the node that holds the shard.
+
+
+def _inspect(output_dir: str) -> dict[str, Any]:
+    root = _root(output_dir)
+    plan, journal = root / SHARD_PLAN_FILE, root / "journal.log"
+    return {
+        "address": get_current_node_ip(),
+        "plan": json.loads(plan.read_text(encoding="utf-8")) if plan.exists() else None,
+        "has_dataset": (root / "dataset.json").exists(),
+        # An overwrite leaves an empty journal behind.
+        "has_samples": (root / "manifest.jsonl").exists()
+        or (journal.exists() and journal.stat().st_size > 0),
+    }
+
+
+def _open_shard(output_dir: str, options: dict[str, Any]) -> dict[str, Any]:
+    """Create the dataset of a shard, or check that an existing one fits this capture."""
+    dataset = OfflineDataset(output_dir, create=True, **options)
+    try:
+        rows = [row for split in ("train", "eval") for row in dataset.rows(split)]
+        saved = [(row["split"], row["data_id"], row["seq_len"]) for row in rows]
+        published = read_shard(dataset.root)
+        return {
+            "metadata": dataset.metadata,
+            "saved": saved,
+            "changed": published is not None
+            and published["digest"] != shard_digest(dataset.metadata, rows),
+        }
+    finally:
+        dataset.close()
+
+
+def _check_shard_inputs(output_dir: str, digests: dict[str, dict], allow_changed: bool) -> int:
+    return OfflineDataset(output_dir).check_inputs(digests, allow_changed=allow_changed)
+
+
+def _write_probe(output_dir: str, token: str, shard_id: str) -> None:
+    root = _root(output_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / f".{token}.{shard_id}").touch()
+
+
+def _count_probes(output_dir: str, token: str) -> int:
+    return len(list(_root(output_dir).glob(f".{token}.*")))
+
+
+def _remove_probe(output_dir: str, token: str, shard_id: str) -> None:
+    (_root(output_dir) / f".{token}.{shard_id}").unlink(missing_ok=True)
+
+
+def _clear(output_dir: str) -> None:
+    clear_dataset(_root(output_dir))
+
+
+def _disk_problem(output_dir: str, options: dict[str, Any], overwrite: bool) -> str | None:
+    """Say why this node has no room for new samples, or return None."""
+    if options["storage"] != "segment":
+        return None  # As for a capture on one node, only segment storage has limits.
+    root, disk = _root(output_dir), options["disk"]
+    new_bytes = segment_layout(checksum=options["checksum"])["segment_bytes"]
+    try:
+        if overwrite and root.exists():
+            disk.check_overwrite(root, new_bytes)
+        else:
+            directory = root / SEGMENTS_DIR
+            while not directory.exists():  # A new shard has no directory yet.
+                directory = directory.parent
+            disk.check(directory, new_bytes)
+    except DiskFullError as exc:
+        return str(exc)
+    return None
+
+
+def _withdraw(output_dir: str) -> None:
+    root = _root(output_dir)
+    (root / SHARD_INDEX_FILE).unlink(missing_ok=True)
+    (root / SHARD_PLAN_FILE).unlink(missing_ok=True)
+
+
+def _write_plan(output_dir: str, plan: dict[str, Any]) -> None:
+    """Record the shards of a capture that is not complete, which also unpublishes it."""
+    root = _root(output_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / SHARD_INDEX_FILE).unlink(missing_ok=True)
+    (root / SHARD_FILE).unlink(missing_ok=True)
+    temporary = root / f"{SHARD_PLAN_FILE}.tmp"
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(plan, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, root / SHARD_PLAN_FILE)
+
+
+def _publish_shard(output_dir: str, shard_id: str) -> dict[str, Any]:
+    # Opened again, so only what is really on the disk is published.
+    return write_shard(OfflineDataset(output_dir), shard_id)
+
+
+def _on_node(node_id: str) -> dict[str, Any]:
+    # No CPU request: a head node often offers none, and the call would then wait forever.
+    strategy = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
+    return {"num_cpus": 0, "scheduling_strategy": strategy}
+
+
+def _run_on_nodes(function: Callable, calls: dict[str, tuple]) -> dict[str, Any]:
+    """Run ``function`` once on every node in ``calls``, which maps node ids to arguments."""
+    refs = [
+        ray.remote(function).options(**_on_node(node)).remote(*arguments)
+        for node, arguments in calls.items()
+    ]
+    return dict(zip(calls, ray.get(refs), strict=True))
+
+
+class MissingShardError(ValueError):
+    """A node that holds part of the capture is gone, or has not joined yet."""
+
+
+class ShardedCapture:
+    """The shards of one capture, seen from the driver.
+
+    New samples go to ``storage_nodes``. They may be left out to look at a capture that needs
+    none. ``options`` are the :class:`OfflineDataset` settings of this run. Nothing is written
+    before :meth:`begin`, so a refused resume leaves every node as it was.
+    """
+
+    def __init__(
+        self,
+        output_dir: str,
+        *,
+        storage_nodes: Iterable[str] = (),
+        overwrite: bool = False,
+        **options: Any,
+    ) -> None:
+        # OfflineDataset checks this too, but only after an overwrite has deleted the old shards.
+        if options["checksum"] and options["storage"] != "segment":
+            raise ValueError(
+                "inference.offline.checksum requires inference.offline.storage_backend=segment"
+            )
+        if not Path(output_dir).expanduser().is_absolute():
+            raise ValueError(
+                f"A sharded capture needs an absolute output path, not {output_dir!r}: every node "
+                "would resolve a relative one against another directory"
+            )
+        self.output_dir = self.root = output_dir
+        self.overwrite = overwrite
+        self.options = options
+        self.driver = ray.get_runtime_context().get_node_id()
+        self.addresses = {
+            node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes() if node["Alive"]
+        }
+        self.storage_nodes = self._in_order(storage_nodes)
+        self.capture_id = uuid.uuid4().hex
+        self.shard_ids: dict[str, str] = {}  # node id -> shard id
+        self.plans_complete = False  # Whether every plan on disk names every shard.
+        self.metadata: dict[str, dict[str, Any]] = {}  # node id -> its dataset.json
+        # data id -> node, for every sample that is saved or on its way to a saver.
+        self.owners: dict[str, str] = {}
+        self.saved: dict[str, set[str]] = {"train": set(), "eval": set()}
+        # Tokens stand in for bytes: with one model and one set of layers they are proportional.
+        self.tokens = dict.fromkeys(self.addresses, 0)
+
+        # Any node can hold a shard of an earlier run. One that has nothing to do with this
+        # capture may be unable to answer.
+        found, errors = try_on_nodes(_inspect, self.addresses, output_dir)
+        for node, error in errors.items():
+            if node == self.driver or node in self.storage_nodes:
+                raise RuntimeError(
+                    f"Node {self.addresses[node]} cannot take part in the capture: {error}"
+                )
+            logger.warning(
+                "Could not look for a shard of %s on node %s: %s",
+                output_dir,
+                self.addresses[node],
+                error,
+            )
+        self.reachable = list(found)
+        self.addresses.update({node: state["address"] for node, state in found.items()})
+        self.plans = {node: state["plan"] for node, state in found.items() if state["plan"]}
+        # A stopped update can leave some nodes with an older plan, so use all of them.
+        planned = {
+            shard: address for plan in self.plans.values() for shard, address in plan["shards"]
+        }
+        present = {plan["shard_id"] for plan in self.plans.values()}
+        gone = [
+            f"{shard} on node {address}"
+            for shard, address in sorted(planned.items())
+            if shard not in present
+        ]
+        if overwrite:
+            if gone:
+                logger.warning(
+                    "Cannot delete %s. Delete %s there before that node joins again.",
+                    ", ".join(gone),
+                    output_dir,
+                )
+            return
+        self._find_shards(found, len(planned), gone)
+        self._open([node for node in self.shard_ids if found[node]["has_dataset"]])
+
+    def _in_order(self, nodes: Iterable[str]) -> list[str]:
+        """The driver's node first and then by address."""
+        return sorted(set(nodes), key=lambda node: (node != self.driver, self.addresses[node]))
+
+    def _find_shards(self, found: dict[str, dict[str, Any]], planned: int, gone: list[str]) -> None:
+        for node in self._in_order({self.driver, *self.storage_nodes, *self.plans}):
+            state = found[node]
+            if state["has_samples"] and not state["has_dataset"]:
+                raise ValueError(
+                    f"{self.output_dir} on node {state['address']} holds samples but no "
+                    "dataset.json, so nothing says how they were captured. Restore that file, "
+                    "capture to a new path, or start over with --overwrite."
+                )
+            if state["has_dataset"] and node not in self.plans:
+                raise ValueError(
+                    f"{self.output_dir} on node {state['address']} holds a dataset that is not "
+                    "part of a sharded capture. Capture to a new path, or replace it with "
+                    "--overwrite."
+                )
+        if not self.plans:
+            return
+        if len({plan["capture_id"] for plan in self.plans.values()}) > 1:
+            shards = ", ".join(self.addresses[node] for node in self.plans)
+            raise ValueError(
+                f"{self.output_dir} holds shards of different captures on nodes {shards}. Delete "
+                "the ones that do not belong, or replace all of them with --overwrite."
+            )
+        self.capture_id = next(iter(self.plans.values()))["capture_id"]
+        for node in self._in_order(self.plans):
+            shard_id = self.plans[node]["shard_id"]
+            if shard_id is None:
+                continue  # The driver's node of an earlier run.
+            if shard_id in self.shard_ids.values():
+                raise self._shared_path_error()
+            self.shard_ids[node] = shard_id
+        if gone:
+            raise MissingShardError(
+                f"The capture at {self.output_dir} cannot resume without {', '.join(gone)}. Bring "
+                "back the node with its data, capture to a new path, or start over with "
+                "--overwrite."
+            )
+        self.plans_complete = self.plans.keys() == {self.driver, *self.shard_ids} and all(
+            len(plan["shards"]) == planned for plan in self.plans.values()
+        )
+
+    def _shared_path_error(self) -> ValueError:
+        return ValueError(
+            f"Several nodes see the same files at {self.output_dir}. A sharded capture needs a "
+            "path on each node's own disk. For shared storage, unset "
+            "inference.offline.shard_across_nodes."
+        )
+
+    def _open(self, nodes: list[str]) -> None:
+        arguments = (self.output_dir, self.options)
+        for node, shard in _run_on_nodes(_open_shard, dict.fromkeys(nodes, arguments)).items():
+            self.metadata[node] = shard["metadata"]
+            if shard["changed"]:
+                # Not refused, because a new capture.target_model_path also changes the digest.
+                logger.warning(
+                    "The settings or the list of samples in %s on node %s changed after the "
+                    "capture was published. A lost sample is captured again only if this run's "
+                    "data has it.",
+                    self.output_dir,
+                    self.addresses[node],
+                )
+            for split, data_id, seq_len in shard["saved"]:
+                if data_id in self.owners:
+                    raise ValueError(
+                        f"Sample {data_id!r} is saved on nodes "
+                        f"{self.addresses[self.owners[data_id]]} and {self.addresses[node]}"
+                    )
+                self.owners[data_id] = node
+                self.saved[split].add(data_id)
+                self.tokens[node] += seq_len
+
+    def check_inputs(self, digests: dict[str, dict], *, allow_changed: bool = False) -> int:
+        arguments = (self.output_dir, digests, allow_changed)
+        changed = _run_on_nodes(_check_shard_inputs, dict.fromkeys(self.metadata, arguments))
+        return sum(changed.values())
+
+    def ids(self, split: str) -> set[str]:
+        return set(self.saved[split])
+
+    def holds_all(self, digests: dict[str, dict]) -> bool:
+        return all(digests[split].keys() <= self.saved[split] for split in digests)
+
+    def check_disk(self) -> None:
+        """Raise ``DiskFullError`` that names every storage node without room for new samples."""
+        arguments = (self.output_dir, self.options, self.overwrite)
+        problems = _run_on_nodes(_disk_problem, dict.fromkeys(self.storage_nodes, arguments))
+        full = [f"Node {self.addresses[node]}: {text}" for node, text in problems.items() if text]
+        if full:
+            raise DiskFullError(" ".join(full))
+
+    def begin(self, digests: dict[str, dict]) -> None:
+        """Give every storage node a shard and withdraw the index, unless every sample is saved."""
+        if (
+            self.shard_ids
+            and self.holds_all(digests)
+            and self.plans_complete
+            and self.metadata.keys() == self.shard_ids.keys()
+        ):
+            return
+        existing = list(self.shard_ids)
+        new_nodes = [node for node in self.storage_nodes if node not in existing]
+        for number, node in enumerate(new_nodes, start=len(existing)):
+            # The number is only for people. After a crash, a node that is away can hold a shard
+            # that no other plan names, so numbers alone could give two shards the same id.
+            self.shard_ids[node] = f"shard-{number:02d}-{uuid.uuid4().hex[:8]}"
+        members = self._in_order({self.driver, *self.shard_ids})
+        dropped = [node for node in self.plans if node not in members]
+        self._check_local_paths([*members, *dropped])
+        new = [node for node in self.shard_ids if node not in self.metadata]
+        if self.metadata:
+            # All shards of a capture record the same settings, so a new one copies the first.
+            first = next(iter(self.metadata.values()))
+            self.options["capture"] = first.get("capture")
+            self.options["checksum"] = first.get("segment", {}).get("checksum", "none") != "none"
+        if self.overwrite:
+            # On all nodes first, also those that get no shard this time. What follows is then
+            # the same as for a new capture.
+            _run_on_nodes(_clear, dict.fromkeys([*members, *dropped], (self.output_dir,)))
+        elif dropped:
+            _run_on_nodes(_withdraw, dict.fromkeys(dropped, (self.output_dir,)))
+        # A node's plan comes before its dataset, and only names other new shards once all of them
+        # exist. A crash between any two steps then leaves a capture that can resume, but not
+        # without the shards it had before.
+        self._write_plans(new, existing)
+        self._open(new)
+        self._write_plans(members, list(self.shard_ids))
+        logger.info(
+            "Capturing to %s on %d nodes: %s. The index goes to %s",
+            self.output_dir,
+            len(self.shard_ids),
+            {shard: self.addresses[node] for node, shard in self.shard_ids.items()},
+            self.addresses[self.driver],
+        )
+
+    def _check_local_paths(self, nodes: list[str]) -> None:
+        token = f"probe-{uuid.uuid4().hex}"
+        calls = {node: (self.output_dir, token, node) for node in nodes}
+        try:
+            _run_on_nodes(_write_probe, calls)
+            seen = _run_on_nodes(_count_probes, dict.fromkeys(nodes, (self.output_dir, token)))
+            others = [node for node in self.reachable if node not in seen]
+            also_seen, _errors = try_on_nodes(_count_probes, others, self.output_dir, token)
+        finally:
+            _run_on_nodes(_remove_probe, calls)
+        if any(probes != 1 for probes in seen.values()) or any(also_seen.values()):
+            raise self._shared_path_error()
+
+    def _write_plans(self, nodes: list[str], listed: list[str]) -> None:
+        """Write the plan of each node in ``nodes``. It names that node and the ``listed`` ones."""
+        calls = {}
+        for node in nodes:
+            shards = [
+                (shard, self.addresses[other])
+                for other, shard in self.shard_ids.items()
+                if other == node or other in listed
+            ]
+            plan = {
+                "capture_id": self.capture_id,
+                "shard_id": self.shard_ids.get(node),
+                "shards": shards,
+            }
+            calls[node] = (self.output_dir, plan)
+        _run_on_nodes(_write_plan, calls)
+
+    def publish(self, digests: dict[str, dict]) -> dict[str, int]:
+        """Check that every sample is saved once, then write the index on the driver's node."""
+        calls = {node: (self.output_dir, shard) for node, shard in self.shard_ids.items()}
+        shards = sorted(
+            _run_on_nodes(_publish_shard, calls).values(), key=lambda shard: shard["shard_id"]
+        )
+        order = [data_id for split in ("train", "eval") for data_id in digests[split]]
+        index = write_shard_index(self.output_dir, shards, order)
+        return {split: len(index.rows(split)) for split in ("train", "eval")}
+
+
+class ShardSavers:
+    """One saving actor per storage node, and the choice of which one saves a sample.
+
+    At most ``max_pending`` samples wait for all savers together. A limit per saver would leave
+    the others idle whenever one engine delivers a batch.
+    """
+
+    def __init__(
+        self, capture: ShardedCapture, mooncake_config, digests, queues, *, max_pending: int
+    ) -> None:
+        self.capture = capture
+        self.queues = queues
+        self.nodes = {capture.addresses[node]: node for node in capture.storage_nodes}
+        self.max_pending = max_pending
+        self.pending: list = []
+        digests = ray.put(digests)
+        self.savers = {
+            node: OfflineSavingActor.options(**_on_node(node)).remote(
+                capture.output_dir,
+                mooncake_config,
+                capture.metadata[node],
+                digests,
+                capture.options["disk"],
+            )
+            for node in capture.storage_nodes
+        }
+        try:
+            self._check_started()
+        except BaseException:
+            self.close()
+            raise
+
+    def _check_started(self) -> None:
+        """Wait until every saver runs, and holds its writer lock if the storage has one.
+
+        Nothing was locked while the engines started, so this also checks that no other run
+        saved samples since then.
+        """
+        expected = Counter(self.capture.owners.values())
+        saved = ray.get([saver.counts.remote() for saver in self.savers.values()])
+        for node, counts in zip(self.savers, saved, strict=True):
+            if sum(counts.values()) != expected[node]:
+                raise RuntimeError(
+                    f"The shard on node {self.capture.addresses[node]} changed while the engines "
+                    "started. If no other capture is writing to it, run this one again."
+                )
+
+    def _choose(self, data_id: str, engine_nodes: list[str]) -> str:
+        # Samples can share an id. The saver of the first one drops the others.
+        if data_id in self.capture.owners:
+            return self.capture.owners[data_id]
+        nodes = [self.nodes[address] for address in engine_nodes if address in self.nodes]
+        return min(nodes or self.capture.storage_nodes, key=self.capture.tokens.__getitem__)
+
+    def wait_for_slot(self) -> None:
+        """Wait until fewer than ``max_pending`` samples are not saved yet.
+
+        A save that failed is reported here, also below the limit.
+        """
+        if self.pending:
+            done, self.pending = ray.wait(self.pending, num_returns=len(self.pending), timeout=0)
+            ray.get(done)
+        while len(self.pending) >= self.max_pending:
+            done, self.pending = ray.wait(self.pending)
+            ray.get(done)
+
+    def save_from_queue(self, split: str) -> None:
+        """Hand the next sample to its saver. Call ``wait_for_slot`` before dispatching it."""
+        sample = self.queues[split].get()
+        sample.metadata = dict(sample.metadata or {})
+        engine_nodes = sample.metadata.pop(ENGINE_NODES, None) or []
+        data_id = str(sample.data_id)
+        node = self._choose(data_id, engine_nodes)
+        if data_id not in self.capture.owners:
+            self.capture.owners[data_id] = node
+            self.capture.tokens[node] += sample.tensor_shapes["input_ids"][-1]
+        self.pending.append(self.savers[node].save.remote(split, sample))
+
+    def flush(self) -> None:
+        ray.get(self.pending)
+        ray.get([saver.flush.remote() for saver in self.savers.values()])
+
+    def close(self) -> None:
+        for node, saver in self.savers.items():
+            try:
+                ray.get(saver.close.remote())
+            except Exception as exc:
+                logger.warning(
+                    "Failed to close the saver on node %s: %s", self.capture.addresses[node], exc
+                )
