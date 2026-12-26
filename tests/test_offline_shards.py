@@ -311,12 +311,14 @@ def test_the_driver_needs_no_samples_of_its_own(tmp_path, monkeypatch):
     nodes, driver = [tmp_path / "node0", tmp_path / "node1"], tmp_path / "driver"
     shards = [
         write_shard(_dataset(nodes[0], ["b"]), "shard-00"),
-        write_shard(_dataset(nodes[1], ["a", "eval_0"]), "shard-01"),
+        write_shard(_dataset(nodes[1], ["a", "eval_0"], seq_len=5), "shard-01"),
     ]
     write_shard_index(driver, shards, ["a", "b", "eval_0"])
     assert [path.name for path in driver.iterdir()] == ["shards.json"]
 
-    validate_offline_dataset_config(_training_args(driver))
+    args = _training_args(driver)
+    validate_offline_dataset_config(args)
+    assert args.offline_max_seq_len == 5  # over all shards, to size the replay memory
     assert [(s["data_id"], s["metadata"]["offline_shard"]) for s in _load(driver)] == [
         ("a", "shard-01"),
         ("b", "shard-00"),
