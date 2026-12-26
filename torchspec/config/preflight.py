@@ -1687,9 +1687,8 @@ def resolve_and_validate_config(
     ):
         flat_args.max_sample_pool_size = max(
             flat_args.global_batch_size,
-            getattr(flat_args, "inference_batch_size", 1)
-            * getattr(flat_args, "offline_num_engines", 1)
-            * 2,
+            # Not multiplied by the engines: they share the memory these samples wait in.
+            getattr(flat_args, "inference_batch_size", 1) * 2,
         )
         sources["inference.max_sample_pool_size"] = "derived"
         logger.info(

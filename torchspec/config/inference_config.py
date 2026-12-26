@@ -155,7 +155,9 @@ class OfflineTrainingConfig:
     """Configuration for training from materialized target outputs."""
 
     data_path: Optional[str] = None
-    num_engines: int = 1
+    # Replay workers, all on the node that starts training. With two, one can read from disk
+    # while the other copies into Mooncake.
+    num_engines: int = 2
     # Format torchspec.offline.generate writes: "pt" or "segment". Training detects it.
     storage_backend: str = "pt"
     # Checksum tensor data when capturing to "segment" and verify it on every load. Off by

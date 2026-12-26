@@ -39,6 +39,7 @@ Backpressure:
 """
 
 import asyncio
+import itertools
 import time
 import traceback
 from collections import deque
@@ -177,7 +178,9 @@ class AsyncInferenceManager:
         self._max_pool_size = getattr(args, "max_sample_pool_size", 0)
 
         self._running = True
-        self._pending_tasks: set[asyncio.Task] = set()
+        self._pending_tasks: list[asyncio.Task] = []  # in dispatch order
+        # Replaying a capture with the same seed must train in the same order.
+        self._keep_order = getattr(args, "inference_engine_type", None) == "offline"
         self._source_dry = False
 
         self._defer_tokenization = getattr(args, "defer_tokenization", False)
@@ -307,7 +310,7 @@ class AsyncInferenceManager:
             await self._await_pool_capacity()
             entries = self._take_batch(self._batch_size)
             task = asyncio.create_task(self._dispatch_batch(entries))
-            self._pending_tasks.add(task)
+            self._pending_tasks.append(task)
 
         if (
             self._source_dry
@@ -316,13 +319,17 @@ class AsyncInferenceManager:
         ):
             await self._await_pool_capacity()
             entries = self._take_batch(self._batch_size)
-            self._pending_tasks.add(asyncio.create_task(self._dispatch_batch(entries)))
+            self._pending_tasks.append(asyncio.create_task(self._dispatch_batch(entries)))
 
     async def _collect_completed(self) -> None:
         """Wait for at least one dispatch to finish and forward results."""
-        done, self._pending_tasks = await asyncio.wait(
-            self._pending_tasks, return_when=asyncio.FIRST_COMPLETED
-        )
+        if self._keep_order:
+            await asyncio.wait(self._pending_tasks[:1])
+            done = list(itertools.takewhile(asyncio.Task.done, self._pending_tasks))
+        else:
+            await asyncio.wait(self._pending_tasks, return_when=asyncio.FIRST_COMPLETED)
+            done = [task for task in self._pending_tasks if task.done()]
+        self._pending_tasks = [task for task in self._pending_tasks if task not in done]
         for task in done:
             await self._forward_results(task.result())
 
@@ -334,8 +341,8 @@ class AsyncInferenceManager:
             )
             self._prompt_buffer.clear()
         if self._pending_tasks:
-            done, _ = await asyncio.wait(self._pending_tasks, return_when=asyncio.ALL_COMPLETED)
-            for task in done:
+            await asyncio.wait(self._pending_tasks, return_when=asyncio.ALL_COMPLETED)
+            for task in self._pending_tasks:
                 await self._forward_results(task.result())
             self._pending_tasks.clear()
 
