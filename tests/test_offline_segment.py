@@ -17,6 +17,7 @@ from omegaconf import OmegaConf
 from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.offline import segment_store
 from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.segment_format import (
     FRAME_HEADER,
     FRAME_MARKER,
@@ -374,7 +375,7 @@ def test_a_failed_write_stops_the_writer_and_keeps_earlier_commits(tmp_path):
     _append(dataset, 0)
     dataset.flush()
     with patch.object(segment_store.os, "pwrite", side_effect=OSError(28, "No space left")):
-        with pytest.raises(OSError, match="No space left"):
+        with pytest.raises(DiskFullError, match="No space left"):
             _append(dataset, 1)
 
     with pytest.raises(RuntimeError, match="reopen"):

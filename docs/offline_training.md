@@ -84,6 +84,26 @@ as Lustre with `localflock` or NFS with `nolock`. A second writer there is usual
 when it saves, but two saves at the same moment can still lose samples. `pt` has no such
 protection.
 
+### Disk space
+
+Before it creates a file, a `segment` capture checks that the whole file fits. It stops when
+the file would:
+
+- leave less than `inference.offline.disk_reserve_gb` free on the disk (default 10), or
+- grow the dataset's files past `inference.offline.disk_limit_gb` (default: no limit). Set
+  this on a shared disk or one with a quota, which the free space may not show.
+
+Both are in GiB. Free space is read again for every file, because other processes may write to
+the same disk. If the disk still fills up while a file is being written, the capture stops in
+the same way, but may lose the samples of the last unfinished batch.
+
+The capture then exits with an error that says how many samples are saved and why it stopped.
+Those samples stay valid. Free some space or change the setting, then run the same command
+again without `--overwrite` to capture the rest. If there is still no room, it stops before
+loading the target model.
+
+`pt` captures do not check the disk.
+
 ### Checks when resuming
 
 A resumed capture must continue the one it started as. It stops before capturing anything if:

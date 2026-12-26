@@ -1,0 +1,73 @@
+"""Stop an offline capture before it fills the disk it writes to."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import math
+import os
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+GIB = 1 << 30
+
+
+class DiskFullError(RuntimeError):
+    """There is no room for more samples. The committed ones stay valid."""
+
+
+def free_disk_bytes(path: Path) -> int:
+    """Bytes an unprivileged process can still write to the filesystem of ``path``."""
+    stat = os.statvfs(path)
+    return stat.f_bavail * stat.f_frsize
+
+
+@contextlib.contextmanager
+def disk_full_errors(path: Path) -> Iterator[None]:
+    """Turn the filesystem's own out-of-space errors into :class:`DiskFullError`."""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        raise DiskFullError(f"Writing to {path} failed: {exc.strerror}.") from exc
+
+
+@dataclass(frozen=True)
+class DiskBudget:
+    """How much one dataset may write, checked before each new file and for its full size.
+
+    Nothing is remembered between checks: another process may fill the same disk, so each one
+    reads the free space and the size of the dataset again.
+    """
+
+    limit_gb: float | None = None  # size of the dataset's files; None for no limit
+    reserve_gb: float = 0.0  # free space to leave on the disk
+
+    def __post_init__(self) -> None:
+        if self.limit_gb is not None and not (self.limit_gb > 0 and math.isfinite(self.limit_gb)):
+            raise ValueError(f"inference.offline.disk_limit_gb must be > 0, got {self.limit_gb}")
+        if not (self.reserve_gb >= 0 and math.isfinite(self.reserve_gb)):
+            raise ValueError(
+                f"inference.offline.disk_reserve_gb must be >= 0, got {self.reserve_gb}"
+            )
+
+    def check(self, directory: Path, new_bytes: int) -> None:
+        """Raise :class:`DiskFullError` unless ``directory`` may take a file of ``new_bytes``."""
+        free = free_disk_bytes(directory)
+        if free < new_bytes + self.reserve_gb * GIB:
+            raise DiskFullError(
+                f"The disk has {free / GIB:.1f} GiB free. The next file needs up to "
+                f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_reserve_gb keeps "
+                f"{self.reserve_gb:g} GiB free."
+            )
+        if self.limit_gb is None:
+            return
+        used = sum(path.stat().st_size for path in directory.iterdir())
+        if used + new_bytes > self.limit_gb * GIB:
+            raise DiskFullError(
+                f"The dataset uses {used / GIB:.1f} GiB. The next file needs up to "
+                f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_limit_gb allows "
+                f"{self.limit_gb:g} GiB in total."
+            )

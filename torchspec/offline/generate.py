@@ -18,6 +18,7 @@ from torchspec.controller.setup import build_mooncake_config
 from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.inference.factory import create_inference_engines
 from torchspec.offline.dataset import OfflineDataset, capture_settings, check_draft_layers
+from torchspec.offline.disk_budget import DiskBudget, DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.ray.placement_group import _ensure_ray_initialized, create_placement_groups
 from torchspec.train_entry import (
@@ -68,6 +69,18 @@ def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
     os.replace(temporary, path)
 
 
+def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullError:
+    saved = sum(len(dataset.ids(split) & ids.keys()) for split, ids in input_digests.items())
+    total = sum(len(ids) for ids in input_digests.values())
+    # Ray adds the actor's traceback to the message; ``cause`` is the error as it was raised.
+    reason = getattr(exc, "cause", exc)
+    return DiskFullError(
+        f"The disk is full: {saved} of {total} samples are saved in {dataset.root}. {reason} "
+        "To capture the rest, free space or change the limit, then run the same command again "
+        "without --overwrite."
+    )
+
+
 def materialize(
     args, output_dir: str, *, overwrite: bool = False, allow_changed_input: bool = False
 ) -> dict[str, int]:
@@ -82,6 +95,7 @@ def materialize(
     args.per_dp_rank_batch_size = 1
     capture = capture_settings(args)
     check_draft_layers(capture, draft_config)  # Before the whole capture, or an overwrite.
+    disk = DiskBudget(args.offline_disk_limit_gb, args.offline_disk_reserve_gb)
     dataset = OfflineDataset(
         output_dir,
         create=True,
@@ -90,6 +104,7 @@ def materialize(
         storage=args.offline_storage_backend,
         checksum=args.offline_checksum,
         capture=capture,
+        disk=disk,
     )
 
     try:
@@ -121,6 +136,10 @@ def materialize(
                 counts = {split: len(ids) for split, ids in saved.items()}
                 logger.info("Offline dataset at %s is already complete: %s", output_dir, counts)
                 return counts
+            try:
+                dataset.check_disk()  # before loading the target model
+            except DiskFullError as exc:
+                raise _disk_full_report(dataset, input_digests, exc) from exc
 
         inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
         launch_mooncake_master(args)
@@ -129,7 +148,9 @@ def materialize(
     finally:
         dataset.close()  # the saver takes the writer lock next
 
-    saver = OfflineSavingActor.remote(output_dir, mooncake_config, dataset.metadata, input_digests)
+    saver = OfflineSavingActor.remote(
+        output_dir, mooncake_config, dataset.metadata, input_digests, disk
+    )
     train_queues, eval_queues = ray.get(
         [controller.get_train_queues.remote(), controller.get_eval_queues.remote()]
     )
@@ -156,6 +177,7 @@ def materialize(
     expected = {"train": train_size, "eval": eval_size}
     processed = {"train": 0, "eval": 0}
     counts = None
+    disk_full = None
     try:
         while processed != expected:
             made_progress = False
@@ -192,6 +214,8 @@ def materialize(
             ray.get(controller.finalize_eval_dispatch.remote())
         ray.get(saver.flush.remote())
         counts = ray.get(saver.counts.remote())
+    except DiskFullError as exc:
+        disk_full = exc
     finally:
         try:
             ray.get(saver.close.remote())
@@ -203,18 +227,24 @@ def materialize(
         except Exception as exc:
             logger.warning("Failed to stop materialization controller: %s", exc)
 
+    if disk_full is not None:
+        # Reopened after the saver closed it, so this counts what is really on disk.
+        raise _disk_full_report(OfflineDataset(output_dir), input_digests, disk_full)
     logger.info("Offline dataset ready at %s: %s", output_dir, counts)
     return counts
 
 
 def main() -> None:
     cli, args = _parse_args()
-    materialize(
-        args,
-        cli.output,
-        overwrite=cli.overwrite,
-        allow_changed_input=cli.allow_changed_input,
-    )
+    try:
+        materialize(
+            args,
+            cli.output,
+            overwrite=cli.overwrite,
+            allow_changed_input=cli.allow_changed_input,
+        )
+    except DiskFullError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == "__main__":

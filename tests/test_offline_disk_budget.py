@@ -1,0 +1,195 @@
+"""Tests for stopping an offline capture before its disk is full, and resuming it."""
+
+import errno
+import os
+from unittest.mock import patch
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from torchspec.config.train_config import Config, _validate_offline_config
+from torchspec.offline import disk_budget, segment_store
+from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.disk_budget import GIB, DiskBudget, DiskFullError
+
+SEGMENT = 8192  # holds two of the records below
+COUNT = 7
+
+
+@pytest.fixture(autouse=True)
+def small_segments(monkeypatch):
+    layout = segment_store.segment_layout(checksum=True) | {"segment_bytes": SEGMENT}
+    monkeypatch.setattr("torchspec.offline.dataset.segment_layout", lambda **_: layout)
+
+
+def _open(root, disk=None):
+    return OfflineDataset(
+        root, create=True, last_hidden_states_prenorm=False, storage="segment", disk=disk
+    )
+
+
+def _tensors(index, seq_len=5):
+    generator = torch.Generator().manual_seed(index)
+    return {
+        "input_ids": torch.arange(index, index + seq_len).unsqueeze(0),
+        "hidden_states": torch.randn(1, seq_len, 6, generator=generator),
+    }
+
+
+def _append(dataset, index, **kwargs):
+    return dataset.append(
+        "train",
+        data_id=str(index),
+        tensors=_tensors(index, **kwargs),
+        packed_loss_mask="2,3",
+        metadata={},
+    )
+
+
+def _capture(dataset):
+    """Append samples until the disk is full; return the error, or None if all fit."""
+    try:
+        for index in range(COUNT):
+            _append(dataset, index)
+        dataset.flush()
+    except DiskFullError as exc:
+        return exc
+    finally:
+        dataset.close()
+
+
+def _saved(root):
+    """Number of committed samples, after reading back every one of them."""
+    dataset = OfflineDataset(root, checksum=True)
+    for index, row in enumerate(dataset.rows("train")):
+        assert torch.equal(dataset.load(row)["hidden_states"], _tensors(index)["hidden_states"])
+    return dataset.count("train")
+
+
+def _used(root):
+    return sum(path.stat().st_size for path in (root / "segments").iterdir())
+
+
+class _Disk:
+    """A disk of ``size`` bytes that holds the dataset and ``other`` bytes of other files."""
+
+    def __init__(self, root, size):
+        self.root, self.size, self.other = root, size, 0
+
+    def free(self, _path):
+        return self.size - self.other - _used(self.root)
+
+
+def test_a_full_disk_stops_before_the_next_file_and_the_capture_resumes(tmp_path, monkeypatch):
+    disk = _Disk(tmp_path, size=6 * SEGMENT)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
+    budget = DiskBudget(reserve_gb=4 * SEGMENT / GIB)
+
+    assert "disk_reserve_gb" in str(_capture(_open(tmp_path, budget)))
+    assert _saved(tmp_path) == 4  # nothing that was captured is lost
+    assert len(list((tmp_path / "segments").iterdir())) == 2
+    assert disk.free(None) >= 4 * SEGMENT
+
+    assert _capture(_open(tmp_path, budget)) is not None
+    assert _saved(tmp_path) == 4
+
+    disk.size = 100 * SEGMENT
+    assert _capture(_open(tmp_path, budget)) is None
+    assert _saved(tmp_path) == COUNT
+
+
+def test_another_process_filling_the_disk_stops_the_capture(tmp_path, monkeypatch):
+    disk = _Disk(tmp_path, size=100 * SEGMENT)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
+    dataset = _open(tmp_path)
+    _append(dataset, 0)
+    disk.other = disk.size - SEGMENT
+    _append(dataset, 1)  # still fits in the file that was already accounted for
+    with pytest.raises(DiskFullError):
+        _append(dataset, 2)
+
+    assert _saved(tmp_path) == 2  # committed already, not only when the writer closes
+    # The refusal wrote nothing, so the same writer can go on.
+    disk.other = 0
+    _append(dataset, 2)
+    dataset.close()
+    assert _saved(tmp_path) == 3
+
+
+def test_the_limit_counts_the_files_of_earlier_runs(tmp_path):
+    limit = DiskBudget(limit_gb=2 * SEGMENT / GIB)
+    for _ in range(2):
+        assert "disk_limit_gb" in str(_capture(_open(tmp_path, limit)))
+        assert _saved(tmp_path) == 4
+        assert _used(tmp_path) <= 2 * SEGMENT
+    assert _capture(_open(tmp_path, DiskBudget(limit_gb=4 * SEGMENT / GIB))) is None
+    assert _saved(tmp_path) == COUNT
+
+
+def test_a_record_larger_than_a_segment_needs_room_for_all_of_it(tmp_path):
+    dataset = _open(tmp_path, DiskBudget(limit_gb=2 * SEGMENT / GIB))
+    with pytest.raises(DiskFullError):
+        _append(dataset, 0, seq_len=2000)
+    dataset.close()
+    assert _used(tmp_path) == 0
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
+@pytest.mark.parametrize(
+    ("function", "target"),
+    [("pwrite", "segments"), ("fsync", "segments"), ("pwrite", "journal"), ("fsync", "journal")],
+)
+def test_a_disk_that_fills_during_a_write_keeps_the_commits(
+    tmp_path, monkeypatch, code, function, target
+):
+    dataset = _open(tmp_path)
+    for index in range(2):
+        _append(dataset, index)
+    dataset.flush()
+
+    journal = (tmp_path / "journal.log").stat().st_ino
+    real = getattr(os, function)
+
+    def full(fd, *args):
+        if (os.fstat(fd).st_ino == journal) == (target == "journal"):
+            if function == "pwrite":
+                real(fd, bytes(args[0])[:10], args[1])  # the disk fills part way
+            raise OSError(code, os.strerror(code))
+        return real(fd, *args)
+
+    monkeypatch.setattr(segment_store.os, function, full)
+    with pytest.raises(DiskFullError, match=os.strerror(code)):
+        _append(dataset, 2)
+        dataset.flush()
+    dataset.close()
+    monkeypatch.setattr(segment_store.os, function, real)
+
+    # Only a failed journal sync leaves the third sample completely written.
+    assert _saved(tmp_path) == (3 if (function, target) == ("fsync", "journal") else 2)
+    assert _capture(_open(tmp_path)) is None
+    assert _saved(tmp_path) == COUNT
+
+
+def test_other_write_errors_are_not_reported_as_a_full_disk(tmp_path):
+    dataset = _open(tmp_path)
+    error = OSError(errno.EIO, "I/O error")
+    with patch.object(segment_store.os, "pwrite", side_effect=error):
+        with pytest.raises(OSError, match="I/O error"):
+            _append(dataset, 0)
+    dataset.close()
+
+
+@pytest.mark.parametrize("values", [(0, 0), (-1, 0), (None, -1), (None, float("nan"))])
+def test_invalid_settings_are_rejected(values):
+    with pytest.raises(ValueError, match="inference.offline.disk_"):
+        DiskBudget(*values)
+
+
+def test_a_limit_needs_segment_storage():
+    config = OmegaConf.structured(Config)
+    config.inference.offline.disk_limit_gb = 100.0
+    with pytest.raises(ValueError, match="requires inference.offline.storage_backend=segment"):
+        _validate_offline_config(config)
+    config.inference.offline.storage_backend = "segment"
+    _validate_offline_config(config)
