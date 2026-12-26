@@ -682,6 +682,12 @@ def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
         args.offline_disk_limit_gb = 2 * 8192 / (1 << 30)
         generate.main()
 
+        cli.overwrite = True
+        args.offline_disk_limit_gb = 4096 / (1 << 30)
+        with pytest.raises(SystemExit, match="Not overwriting"):
+            generate.main()
+        assert OfflineDataset(tmp_path).ids("train") == set(samples)
+
 
 def test_training_rejects_a_capture_of_other_layers_before_starting_ray(tmp_path):
     from torchspec import train_entry

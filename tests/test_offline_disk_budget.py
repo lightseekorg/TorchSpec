@@ -24,9 +24,9 @@ def small_segments(monkeypatch):
     monkeypatch.setattr("torchspec.offline.dataset.segment_layout", lambda **_: layout)
 
 
-def _open(root, disk=None):
+def _open(root, disk=None, **kwargs):
     return OfflineDataset(
-        root, create=True, last_hidden_states_prenorm=False, storage="segment", disk=disk
+        root, create=True, last_hidden_states_prenorm=False, storage="segment", disk=disk, **kwargs
     )
 
 
@@ -134,6 +134,30 @@ def test_a_record_larger_than_a_segment_needs_room_for_all_of_it(tmp_path):
         _append(dataset, 0, seq_len=2000)
     dataset.close()
     assert _used(tmp_path) == 0
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [DiskBudget(limit_gb=SEGMENT / 2 / GIB), DiskBudget(reserve_gb=4 * SEGMENT / GIB)],
+)
+def test_an_overwrite_that_can_not_fit_keeps_the_old_dataset(tmp_path, monkeypatch, budget):
+    assert _capture(_open(tmp_path)) is None
+    files = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 0)
+    with pytest.raises(DiskFullError, match="Not overwriting"):
+        _open(tmp_path, budget, overwrite=True)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
+
+
+def test_an_overwrite_may_use_the_space_of_the_old_dataset(tmp_path, monkeypatch):
+    assert _capture(_open(tmp_path)) is None
+    disk = _Disk(tmp_path, size=_used(tmp_path))
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
+    budget = DiskBudget(limit_gb=2 * SEGMENT / GIB)
+    dataset = _open(tmp_path, budget, overwrite=True)
+    _append(dataset, 0)
+    dataset.close()
+    assert _saved(tmp_path) == 1
 
 
 @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])

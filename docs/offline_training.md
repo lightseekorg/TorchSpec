@@ -100,8 +100,12 @@ the same way, but may lose the samples of the last unfinished batch.
 
 The capture then exits with an error that says how many samples are saved and why it stopped.
 Those samples stay valid. Free some space or change the setting, then run the same command
-again without `--overwrite` to capture the rest. If there is still no room, it stops before
-loading the target model.
+again without `--overwrite` to capture the rest. If there is still no room for a file of
+1 GiB, it stops before loading the target model. A single sample larger than that is only
+checked when it is saved.
+
+`--overwrite` deletes nothing if a file of the new capture would not fit even without the old
+dataset.
 
 `pt` captures do not check the disk.
 

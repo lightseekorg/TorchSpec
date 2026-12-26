@@ -60,6 +60,8 @@ class OfflineDataset:
                 "inference.offline.checksum requires inference.offline.storage_backend=segment"
             )
         if overwrite and self.root.exists():
+            if disk is not None and storage == "segment":
+                disk.check_overwrite(self.root, segment_layout(checksum=checksum)["segment_bytes"])
             clear_dataset(self.root)
 
         metadata_path = self.root / "dataset.json"

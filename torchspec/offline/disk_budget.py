@@ -23,6 +23,11 @@ def free_disk_bytes(path: Path) -> int:
     return stat.f_bavail * stat.f_frsize
 
 
+def _size(directory: Path) -> int:
+    """Total size of the files under ``directory``, without following links."""
+    return sum(p.lstat().st_size for p in directory.rglob("*") if not p.is_dir())
+
+
 @contextlib.contextmanager
 def disk_full_errors(path: Path) -> Iterator[None]:
     """Turn the filesystem's own out-of-space errors into :class:`DiskFullError`."""
@@ -56,17 +61,26 @@ class DiskBudget:
 
     def check(self, directory: Path, new_bytes: int) -> None:
         """Raise :class:`DiskFullError` unless ``directory`` may take a file of ``new_bytes``."""
-        free = free_disk_bytes(directory)
+        self._check(free_disk_bytes(directory), _size(directory), new_bytes)
+
+    def check_overwrite(self, root: Path, new_bytes: int) -> None:
+        """Like :meth:`check`, for the state after everything in ``root`` is deleted."""
+        try:
+            self._check(free_disk_bytes(root) + _size(root), 0, new_bytes)
+        except DiskFullError as exc:
+            raise DiskFullError(
+                f"Not overwriting {root}, because a new capture would not fit. With its files "
+                f"deleted: {exc}"
+            ) from None
+
+    def _check(self, free: int, used: int, new_bytes: int) -> None:
         if free < new_bytes + self.reserve_gb * GIB:
             raise DiskFullError(
                 f"The disk has {free / GIB:.1f} GiB free. The next file needs up to "
                 f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_reserve_gb keeps "
                 f"{self.reserve_gb:g} GiB free."
             )
-        if self.limit_gb is None:
-            return
-        used = sum(path.stat().st_size for path in directory.iterdir())
-        if used + new_bytes > self.limit_gb * GIB:
+        if self.limit_gb is not None and used + new_bytes > self.limit_gb * GIB:
             raise DiskFullError(
                 f"The dataset's segment files use {used / GIB:.1f} GiB. The next file needs up to "
                 f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_limit_gb allows "
