@@ -353,7 +353,9 @@ def capture_settings(args) -> dict[str, Any]:
     }
 
 
-def input_digest(sample: dict[str, Any], previous: str = "") -> str:
+def input_digest(
+    sample: dict[str, Any], *, max_seq_length: int | None = None, previous: str = ""
+) -> str:
     """Digest of what the target model and the loss see of one tokenized or formatted sample.
 
     ``previous`` chains the digests of samples that share a data id.
@@ -363,6 +365,9 @@ def input_digest(sample: dict[str, Any], previous: str = "") -> str:
     if sample.get("packed_loss_mask") is None:
         # Training then builds the mask, and this decides which assistant turns it covers.
         fields.append((sample.get("metadata") or {}).get("has_thinking"))
+    if sample.get("input_ids") is None or sample.get("multimodal_inputs") is not None:
+        # The engine makes the final tokens, so it is what applies the length limit.
+        fields.append({"max_seq_length": max_seq_length})
     digest.update(json.dumps(fields, sort_keys=True, default=str).encode())
     input_ids = sample.get("input_ids")
     if input_ids is not None:

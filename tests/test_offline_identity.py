@@ -188,4 +188,17 @@ def test_controller_digests_use_the_captured_ids():
     controller._stored_dataset = [first, second]
     digests = controller.input_digests()
     assert digests["eval"] == {"eval_7": input_digest(first)}
-    assert digests["train"] == {"7": input_digest(second, input_digest(first))}
+    assert digests["train"] == {"7": input_digest(second, previous=input_digest(first))}
+
+    # The engine truncates text it tokenizes itself.
+    controller._stored_dataset = [{"data_id": 7, "input_ids": None, "formatted_prompt": "text"}]
+    limits = {}
+    for args.max_seq_length in (128, 256):
+        limits[args.max_seq_length] = controller.input_digests()
+    assert limits[128]["train"] != limits[256]["train"]
+    assert limits[128]["eval"] == limits[256]["eval"] == digests["eval"]
+
+
+def test_input_digest_covers_the_length_limit_when_the_engine_expands_media():
+    sample = {"input_ids": [1, 2], "packed_loss_mask": None, "multimodal_inputs": {"images": ["a"]}}
+    assert input_digest(sample, max_seq_length=128) != input_digest(sample, max_seq_length=256)

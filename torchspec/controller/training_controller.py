@@ -347,12 +347,18 @@ class AsyncTrainingController:
         from torchspec.offline.dataset import input_digest
 
         digests: dict[str, dict[str, str]] = {"train": {}, "eval": {}}
+
+        def add(split: str, data_id: str, sample: dict) -> None:
+            digests[split][data_id] = input_digest(
+                sample,
+                max_seq_length=getattr(self.args, "max_seq_length", None),
+                previous=digests[split].get(data_id, ""),
+            )
+
         for sample in self._stored_dataset:
-            data_id = str(sample["data_id"])
-            digests["train"][data_id] = input_digest(sample, digests["train"].get(data_id, ""))
+            add("train", str(sample["data_id"]), sample)
         for sample in self._stored_eval_dataset:
-            data_id = self._eval_data_id(sample["data_id"])
-            digests["eval"][data_id] = input_digest(sample, digests["eval"].get(data_id, ""))
+            add("eval", self._eval_data_id(sample["data_id"]), sample)
         return digests
 
     def _eval_data_id(self, raw_id: Any) -> str:
