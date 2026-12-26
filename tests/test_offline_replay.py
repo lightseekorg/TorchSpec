@@ -19,7 +19,7 @@ from torchspec.offline.dataset import (
 def _args(tmp_path, **overrides):
     values = {
         "offline_data_path": str(tmp_path),
-        "target_model_path": "target/model",
+        "target_model_path": "/models/target/model",
         "target_model_backend": "sglang",
         "inference_engine_type": "sgl",
         "last_hidden_states_prenorm": False,
@@ -662,8 +662,8 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
         with pytest.raises(RuntimeError, match="inference started"):
             generate.materialize(args, str(tmp_path), allow_changed_input=True)
 
-        args.target_model_path = "other/model"
-        with pytest.raises(ValueError, match="target_model_path was 'target/model'"):
+        args.target_model_path = "/models/other/model"
+        with pytest.raises(ValueError, match="target_model_path was '/models/target/model'"):
             generate.materialize(args, str(tmp_path))
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
 

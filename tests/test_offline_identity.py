@@ -26,7 +26,7 @@ STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
 
 
 def _args(**overrides):
-    values = {"target_model_path": "org/model", "aux_hidden_states_layers": [1, 2, 3]}
+    values = {"target_model_path": "/models/org/model", "aux_hidden_states_layers": [1, 2, 3]}
     return Namespace(**{**values, **overrides})
 
 
@@ -60,7 +60,7 @@ def warnings():
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("target_model_path", "org/other"),
+        ("target_model_path", "/models/org/other"),
         ("aux_hidden_states_layers", [1, 2, 4]),
         ("store_last_hidden_states", False),
     ],
@@ -146,7 +146,7 @@ def test_training_checks_layers_and_warns_about_another_model_path(tmp_path):
     # A config that names no layers accepts whichever ones were captured.
     assert check_training_capture(dataset, _args(aux_hidden_states_layers=None)) == []
     (warning,) = check_training_capture(dataset, _args(target_model_path="/models/model"))
-    assert "'org/model'" in warning and "'/models/model'" in warning
+    assert "'/models/org/model'" in warning and "'/models/model'" in warning
     with pytest.raises(ValueError, match=r"layers \[1, 2, 3\], but"):
         check_training_capture(dataset, _args(aux_hidden_states_layers=[1, 2]))
 
