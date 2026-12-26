@@ -393,7 +393,12 @@ def test_resume_refuses_another_target_depth(tmp_path, engine, layers):
 
 @pytest.mark.parametrize(
     ("before", "layers", "now", "new_layers"),
-    [("trtllm", [3, 2, 1, -1], "hf", [3, 2, 1]), ("hf", [3, 2, 1], "trtllm", [3, 2, 1])],
+    [
+        ("trtllm", [3, 2, 1, -1], "hf", [3, 2, 1]),
+        ("hf", [3, 2, 1], "trtllm", [3, 2, 1]),
+        ("hf", [17, 1, 32], "sgl", [17, 1, 32]),
+        ("hf", [17, 1, 32], "tokenspeed", [17, 1, 32]),
+    ],
 )
 def test_resume_does_not_mix_layer_orders(tmp_path, before, layers, now, new_layers):
     def args(engine, layers):
@@ -410,6 +415,29 @@ def test_resume_does_not_mix_layer_orders(tmp_path, before, layers, now, new_lay
     _open(tmp_path / "data", "pt", args(before, layers))
     _open(tmp_path / "sorted", "pt", args(before, [1, 2, 3]))
     _open(tmp_path / "sorted", "pt", args(now, [1, 2, 3]))
+
+
+@pytest.mark.parametrize(
+    ("before", "now"), [("vllm", "sgl"), ("sgl", "vllm"), ("vllm", "trtllm"), ("trtllm", "hf")]
+)
+def test_resume_does_not_change_engine_without_the_target_depth(tmp_path, before, now):
+    def args(engine):
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=[1, 17, 32, 35],
+            inference_engine_type=engine,
+        )
+
+    _open(tmp_path / "data", "pt", args(before))
+    with pytest.raises(ValueError, match="target config could not be read"):
+        _open(tmp_path / "data", "pt", args(now))
+    _open(tmp_path / "data", "pt", args(before))
+
+
+@pytest.mark.parametrize("error", [ImportError("missing package"), RuntimeError("bad config")])
+def test_target_depth_is_unknown_when_the_config_class_fails(tmp_path, error):
+    with patch("torchspec.utils.misc.AutoConfig.from_pretrained", side_effect=error):
+        assert get_target_num_hidden_layers(Namespace(target_model_path=str(tmp_path))) is None
 
 
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):

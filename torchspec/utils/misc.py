@@ -27,6 +27,8 @@ from typing import List
 import ray
 from transformers import AutoConfig, PretrainedConfig
 
+from torchspec.utils.logging import logger
+
 
 def get_current_node_ip():
     address = ray._private.services.get_node_ip_address()
@@ -139,6 +141,7 @@ def get_target_num_hidden_layers(args, *, local_files_only: bool = False) -> int
             local_files_only=local_files_only,
             trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
         )
-    except (OSError, ValueError):
+    except Exception as error:  # The model's own config code can raise anything.
+        logger.warning("Could not read the config of %s: %s", target_model_path, error)
         return None
     return getattr(getattr(config, "text_config", config), "num_hidden_layers", None)

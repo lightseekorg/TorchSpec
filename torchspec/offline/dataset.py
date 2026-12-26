@@ -185,8 +185,18 @@ class OfflineDataset:
                 f"{saved[1]}"
             )
         engines = before.get("type"), now.get("type")
-        if not changed and not same_engine and "trtllm" in engines and saved[1] != sorted(saved[1]):
-            # TensorRT-LLM takes the layers as a set, so it may save them in another order.
+        no_depth = [
+            engine["type"]
+            for engine in (before, now)
+            if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None
+        ]
+        if not changed and not same_engine and no_depth:
+            changed.append(
+                f"the engine was {engines[0]} and is now {engines[1]}, and which layers "
+                f"{no_depth[0]} saves is not known, because the target config could not be read"
+            )
+        if not changed and not same_engine and saved[1] != sorted(saved[1]):
+            # Some engines save the layers in the order of the list, and others sort them.
             changed.append(
                 f"the engine was {engines[0]} and is now {engines[1]}, which can save layers "
                 f"{saved[1]} in another order"
