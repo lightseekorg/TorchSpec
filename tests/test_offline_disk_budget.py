@@ -153,7 +153,21 @@ def test_an_overwrite_may_use_the_space_of_the_old_dataset(tmp_path, monkeypatch
     assert _capture(_open(tmp_path)) is None
     disk = _Disk(tmp_path, size=_used(tmp_path))
     monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
-    budget = DiskBudget(limit_gb=2 * SEGMENT / GIB)
+    # The reserve is more than the journal and the settings file take.
+    budget = DiskBudget(limit_gb=2 * SEGMENT / GIB, reserve_gb=SEGMENT / GIB)
+
+    # Files that a backup still links to, or that are mostly holes, free too little.
+    files = sorted((tmp_path / "segments").iterdir())
+    for index, path in enumerate(files):
+        os.link(path, tmp_path.parent / f"{tmp_path.name}-backup-{index}")
+    with (tmp_path / "sparse").open("wb") as stream:
+        stream.truncate(GIB)
+    with pytest.raises(DiskFullError, match="Not overwriting"):
+        _open(tmp_path, budget, overwrite=True)
+    assert _saved(tmp_path) == COUNT
+
+    for index in range(len(files)):
+        (tmp_path.parent / f"{tmp_path.name}-backup-{index}").unlink()
     dataset = _open(tmp_path, budget, overwrite=True)
     _append(dataset, 0)
     dataset.close()

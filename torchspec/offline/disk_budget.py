@@ -23,9 +23,11 @@ def free_disk_bytes(path: Path) -> int:
     return stat.f_bavail * stat.f_frsize
 
 
-def _size(directory: Path) -> int:
-    """Total size of the files under ``directory``, without following links."""
-    return sum(p.lstat().st_size for p in directory.rglob("*") if not p.is_dir())
+def _reclaimable_bytes(root: Path) -> int:
+    """Bytes that deleting everything in ``root`` frees for certain."""
+    files = [path.lstat() for path in root.rglob("*") if not path.is_dir()]
+    # Counts allocated blocks, as a file may have holes. One with another hard link frees nothing.
+    return sum(info.st_blocks * 512 for info in files if info.st_nlink == 1)
 
 
 @contextlib.contextmanager
@@ -61,12 +63,13 @@ class DiskBudget:
 
     def check(self, directory: Path, new_bytes: int) -> None:
         """Raise :class:`DiskFullError` unless ``directory`` may take a file of ``new_bytes``."""
-        self._check(free_disk_bytes(directory), _size(directory), new_bytes)
+        used = sum(path.stat().st_size for path in directory.iterdir())
+        self._check(free_disk_bytes(directory), used, new_bytes)
 
     def check_overwrite(self, root: Path, new_bytes: int) -> None:
         """Like :meth:`check`, for the state after everything in ``root`` is deleted."""
         try:
-            self._check(free_disk_bytes(root) + _size(root), 0, new_bytes)
+            self._check(free_disk_bytes(root) + _reclaimable_bytes(root), 0, new_bytes)
         except DiskFullError as exc:
             raise DiskFullError(
                 f"Not overwriting {root}, because a new capture would not fit. With its files "
