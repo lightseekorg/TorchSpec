@@ -30,7 +30,8 @@ def _reclaimable_bytes(root: Path) -> int:
     way to tell; those copies still hold the samples.
     """
     # The files directly in ``root`` are left out, because the new capture writes them again.
-    files = [path.lstat() for path in root.glob("*/*")]
+    # Deleting a linked directory only removes the link.
+    files = [path.lstat() for path in root.glob("*/*") if not path.parent.is_symlink()]
     # Counts allocated blocks, as a file may have holes. One with another hard link frees nothing.
     return sum(info.st_blocks * 512 for info in files if info.st_nlink == 1)
 

@@ -179,6 +179,17 @@ def test_an_overwrite_may_use_the_space_of_the_old_dataset(tmp_path, monkeypatch
     assert _saved(tmp_path) == 1
 
 
+def test_an_overwrite_does_not_count_the_files_of_a_linked_directory(tmp_path, monkeypatch):
+    root, other = tmp_path / "data", tmp_path / "other"
+    assert _capture(_open(root)) is None
+    (root / "segments").rename(other)
+    (root / "segments").symlink_to(other)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 0)
+    with pytest.raises(DiskFullError, match="Not overwriting"):
+        _open(root, DiskBudget(), overwrite=True)
+    assert _saved(root) == COUNT
+
+
 @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
 @pytest.mark.parametrize(
     ("function", "target"),
