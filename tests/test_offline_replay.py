@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from ray.exceptions import RayTaskError
 
 from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
@@ -263,6 +264,30 @@ def test_saving_actor_rejects_a_dataset_replaced_since_the_driver_opened_it(tmp_
             with pytest.raises(RuntimeError, match="Another process is writing"):
                 OfflineDataset(tmp_path, create=True, storage=storage)
         actor.close()
+
+
+def test_saving_actor_stops_at_the_disk_limit(tmp_path, monkeypatch):
+    from torchspec.offline import saving_actor
+    from torchspec.offline.disk_budget import DiskBudget, DiskFullError
+    from torchspec.offline.segment_store import segment_layout
+
+    layout = segment_layout(checksum=False) | {"segment_bytes": 8192}  # two samples
+    monkeypatch.setattr("torchspec.offline.dataset.segment_layout", lambda **_: layout)
+    dataset = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage="segment"
+    )
+    dataset.close()
+    actor_class = saving_actor.OfflineSavingActor.__ray_metadata__.modified_class
+    with patch.object(actor_class, "_connect"):
+        actor = actor_class(
+            tmp_path, MagicMock(), dataset.metadata, {}, DiskBudget(limit_gb=8192 / (1 << 30))
+        )
+    sample = {"tensors": _tensors(), "packed_loss_mask": "2,2"}
+    actor.dataset.append("train", data_id="0", **sample)
+    actor.dataset.append("train", data_id="1", **sample)
+    with pytest.raises(DiskFullError):
+        actor.dataset.append("train", data_id="2", **sample)
+    actor.close()
 
 
 def test_a_capture_the_draft_cannot_use_keeps_the_dataset_it_would_overwrite(tmp_path):
@@ -620,9 +645,12 @@ class _DirectSaver:
             setattr(self, name, SimpleNamespace(remote=getattr(self, name)))
 
     def save_from_queue(self, split):
-        return self.dataset.append(
-            split, data_id=self.left.pop(0), tensors=_tensors(), packed_loss_mask="2,2"
-        )
+        try:
+            return self.dataset.append(
+                split, data_id=self.left.pop(0), tensors=_tensors(), packed_loss_mask="2,2"
+            )
+        except Exception as exc:  # as ray.get raises it
+            raise RayTaskError("save", "actor traceback", exc).as_instanceof_cause() from None
 
     def flush(self):
         self.dataset.flush()
@@ -661,8 +689,9 @@ def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
         cli = Namespace(output=str(tmp_path), overwrite=False, allow_changed_input=False)
         generate._parse_args.return_value = (cli, args)
 
-        with pytest.raises(SystemExit, match="4 of 7 samples are saved.*disk_limit_gb"):
+        with pytest.raises(SystemExit, match="4 of 7 samples are saved.*disk_limit_gb") as stop:
             generate.main()
+        assert "actor traceback" not in str(stop.value)
         assert OfflineDataset(tmp_path).ids("train") == set(samples[:4])
         generate._safe_training_cleanup.assert_called_once()
 

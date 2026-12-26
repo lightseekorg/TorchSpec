@@ -7,6 +7,7 @@ reopens to its last commit.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import os
@@ -312,8 +313,14 @@ class SegmentStore:
             with disk_full_errors(self.root):
                 os.fsync(self._segment_fd)
                 self._check_journal_unchanged()
-                _write_all(self._journal_fd, frame, self._journal_end)
-                os.fsync(self._journal_fd)
+                try:
+                    _write_all(self._journal_fd, frame, self._journal_end)
+                    os.fsync(self._journal_fd)
+                except BaseException:
+                    # Else a complete frame that never reached the disk counts as a commit.
+                    with contextlib.suppress(OSError):
+                        os.ftruncate(self._journal_fd, self._journal_end)
+                    raise
         except BaseException:
             self._failed = True
             raise

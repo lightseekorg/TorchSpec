@@ -270,8 +270,7 @@ def test_a_disk_that_fills_during_a_write_keeps_the_commits(
     dataset.close()
     monkeypatch.setattr(segment_store.os, function, real)
 
-    # Only a failed journal sync leaves the third sample completely written.
-    assert _saved(tmp_path) == (3 if (function, target) == ("fsync", "journal") else 2)
+    assert _saved(tmp_path) == 2
     assert _capture(_open(tmp_path)) is None
     assert _saved(tmp_path) == COUNT
 
