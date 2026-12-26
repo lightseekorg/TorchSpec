@@ -60,7 +60,9 @@ def warnings():
 )
 def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
     _open(tmp_path, storage).close()
-    with pytest.raises(ValueError, match="no samples yet, so --overwrite loses nothing"):
+    with pytest.raises(
+        ValueError, match="no saved samples yet.*deletes everything in that directory"
+    ):
         _open(tmp_path, storage, _args(**{name: value}))
 
     dataset = _open(tmp_path, storage)
@@ -158,6 +160,12 @@ def test_a_capture_with_default_layers_records_the_layers_it_captured(tmp_path):
     )
     with pytest.raises(ValueError, match=r"layers \[1, 15, 28\], but training expects"):
         check_training_capture(dataset, _args(**training, aux_hidden_states_layers=[2, 15, 28]))
+
+
+def test_default_layers_need_a_readable_target_config(tmp_path):
+    args = _args(target_model_path=str(tmp_path / "mistyped"), aux_hidden_states_layers=None)
+    with pytest.raises(ValueError, match="mistyped.*could not be read"):
+        capture_settings(args)
 
 
 def test_default_layers_never_run_the_models_own_config_code(tmp_path):

@@ -96,13 +96,15 @@ A resumed capture must continue the one it started as. It stops before capturing
 
 Adding new samples to the dataset and resuming works. If the target's chat template prints
 the current date, adding samples on a later day changes the input of the saved ones too. Pass
-`--allow-changed-input` to keep the saved samples and resume anyway.
+`--allow-changed-input` to keep the saved samples and resume anyway. This is refused when the
+draft model has a reduced vocabulary (`draft_vocab_size`), which would then be chosen from the
+changed input instead of the saved samples.
 
-The model is compared by path only,
-so replacing the weights at the same path goes unnoticed, as does changing an image or
-video behind an unchanged URL. Samples that hold decoded videos are not checked. A different inference engine or `extra_args`
-only gives a warning, because most engine options do not change the results. Captures made before these checks existed resume with a
-warning.
+The model is compared by path only, so replacing the weights at the same path goes
+unnoticed, as does changing an image or video behind an unchanged URL. Samples that hold
+decoded videos are not checked. A different inference engine or `extra_args` only gives
+a warning, because most engine options do not change the results. Captures made before
+these checks existed resume with a warning.
 
 Training stops if the capture holds other layers than the training config expects. It
 only warns when the target model path differs, because the same model can have another

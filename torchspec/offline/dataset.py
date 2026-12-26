@@ -161,7 +161,8 @@ class OfflineDataset:
         if changed and not self._by_id:
             raise ValueError(
                 f"Offline dataset {self.root} was created with other settings: "
-                f"{'; '.join(changed)}. It has no samples yet, so --overwrite loses nothing."
+                f"{'; '.join(changed)}. It has no saved samples yet. To replace it, pass "
+                "--overwrite, which deletes everything in that directory."
             )
         if changed:
             raise ValueError(
@@ -186,11 +187,11 @@ class OfflineDataset:
 
     def check_inputs(
         self, digests: dict[str, dict[str, str | None]], *, allow_changed: bool = False
-    ) -> None:
+    ) -> int:
         """Refuse to resume when a saved sample was made from a different model input.
 
         ``digests`` maps each split to the :func:`input_digest` of every sample in this run.
-        ``allow_changed`` warns instead, and keeps the saved samples.
+        ``allow_changed`` warns instead, and keeps the saved samples. Returns how many changed.
         """
         changed, unchecked, absent = [], 0, 0
         for split, rows in self._rows.items():
@@ -228,6 +229,7 @@ class OfflineDataset:
                 absent,
                 self.root,
             )
+        return len(changed)
 
     def _add_row(self, row: dict[str, Any]) -> None:
         self._rows[row["split"]].append(row)
@@ -381,9 +383,15 @@ def capture_settings(args) -> dict[str, Any]:
 
         # Reads data only, so it cannot run a model's own config code.
         depth = resolve_target_num_hidden_layers(args, local_files_only=False)
-        if layers is None and depth:
+        if layers is None:
+            if not depth:
+                raise ValueError(
+                    "Cannot tell which layers this capture saves, because the config of target "
+                    f"model {str(args.target_model_path)!r} could not be read. Fix "
+                    "model.target_model_path, or set inference.aux_hidden_states_layers."
+                )
             layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
-        if layers is not None and depth and engine == "vllm":
+        if depth and engine == "vllm":
             # vLLM saves the final layer as the last hidden state, not with these.
             layers = [layer for layer in layers if layer < depth - 1]
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
@@ -391,7 +399,7 @@ def capture_settings(args) -> dict[str, Any]:
         options = OmegaConf.to_container(options, resolve=True)
     return {
         "target_model_path": str(args.target_model_path),
-        "aux_hidden_states_layers": None if layers is None else [int(layer) for layer in layers],
+        "aux_hidden_states_layers": [int(layer) for layer in layers],
         "store_last_hidden_states": bool(getattr(args, "store_last_hidden_states", True)),
         # Hashed, because options can hold secrets such as an access token.
         "engine": {

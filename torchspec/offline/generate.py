@@ -50,13 +50,18 @@ def _parse_args():
     return cli, args
 
 
+def _has_reduced_vocab(draft_config) -> bool:
+    return getattr(draft_config, "draft_vocab_size", None) not in (None, draft_config.vocab_size)
+
+
 def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
-    draft_vocab_size = getattr(draft_config, "draft_vocab_size", None)
-    if draft_vocab_size is None or draft_vocab_size == draft_config.vocab_size:
+    if not _has_reduced_vocab(draft_config):
         return
     path = Path(output_dir) / "vocab_mapping.pt"
     d2t, t2d = ray.get(
-        controller.compute_vocab_mapping.remote(draft_config.vocab_size, draft_vocab_size)
+        controller.compute_vocab_mapping.remote(
+            draft_config.vocab_size, draft_config.draft_vocab_size
+        )
     )
     temporary = path.with_suffix(".pt.tmp")
     torch.save({"d2t": d2t.cpu(), "t2d": t2d.cpu()}, temporary)
@@ -97,7 +102,13 @@ def materialize(
         )
         input_digests = ray.get(controller.input_digests.remote())
         # Before anything is written, so a refused resume leaves the dataset as it was.
-        dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
+        changed = dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
+        if changed and _has_reduced_vocab(draft_config):
+            raise ValueError(
+                "--allow-changed-input does not work with a reduced draft vocabulary. It would be "
+                "chosen from the changed input, not from the saved samples that training uses. "
+                "Restore the input, capture to a new path, or replace the dataset with --overwrite."
+            )
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         _save_vocab_mapping(controller, output_dir, draft_config)
         if dataset.storage == "segment":

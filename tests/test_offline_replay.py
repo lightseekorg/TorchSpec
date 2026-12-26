@@ -572,6 +572,12 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
         generate._save_vocab_mapping.assert_not_called()
         generate.create_placement_groups.assert_not_called()
         generate.create_placement_groups.side_effect = RuntimeError("inference started")
+        draft = generate._get_draft_model_config.return_value
+        draft.vocab_size, draft.draft_vocab_size = 100, 10
+        with pytest.raises(ValueError, match="does not work with a reduced draft vocabulary"):
+            generate.materialize(args, str(tmp_path), allow_changed_input=True)
+        generate._save_vocab_mapping.assert_not_called()
+        draft.draft_vocab_size = 100
         with pytest.raises(RuntimeError, match="inference started"):
             generate.materialize(args, str(tmp_path), allow_changed_input=True)
 
