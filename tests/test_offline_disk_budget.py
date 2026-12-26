@@ -128,6 +128,11 @@ def test_the_limit_counts_the_files_of_earlier_runs(tmp_path):
     assert _saved(tmp_path) == COUNT
 
 
+def test_without_a_limit_the_segment_files_are_not_read(tmp_path):
+    with patch.object(type(tmp_path), "iterdir", side_effect=AssertionError("listed the files")):
+        assert _capture(_open(tmp_path)) is None
+
+
 def test_a_record_larger_than_a_segment_needs_room_for_all_of_it(tmp_path):
     dataset = _open(tmp_path, DiskBudget(limit_gb=2 * SEGMENT / GIB))
     with pytest.raises(DiskFullError):
@@ -153,14 +158,14 @@ def test_an_overwrite_may_use_the_space_of_the_old_dataset(tmp_path, monkeypatch
     assert _capture(_open(tmp_path)) is None
     disk = _Disk(tmp_path, size=_used(tmp_path))
     monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
-    # The reserve is more than the journal and the settings file take.
-    budget = DiskBudget(limit_gb=2 * SEGMENT / GIB, reserve_gb=SEGMENT / GIB)
+    budget = DiskBudget(limit_gb=2 * SEGMENT / GIB)
 
     # Files that a backup still links to, or that are mostly holes, free too little.
     files = sorted((tmp_path / "segments").iterdir())
     for index, path in enumerate(files):
         os.link(path, tmp_path.parent / f"{tmp_path.name}-backup-{index}")
-    with (tmp_path / "sparse").open("wb") as stream:
+    (tmp_path / "samples").mkdir()
+    with (tmp_path / "samples" / "sparse").open("wb") as stream:
         stream.truncate(GIB)
     with pytest.raises(DiskFullError, match="Not overwriting"):
         _open(tmp_path, budget, overwrite=True)

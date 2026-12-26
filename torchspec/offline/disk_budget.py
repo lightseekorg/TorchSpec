@@ -24,8 +24,13 @@ def free_disk_bytes(path: Path) -> int:
 
 
 def _reclaimable_bytes(root: Path) -> int:
-    """Bytes that deleting everything in ``root`` frees for certain."""
-    files = [path.lstat() for path in root.rglob("*") if not path.is_dir()]
+    """Bytes that deleting the saved samples in ``root`` frees.
+
+    Blocks shared with a snapshot or a reflinked copy are counted too, as there is no portable
+    way to tell; those copies still hold the samples.
+    """
+    # The files directly in ``root`` are left out, because the new capture writes them again.
+    files = [path.lstat() for path in root.glob("*/*")]
     # Counts allocated blocks, as a file may have holes. One with another hard link frees nothing.
     return sum(info.st_blocks * 512 for info in files if info.st_nlink == 1)
 
@@ -63,7 +68,9 @@ class DiskBudget:
 
     def check(self, directory: Path, new_bytes: int) -> None:
         """Raise :class:`DiskFullError` unless ``directory`` may take a file of ``new_bytes``."""
-        used = sum(path.stat().st_size for path in directory.iterdir())
+        used = 0
+        if self.limit_gb is not None:  # else skip reading the size of every file
+            used = sum(path.stat().st_size for path in directory.iterdir())
         self._check(free_disk_bytes(directory), used, new_bytes)
 
     def check_overwrite(self, root: Path, new_bytes: int) -> None:

@@ -105,7 +105,7 @@ again without `--overwrite` to capture the rest. If there is still no room for a
 checked when it is saved.
 
 `--overwrite` deletes nothing if a file of the new capture would not fit even without the old
-dataset.
+dataset. Space that a filesystem snapshot or a reflinked copy still holds is counted as freed.
 
 `pt` captures do not check the disk.
 
