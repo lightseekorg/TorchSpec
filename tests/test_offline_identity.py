@@ -328,6 +328,26 @@ def test_an_eagle3_draft_needs_as_many_layers_as_it_takes(tmp_path, draft):
             check_training_capture(dataset, _args(**settings, draft_model_config_obj=three))
 
 
+@STORAGES
+def test_resume_refuses_a_target_whose_depth_changed(tmp_path, storage):
+    config, data = tmp_path / "config.json", tmp_path / "data"
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type="vllm",
+    )
+    config.write_text(json.dumps({"num_hidden_layers": 36}))
+    dataset = _open(data, storage, args)
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+
+    config.write_text(json.dumps({"num_hidden_layers": 40}))  # vLLM now saves 35 with the others.
+    with pytest.raises(ValueError, match="saved layers"):
+        _open(data, storage, args)
+    config.unlink()
+    _open(data, storage, args).close()  # Nothing to compare with.
+
+
 def test_training_accepts_a_capture_made_without_the_target_depth(tmp_path):
     settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
     dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
@@ -352,6 +372,8 @@ def test_a_capture_that_the_draft_cannot_use_is_refused_before_it_starts(tmp_pat
     with pytest.raises(ValueError, match="2 layers .* takes 3"):
         check_draft_layers(capture_settings(args), Namespace())
     args.aux_hidden_states_layers = [1, 17, last - 1]
+    if engine == "trtllm":
+        args.aux_hidden_states_layers.append(-1)  # The final state, saved apart.
     check_draft_layers(capture_settings(args), Namespace())
 
 

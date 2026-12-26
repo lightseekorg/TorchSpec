@@ -169,7 +169,9 @@ class OfflineDataset:
             and recorded.get(name) != value
             and not (name == "aux_hidden_states_layers" and saved[0] == saved[1])
         ]
-        if not changed and not same_engine and saved[0] != saved[1]:
+        # Without a depth, the saved layers of one of the runs are only a guess.
+        unknown = None in (before.get("layer_limit"), now.get("layer_limit"))
+        if not changed and saved[0] != saved[1] and not (same_engine and unknown):
             changed.append(
                 f"{before.get('type')} saved layers {saved[0]} and {now.get('type')} saves "
                 f"{saved[1]}"
@@ -475,8 +477,10 @@ def input_digest(
 
 def _saved_layers(capture: dict[str, Any]) -> list[int]:
     """The configured layers that the engine saves together."""
-    limit = (capture.get("engine") or {}).get("layer_limit")
-    layers = capture["aux_hidden_states_layers"]
+    engine = capture.get("engine") or {}
+    limit, layers = engine.get("layer_limit"), capture["aux_hidden_states_layers"]
+    if engine.get("type") == "trtllm":
+        layers = [layer for layer in layers if layer >= 0]  # It drops -1, the final state.
     return [layer for layer in layers if limit is None or layer < limit]
 
 
