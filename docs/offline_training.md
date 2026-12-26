@@ -76,14 +76,32 @@ With `segment`:
   for every sample and skips only the write.
 
 The format is chosen when the output directory is created. To switch an existing
-directory, capture again with `--overwrite` or to a new path. Resuming does not check
-that the model or dataset is the same as before, so keep the config unchanged.
+directory, capture again with `--overwrite` or to a new path.
 
 Do not start two captures on the same directory. With `segment`, a file lock refuses the
 second one. Some network mounts have no locks, or apply them only within one node, such
 as Lustre with `localflock` or NFS with `nolock`. A second writer there is usually caught
 when it saves, but two saves at the same moment can still lose samples. `pt` has no such
 protection.
+
+### Checks when resuming
+
+A resumed capture must continue the one it started as. It stops before capturing anything if:
+
+- the target model path, the captured layers, or `inference.store_last_hidden_states`
+  changed. These are recorded in `dataset.json`.
+- the input of a saved sample changed, for example because of a different dataset,
+  tokenizer, chat template or `max_seq_length`. Each saved sample records a digest of its
+  tokens and loss mask.
+
+Adding new samples to the dataset and resuming works. The model is compared by path only,
+so replacing the weights at the same path goes unnoticed, as does changing an image or
+video behind an unchanged URL. Captures made before these checks existed resume with a
+warning.
+
+Training stops if the capture holds other layers than the training config expects. It
+only warns when the target model path differs, because the same model can have another
+path on the training machine.
 
 ### Optional checksums
 

@@ -17,7 +17,7 @@ from torchspec.controller.loop import _safe_training_cleanup
 from torchspec.controller.setup import build_mooncake_config
 from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.inference.factory import create_inference_engines
-from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.dataset import OfflineDataset, capture_settings
 from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.ray.placement_group import _ensure_ray_initialized, create_placement_groups
 from torchspec.train_entry import (
@@ -75,6 +75,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
         overwrite=overwrite,
         storage=args.offline_storage_backend,
         checksum=args.offline_checksum,
+        capture=capture_settings(args),
     )
 
     try:
@@ -87,6 +88,9 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
         train_size, eval_size = ray.get(
             [controller.load_dataset.remote(args), controller.load_eval_dataset.remote(args)]
         )
+        input_digests = ray.get(controller.input_digests.remote())
+        # Before anything is written, so a refused resume leaves the dataset as it was.
+        dataset.check_inputs(input_digests)
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         _save_vocab_mapping(controller, output_dir, draft_config)
         if dataset.storage == "segment":
@@ -105,7 +109,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
     finally:
         dataset.close()  # the saver takes the writer lock next
 
-    saver = OfflineSavingActor.remote(output_dir, mooncake_config, dataset.metadata)
+    saver = OfflineSavingActor.remote(output_dir, mooncake_config, dataset.metadata, input_digests)
     train_queues, eval_queues = ray.get(
         [controller.get_train_queues.remote(), controller.get_eval_queues.remote()]
     )

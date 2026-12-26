@@ -225,6 +225,7 @@ def train_async_no_generation(args):
     if getattr(args, "inference_engine_type", None) == "offline":
         from torchspec.offline.dataset import (
             OfflineDataset,
+            check_training_capture,
             configure_offline_args,
         )
 
@@ -239,6 +240,9 @@ def train_async_no_generation(args):
         draft_model_config = _get_draft_model_config(args)
         args.draft_model_config_obj = draft_model_config
     _validate_and_configure_dflash(args, draft_model_config)
+    if getattr(args, "inference_engine_type", None) == "offline":
+        # Preflight reported the warnings, but DFlash layers may have been unknown until now.
+        check_training_capture(offline_dataset, args)
     validate_checkpoint_config(args)
 
     init_tracking(args)

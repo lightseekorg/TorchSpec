@@ -1363,7 +1363,9 @@ def validate_checkpoint_config(args: argparse.Namespace) -> tuple[CheckpointPlan
 
 
 def validate_offline_dataset_config(
-    args: argparse.Namespace, draft_model_config: Any | None = None
+    args: argparse.Namespace,
+    draft_model_config: Any | None = None,
+    warnings: list[str] | None = None,
 ) -> dict[str, str]:
     """Validate offline replay dataset metadata on CPU.
 
@@ -1373,12 +1375,19 @@ def validate_offline_dataset_config(
     if getattr(args, "inference_engine_type", None) != "offline":
         return {}
 
-    from torchspec.offline.dataset import OfflineDataset, configure_offline_args
+    from torchspec.offline.dataset import (
+        OfflineDataset,
+        check_training_capture,
+        configure_offline_args,
+    )
 
     offline_dataset = OfflineDataset(
         args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
     )
     configure_offline_args(offline_dataset, args)
+    capture_warnings = check_training_capture(offline_dataset, args)
+    if warnings is not None:
+        warnings.extend(capture_warnings)
     metadata_path = offline_dataset.root / "dataset.json"
     derived_sources = {
         "inference.last_hidden_states_prenorm": f"offline_dataset:{metadata_path}",
@@ -1795,7 +1804,10 @@ def resolve_and_validate_config(
         validate_eagle3_config(flat_args)
 
     prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
-    offline_sources = validate_offline_dataset_config(flat_args, draft_model_config)
+    offline_warnings: list[str] = []
+    offline_sources = validate_offline_dataset_config(
+        flat_args, draft_model_config, warnings=offline_warnings
+    )
     sources.update(offline_sources)
     if (
         "inference.last_hidden_states_prenorm" not in offline_sources
@@ -1805,7 +1817,7 @@ def resolve_and_validate_config(
         sources["inference.last_hidden_states_prenorm"] = "derived"
 
     checkpoint_plan, checkpoint_warnings = validate_checkpoint_config(flat_args)
-    warnings = [*dflash_warnings, *checkpoint_warnings]
+    warnings = [*dflash_warnings, *offline_warnings, *checkpoint_warnings]
     if (
         "inference.last_hidden_states_prenorm" in offline_sources
         and raw_last_hs_prenorm is not None

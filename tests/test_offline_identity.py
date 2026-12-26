@@ -1,0 +1,164 @@
+"""Tests that a resumed capture continues the one it started as."""
+
+import json
+from argparse import Namespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    capture_settings,
+    check_training_capture,
+    input_digest,
+)
+
+STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
+
+
+def _args(**overrides):
+    values = {"target_model_path": "org/model", "aux_hidden_states_layers": [1, 2, 3]}
+    return Namespace(**{**values, **overrides})
+
+
+def _open(root, storage, args=None, **kwargs):
+    return OfflineDataset(
+        root,
+        create=True,
+        last_hidden_states_prenorm=False,
+        storage=storage,
+        capture=capture_settings(args or _args()),
+        **kwargs,
+    )
+
+
+def _append(dataset, data_id, digest):
+    tensors = {"input_ids": torch.arange(4)[None], "hidden_states": torch.zeros(1, 4, 6)}
+    dataset.append(
+        "train", data_id=data_id, tensors=tensors, packed_loss_mask="2,2", input_digest=digest
+    )
+
+
+@pytest.fixture
+def warnings():
+    messages = []
+    with patch("torchspec.offline.dataset.logger") as logger:
+        logger.warning.side_effect = lambda message, *args: messages.append(message % args)
+        yield messages
+
+
+@STORAGES
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("target_model_path", "org/other"),
+        ("aux_hidden_states_layers", [1, 2, 4]),
+        ("store_last_hidden_states", False),
+    ],
+)
+def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
+    _open(tmp_path, storage).close()
+
+    with pytest.raises(ValueError, match=f"other settings: {name} was"):
+        _open(tmp_path, storage, _args(**{name: value}))
+    _open(tmp_path, storage).close()
+    _open(tmp_path, storage, _args(**{name: value}), overwrite=True).close()
+
+
+@STORAGES
+def test_resume_compares_the_input_of_saved_samples(tmp_path, storage, warnings):
+    dataset = _open(tmp_path, storage)
+    _append(dataset, "a", "digest-a")
+    _append(dataset, "b", "digest-b")
+    dataset.close()
+
+    resumed = _open(tmp_path, storage)
+    # A dataset may grow between runs.
+    same = {"a": "digest-a", "b": "digest-b"}
+    resumed.check_inputs({"train": {**same, "c": "digest-c"}, "eval": {}})
+    assert warnings == []
+    with pytest.raises(ValueError, match="1 samples .* for example 'b'"):
+        resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}})
+    resumed.check_inputs({"train": {"a": "digest-a"}, "eval": {}})
+    assert len(warnings) == 1 and "1 samples" in warnings[0] and "not in this run" in warnings[0]
+
+
+@STORAGES
+def test_a_capture_without_identity_resumes_with_warnings(tmp_path, storage, warnings):
+    dataset = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
+    )
+    _append(dataset, "a", None)
+    dataset.close()
+
+    resumed = _open(tmp_path, storage)
+    resumed.check_inputs({"train": {"a": "digest"}, "eval": {}})
+    resumed.close()
+
+    assert "does not record which model" in warnings[0]
+    assert "do not record their input" in warnings[1]
+    assert check_training_capture(resumed, _args(target_model_path="other")) == []
+
+
+def test_training_checks_layers_and_warns_about_another_model_path(tmp_path):
+    dataset = _open(tmp_path, "pt")
+
+    assert check_training_capture(dataset, _args()) == []
+    # The config may leave the layers to the engine's defaults.
+    assert check_training_capture(dataset, _args(aux_hidden_states_layers=None)) == []
+    (warning,) = check_training_capture(dataset, _args(target_model_path="/models/model"))
+    assert "'org/model'" in warning and "'/models/model'" in warning
+    with pytest.raises(ValueError, match=r"layers \[1, 2, 3\], but"):
+        check_training_capture(dataset, _args(aux_hidden_states_layers=[1, 2]))
+
+
+def test_capture_settings_accept_config_lists():
+    from omegaconf import OmegaConf
+
+    layers = OmegaConf.create([1, 2, 3])
+    settings = capture_settings(_args(aux_hidden_states_layers=layers))
+    assert json.loads(json.dumps(settings)) == capture_settings(_args())
+
+
+def test_input_digest_covers_everything_the_model_and_loss_see():
+    sample = {
+        "data_id": "a",
+        "input_ids": torch.arange(4),
+        "packed_loss_mask": "2,2",
+        "formatted_prompt": "text",
+        "multimodal_inputs": None,
+        "metadata": {"source": "x"},
+    }
+    digest = input_digest(sample)
+
+    assert digest == input_digest({**sample, "input_ids": [0, 1, 2, 3], "metadata": {}})
+    changes = {
+        "input_ids": torch.arange(5),
+        "packed_loss_mask": "1,3",
+        "formatted_prompt": "other",
+        "multimodal_inputs": {"images": ["a.png"]},
+    }
+    changed = [input_digest({**sample, name: value}) for name, value in changes.items()]
+    # Deferred tokenization has no input_ids.
+    changed.append(input_digest({**sample, "input_ids": None}))
+    assert len({digest, *changed}) == len(changes) + 2
+
+
+def test_controller_digests_use_the_captured_ids():
+    from torchspec.controller.training_controller import AsyncTrainingController
+
+    # Another test module may have replaced ray.remote before this class was imported.
+    metadata = getattr(AsyncTrainingController, "__ray_metadata__", None)
+    controller_class = metadata.modified_class if metadata else AsyncTrainingController
+    args = Namespace(per_dp_rank_batch_size=1, inference_engine_type="sgl")
+    with patch("torchspec.controller.training_controller.Queue", side_effect=lambda: MagicMock()):
+        controller = controller_class(args, dp_size=1)
+    first, second = ({"data_id": 7, "input_ids": torch.arange(n)} for n in (3, 4))
+    controller._stored_eval_dataset = [first]
+
+    # Only one sample per id is saved, and which one depends on timing, so the digest covers both.
+    controller._stored_dataset = [first, second]
+    digests = controller.input_digests()
+    assert digests["eval"] == {"eval_7": input_digest(first)}
+    assert digests["train"] == {"7": input_digest(second, input_digest(first))}
