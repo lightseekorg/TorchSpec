@@ -445,25 +445,30 @@ def test_wsd_can_decay_for_the_entire_run():
     assert lr_mod.resolve_wsd_decay_params(cfg, total_steps=4) == (4, "cosine")
 
 
-@pytest.mark.parametrize("prefer_dflash_keys", [True, False])
-@pytest.mark.parametrize("ratio", [math.nextafter(1.0, math.inf), 1.1, 1.5])
-def test_wsd_rejects_oversized_ratio_before_truncation(prefer_dflash_keys: bool, ratio: float):
-    cfg = TrainingConfig(lr_decay_style="WSD", wsd_decay_ratio=ratio, lr_wsd_decay_ratio=ratio)
-    with pytest.raises(ValueError, match="wsd_decay_ratio"):
+@pytest.mark.parametrize(
+    ("prefer_dflash_keys", "ratio_key"),
+    [(False, "lr_wsd_decay_ratio"), (True, "lr_wsd_decay_ratio"), (True, "wsd_decay_ratio")],
+)
+@pytest.mark.parametrize(
+    ("ratio", "requirement"),
+    [
+        (math.nextafter(1.0, math.inf), "<= 1"),
+        (1.1, "<= 1"),
+        (1.5, "<= 1"),
+        (math.nan, "a finite number"),
+        (math.inf, "a finite number"),
+        (-math.inf, "a finite number"),
+        (True, "a finite number"),
+        (False, "a finite number"),
+    ],
+)
+def test_wsd_ratio_error_names_effective_key(prefer_dflash_keys, ratio_key, ratio, requirement):
+    # EAGLE3 ignores the DFlash override. DFlash falls back only when it is unset.
+    cfg = TrainingConfig(lr_decay_style="WSD", wsd_decay_ratio=None if prefer_dflash_keys else 0.25)
+    setattr(cfg, ratio_key, ratio)
+    with pytest.raises(ValueError) as exc:
         lr_mod.resolve_wsd_decay_params(cfg, total_steps=4, prefer_dflash_keys=prefer_dflash_keys)
-
-
-@pytest.mark.parametrize("bad_ratio", [float("nan"), float("inf"), -float("inf"), True])
-def test_resolve_wsd_decay_params_rejects_non_finite_or_bool_ratio(bad_ratio):
-    ns = SimpleNamespace(
-        lr_decay_style="WSD",
-        wsd_decay_ratio=bad_ratio,
-        lr_wsd_decay_ratio=bad_ratio,
-        wsd_decay_style="cosine",
-        lr_wsd_decay_style="cosine",
-    )
-    with pytest.raises(ValueError, match="wsd_decay_ratio"):
-        lr_mod.resolve_wsd_decay_params(ns, total_steps=10, prefer_dflash_keys=True)
+    assert str(exc.value) == f"{ratio_key} must be {requirement}, got {ratio!r}"
 
 
 def test_get_lr_scheduler_from_args_wsd_defaults_style_and_cosine_helper():

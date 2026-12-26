@@ -286,6 +286,40 @@ def get_lr_scheduler(
     )
 
 
+def _wsd_decay_settings(args, prefer_dflash_keys: bool) -> tuple[str, float, str, str]:
+    """Resolve each WSD setting separately, retaining the key that supplied it."""
+
+    def setting(name, default):
+        if prefer_dflash_keys:
+            value = getattr(args, name, None)
+            if value is not None:
+                return name, value
+        key = f"lr_{name}"
+        value = getattr(args, key, None)
+        return key, default if value is None else value
+
+    ratio_key, wsd_ratio = setting("wsd_decay_ratio", 0.2)
+    style_key, wsd_style = setting("wsd_decay_style", "cosine")
+    if isinstance(wsd_ratio, bool) or not math.isfinite(float(wsd_ratio)):
+        raise ValueError(f"{ratio_key} must be a finite number, got {wsd_ratio!r}")
+    wsd_ratio_f = float(wsd_ratio)
+    # Truncating first can hide an oversized ratio (e.g. int(4 * 1.1) == 4).
+    if wsd_ratio_f > 1.0:
+        raise ValueError(f"{ratio_key} must be <= 1, got {wsd_ratio!r}")
+    return ratio_key, wsd_ratio_f, style_key, wsd_style
+
+
+def validate_wsd_decay_config(args, *, prefer_dflash_keys: bool) -> None:
+    """Check the selected WSD fields before dataset-dependent step counts are available."""
+    ratio_key, ratio, style_key, style = _wsd_decay_settings(args, prefer_dflash_keys)
+    if ratio <= 0:
+        raise ValueError(f"{ratio_key} must be > 0, got {ratio!r}")
+    if style not in VALID_WSD_DECAY_STYLES:
+        raise ValueError(
+            f"{style_key} must be one of {', '.join(VALID_WSD_DECAY_STYLES)}, got {style!r}"
+        )
+
+
 def resolve_wsd_decay_params(
     args,
     total_steps: Optional[int],
@@ -302,27 +336,7 @@ def resolve_wsd_decay_params(
     if getattr(args, "lr_decay_style", "cosine") != "WSD" or not total_steps or total_steps <= 0:
         return None, None
 
-    if prefer_dflash_keys:
-        wsd_ratio = getattr(args, "wsd_decay_ratio", None)
-        if wsd_ratio is None:
-            wsd_ratio = getattr(args, "lr_wsd_decay_ratio", None)
-        wsd_style = getattr(args, "wsd_decay_style", None)
-        if wsd_style is None:
-            wsd_style = getattr(args, "lr_wsd_decay_style", None)
-    else:
-        wsd_ratio = getattr(args, "lr_wsd_decay_ratio", None)
-        wsd_style = getattr(args, "lr_wsd_decay_style", None)
-
-    if wsd_ratio is None:
-        wsd_ratio = 0.2
-    if isinstance(wsd_ratio, bool) or not math.isfinite(float(wsd_ratio)):
-        raise ValueError(f"wsd_decay_ratio must be a finite number, got {wsd_ratio!r}")
-    wsd_ratio_f = float(wsd_ratio)
-    # Truncating first can hide an oversized ratio (e.g. int(4 * 1.1) == 4).
-    if wsd_ratio_f > 1.0:
-        raise ValueError(f"wsd_decay_ratio must be <= 1, got {wsd_ratio!r}")
-    if wsd_style is None:
-        wsd_style = "cosine"
+    _, wsd_ratio_f, _, wsd_style = _wsd_decay_settings(args, prefer_dflash_keys)
     wsd_decay_steps = int(wsd_ratio_f * total_steps)
     if wsd_ratio_f > 0.0:
         # Short runs (e.g. 1-4 steps with default 0.2 ratio) floor to 0; keep positive ratios valid

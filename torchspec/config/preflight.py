@@ -1778,8 +1778,16 @@ def resolve_and_validate_config(
 
     from torchspec.models.draft.dflash import DFlashConfig
 
+    is_dflash = isinstance(draft_model_config, DFlashConfig)
+    if flat_args.lr_decay_style == "WSD" and (
+        flat_args.lr_total_steps is None or flat_args.lr_total_steps > 0
+    ):
+        from torchspec.training.lr_scheduler import validate_wsd_decay_config
+
+        validate_wsd_decay_config(flat_args, prefer_dflash_keys=is_dflash)
+
     dflash_warnings: list[str] = []
-    if isinstance(draft_model_config, DFlashConfig):
+    if is_dflash:
         derived_sources = validate_and_configure_dflash(
             flat_args,
             draft_model_config,
