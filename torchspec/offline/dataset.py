@@ -108,6 +108,7 @@ class OfflineDataset:
         self._rows: dict[str, list[dict[str, str]]] = {"train": [], "eval": []}
         self._by_id: dict[str, dict[str, str]] = {}
         self._segments: SegmentStore | None = None
+        self._max_file_size = 0
         if checksum and self.storage != "segment":
             raise ValueError(
                 f"Offline dataset {self.root} uses the {self.storage!r} storage backend, which has "
@@ -140,6 +141,7 @@ class OfflineDataset:
                     path = (self.root / row["file"]).resolve()
                     if self.root not in path.parents or not path.is_file():
                         raise FileNotFoundError(f"Offline sample not found: {path}")
+                    self._max_file_size = max(self._max_file_size, path.stat().st_size)
                     item = {
                         "split": split,
                         "data_id": data_id,
@@ -310,14 +312,11 @@ class OfflineDataset:
         return record
 
     def max_sample_size(self) -> int:
-        """Stored bytes of the longest sample, slightly more than its tensors take."""
+        """Stored bytes of the largest sample, slightly more than its tensors take."""
         # Measured, because the training config can differ in length, hidden size or layers.
-        longest = max(self._by_id.values(), key=lambda row: row["seq_len"], default=None)
-        if longest is None:
-            return 0
         if self._segments is not None:
-            return longest["length"]
-        return (self.root / longest["file"]).stat().st_size
+            return max((row["length"] for row in self._by_id.values()), default=0)
+        return self._max_file_size
 
     def direct_read_size(self, row: dict[str, Any]) -> int | None:
         """Buffer size :meth:`read_into` needs for ``row``, or None if only ``load`` works."""
@@ -382,6 +381,7 @@ class OfflineDataset:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+        self._max_file_size = max(self._max_file_size, path.stat().st_size)
 
         row = {
             "split": split,

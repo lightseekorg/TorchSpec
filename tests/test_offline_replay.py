@@ -932,21 +932,25 @@ def test_memory_enough_for_one_replay_engine_is_enough_for_several(
 
 
 @pytest.mark.parametrize("storage", ["pt", "segment"])
-def test_max_sample_size_is_measured_from_the_longest_saved_sample(tmp_path, storage):
+def test_max_sample_size_is_measured_from_the_largest_saved_sample(tmp_path, storage):
     writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage)
-    for split, seq_len in (("train", 1000), ("eval", 9000), ("train", 6000)):
-        writer.append(
-            split, data_id=f"{split}-{seq_len}", tensors=_tensors(seq_len), packed_loss_mask=None
-        )
+    largest = _tensors(9000)
+    longest = {**_tensors(9500), "last_hidden_states": None}  # Longer, but smaller.
+    for split, data_id, tensors in (
+        ("train", "short", _tensors(1000)),
+        ("eval", "largest", largest),
+        ("train", "longest", longest),
+    ):
+        writer.append(split, data_id=data_id, tensors=tensors, packed_loss_mask=None)
     writer.flush()
     writer.close()
     args = Namespace()
 
     configure_offline_args(OfflineDataset(tmp_path), args)
 
-    tensors = [value for value in _tensors(9000).values() if value is not None]
-    tensor_bytes = sum(value.nbytes for value in tensors)
+    tensor_bytes = sum(value.nbytes for value in largest.values() if value is not None)
     assert tensor_bytes <= args.offline_max_sample_size < tensor_bytes * 1.1
+    assert writer.max_sample_size() == args.offline_max_sample_size
 
 
 @pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])

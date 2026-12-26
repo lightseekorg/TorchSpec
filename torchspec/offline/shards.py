@@ -11,7 +11,7 @@ which lists every shard and every sample, and may hold no samples itself::
                   "rows": [{"split": "train", "data_id": "...", "seq_len": n,
                             "shard_id": "shard-00"}]}
 
-``max_sample_size`` is the stored size of the shard's longest sample in bytes. Rows are in
+``max_sample_size`` is the stored size of the shard's largest sample in bytes. Rows are in
 dataset order, before any shuffling. They also have ``input_digest`` when the dataset records it.
 """
 
