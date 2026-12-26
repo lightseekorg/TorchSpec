@@ -550,7 +550,7 @@ def test_offline_launch_derives_dflash_layers_and_checks_the_capture(
             ):
                 launch()
         else:
-            assert any("equality check are deferred" in w for w in launch()[2].warnings)
+            assert any("capture are not compared" in w for w in launch()[2].warnings)
 
 
 @pytest.mark.parametrize(

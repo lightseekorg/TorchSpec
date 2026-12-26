@@ -922,11 +922,16 @@ def _configure_dflash_capture(
                     f"got {invalid_ids}."
                 )
         if warnings is not None:
+            # An offline launch has no later step that compares the layers.
+            outcome = (
+                "the layers of the offline capture are not compared with the ones training expects."
+                if allow_remote_target_config and engine_type == "offline"
+                else "exact capture-layer derivation and equality check are deferred until launch."
+            )
             warnings.append(
                 f"{algo} draft config provides neither target_layer_ids nor a target depth, "
                 "and model.target_model_path="
-                f"{getattr(args, 'target_model_path', None)!r} could not be read locally; "
-                "exact capture-layer derivation and equality check are deferred until launch."
+                f"{getattr(args, 'target_model_path', None)!r} could not be read locally; {outcome}"
             )
 
     if draft_num_target_was_null:

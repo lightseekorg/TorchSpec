@@ -179,7 +179,7 @@ class OfflineDataset:
         if different:
             # Most engine options only affect speed or memory, and nothing here can tell which.
             logger.warning(
-                "%s was captured with other inference settings: %s. Make sure they do not change "
+                "%s was started with other inference settings: %s. Make sure they do not change "
                 "the hidden states or the tokens",
                 self.root,
                 ", ".join(different),
@@ -374,26 +374,44 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
     args.last_hidden_states_prenorm = bool(value)
 
 
+def _target_depth(args) -> int | None:
+    from torchspec.config.preflight import resolve_target_num_hidden_layers
+
+    depth = resolve_target_num_hidden_layers(args, local_files_only=False)
+    if depth:
+        return depth
+    # A config may leave the depth to its class, or name it differently. Most engines also read it
+    # from the default cache, not from model_download_dir.
+    from transformers import AutoConfig
+
+    try:
+        config = AutoConfig.from_pretrained(
+            args.target_model_path,
+            trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
+        )
+    except (OSError, ValueError):
+        return None
+    return getattr(getattr(config, "text_config", config), "num_hidden_layers", None)
+
+
 def capture_settings(args) -> dict[str, Any]:
     """The settings that change what the target model saves for a given input."""
     layers = getattr(args, "aux_hidden_states_layers", None)
     engine = getattr(args, "inference_engine_type", None)
+    final_layer = None
     if layers is None or engine == "vllm":
-        from torchspec.config.preflight import resolve_target_num_hidden_layers
-
-        # Reads data only, so it cannot run a model's own config code.
-        depth = resolve_target_num_hidden_layers(args, local_files_only=False)
+        depth = _target_depth(args)
         if layers is None:
             if not depth:
                 raise ValueError(
-                    "Cannot tell which layers this capture saves, because the config of target "
-                    f"model {str(args.target_model_path)!r} could not be read. Fix "
-                    "model.target_model_path, or set inference.aux_hidden_states_layers."
+                    "Cannot tell which layers this capture saves, because the number of layers "
+                    f"of target model {str(args.target_model_path)!r} could not be read from its "
+                    "config. Check model.target_model_path, or set "
+                    "inference.aux_hidden_states_layers."
                 )
             layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
         if depth and engine == "vllm":
-            # vLLM saves the final layer as the last hidden state, not with these.
-            layers = [layer for layer in layers if layer < depth - 1]
+            final_layer = depth - 1  # vLLM saves it as the last hidden state, not with the others.
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):
         options = OmegaConf.to_container(options, resolve=True)
@@ -404,6 +422,7 @@ def capture_settings(args) -> dict[str, Any]:
         # Hashed, because options can hold secrets such as an access token.
         "engine": {
             "type": engine,
+            "final_layer": final_layer,
             "extra_args": {
                 str(name): hashlib.sha256(
                     json.dumps(value, sort_keys=True, default=str).encode()
@@ -462,10 +481,15 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     recorded = dataset.metadata.get("capture")
     if recorded is None:
         return []
-    captured = recorded["aux_hidden_states_layers"]
     # A config that names no layers trains on whichever ones were captured.
     expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
-    if captured and expected and captured != expected:
+    # Leave out the layer that the engine did not save with the others, on both sides.
+    final_layer = (recorded.get("engine") or {}).get("final_layer")
+    captured, expected = (
+        [layer for layer in layers if layer != final_layer]
+        for layers in (recorded["aux_hidden_states_layers"], expected)
+    )
+    if expected and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
             f"training expects layers {expected}"

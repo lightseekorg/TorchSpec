@@ -164,31 +164,76 @@ def test_a_capture_with_default_layers_records_the_layers_it_captured(tmp_path):
 
 def test_default_layers_need_a_readable_target_config(tmp_path):
     args = _args(target_model_path=str(tmp_path / "mistyped"), aux_hidden_states_layers=None)
-    with pytest.raises(ValueError, match="mistyped.*could not be read"):
+    with pytest.raises(ValueError, match="mistyped.*could not be read from its config"):
         capture_settings(args)
 
 
-def test_default_layers_never_run_the_models_own_config_code(tmp_path):
+@pytest.mark.parametrize(
+    ("config", "layers"),
+    [
+        # The text model leaves its 32 layers to the class default.
+        ({"model_type": "llava", "text_config": {"model_type": "llama"}}, [1, 15, 28]),
+        ({"model_type": "gpt2", "n_layer": 12}, [1, 5, 8]),
+    ],
+)
+def test_default_layers_of_a_config_without_a_literal_depth(tmp_path, config, layers):
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = _args(target_model_path=str(tmp_path), aux_hidden_states_layers=None)
+    assert capture_settings(args)["aux_hidden_states_layers"] == layers
+
+
+@pytest.mark.parametrize("has_depth", [True, False])
+def test_default_layers_never_run_untrusted_config_code(tmp_path, has_depth):
     marker = tmp_path / "ran"
     (tmp_path / "configuration_custom.py").write_text(f"open({str(marker)!r}, 'w')\n")
-    config = {"model_type": "custom", "num_hidden_layers": 32}
+    config = {"model_type": "custom"}
+    if has_depth:
+        config["num_hidden_layers"] = 32
     config["auto_map"] = {"AutoConfig": "configuration_custom.CustomConfig"}
     (tmp_path / "config.json").write_text(json.dumps(config))
 
     args = _args(target_model_path=str(tmp_path), aux_hidden_states_layers=None)
-    assert capture_settings(args)["aux_hidden_states_layers"] == [1, 15, 28]
+    if has_depth:
+        assert capture_settings(args)["aux_hidden_states_layers"] == [1, 15, 28]
+    else:
+        with pytest.raises(ValueError, match="could not be read from its config"):
+            capture_settings(args)
     assert not marker.exists()
 
 
-@pytest.mark.parametrize(("engine", "saved"), [("vllm", [1, 17, 32]), ("sgl", [1, 17, 32, 35])])
-def test_capture_settings_leave_out_the_layer_vllm_saves_separately(tmp_path, engine, saved):
-    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+@pytest.mark.parametrize("engine", ["vllm", "sgl"])
+def test_training_accepts_the_layers_its_own_capture_config_names(tmp_path, engine):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    layers = [1, 17, 32, 35]  # 35 is the final layer.
     args = _args(
-        target_model_path=str(tmp_path),
-        aux_hidden_states_layers=[1, 17, 32, 35],
-        inference_engine_type=engine,
+        target_model_path=str(model), aux_hidden_states_layers=layers, inference_engine_type=engine
     )
-    assert capture_settings(args)["aux_hidden_states_layers"] == saved
+    dataset = _open(tmp_path / "data", "pt", args)
+
+    # Training runs without the capture engine, and may not have the target config.
+    training = {"target_model_path": str(model), "inference_engine_type": "offline"}
+    assert check_training_capture(dataset, _args(aux_hidden_states_layers=layers, **training)) == []
+    # vLLM saves layer 35 apart, so the captured tensors match either list.
+    without_final = _args(aux_hidden_states_layers=layers[:-1], **training)
+    if engine == "vllm":
+        assert check_training_capture(dataset, without_final) == []
+    else:
+        with pytest.raises(ValueError, match="training expects layers"):
+            check_training_capture(dataset, without_final)
+    for other in ([1, 17], [1, 17, 31, 35]):
+        with pytest.raises(ValueError, match="training expects layers"):
+            check_training_capture(dataset, _args(aux_hidden_states_layers=other, **training))
+
+
+def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):
+    settings = dict(aux_hidden_states_layers=[1, 35], inference_engine_type="vllm")
+    args = _args(target_model_path=str(tmp_path), **settings)
+    unreadable = capture_settings(args)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    assert capture_settings(args)["aux_hidden_states_layers"] == [1, 35]
+    assert unreadable["aux_hidden_states_layers"] == [1, 35]
 
 
 def test_capture_settings_accept_config_lists():
