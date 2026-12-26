@@ -89,11 +89,14 @@ def build_qwen35_mtp_model(
     """Build the Qwen3.5 MTP layer from native Megatron modules (local spec)."""
 
     require_megatron_version(MCORE_VERSION)
-    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
-    from megatron.core.transformer.multi_token_prediction import get_mtp_layer_spec
-    from megatron.core.transformer.spec_utils import build_module
-    from megatron.core.transformer.transformer_config import TransformerConfig
+    # Optional package.
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import (  # noqa: PLC0415
+        RotaryEmbedding,
+    )
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec  # noqa: PLC0415
+    from megatron.core.transformer.multi_token_prediction import get_mtp_layer_spec  # noqa: PLC0415
+    from megatron.core.transformer.spec_utils import build_module  # noqa: PLC0415
+    from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: PLC0415
 
     ep_size = dist.get_world_size(groups.ep)
     if config.num_experts % ep_size:

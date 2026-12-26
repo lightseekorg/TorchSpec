@@ -40,6 +40,7 @@ Backpressure:
 
 import asyncio
 import time
+import traceback
 from collections import deque
 from typing import Any
 
@@ -491,8 +492,6 @@ class AsyncInferenceManager:
                 await self.controller.set_inference_error.remote(str(e))
                 raise
             except Exception as e:
-                import traceback
-
                 logger.error(f"Engine dispatch failed: {e}\n{traceback.format_exc()}")
                 return [(entry, e) for entry in entries]
 

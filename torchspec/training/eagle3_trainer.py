@@ -27,11 +27,14 @@ import torch.distributed as dist
 from torchspec import AutoDraftModelConfig, AutoEagle3DraftModel, Eagle3Model
 from torchspec.models.anchored_eagle3 import AnchoredEagle3Model
 from torchspec.models.draft.eagle4_moe import Eagle4Router
+from torchspec.models.draft.llama3_eagle import _has_cute_dsl, warmup_flash_attention_masked
 from torchspec.models.eagle3 import compute_lazy_target_padded, compute_target_p_padded
+from torchspec.models.target.target_utils import load_synced_target_lm_head
 from torchspec.training import checkpoint
 from torchspec.training.fsdp import apply_fsdp2, fsdp2_load_full_state_dict
 from torchspec.training.optimizer import BF16Optimizer
 from torchspec.training.trainer import DeferredTrainMetrics, Trainer
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.distributed import get_gloo_group
 from torchspec.utils.logging import logger
 from torchspec.utils.tensor import padding
@@ -74,10 +77,6 @@ class Eagle3Trainer(Trainer):
         mooncake_config=None,
     ) -> int:
         if mooncake_config is not None:
-            from torchspec.transfer.mooncake.utils import (
-                check_mooncake_master_available,
-            )
-
             check_mooncake_master_available(
                 mooncake_config.master_server_address, mooncake_config.metadata_server
             )
@@ -224,11 +223,6 @@ class Eagle3Trainer(Trainer):
         self.verifier_norm = self.target_lm_head.norm
 
         if getattr(self.args, "attention_backend", None) == "fa4":
-            from torchspec.models.draft.llama3_eagle import (
-                _has_cute_dsl,
-                warmup_flash_attention_masked,
-            )
-
             if _has_cute_dsl:
                 cfg = self.draft_model.config
                 head_dim = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
@@ -257,7 +251,6 @@ class Eagle3Trainer(Trainer):
         Only rank 0 loads the weights, then broadcasts to other ranks.
         The lm_head is kept frozen and not wrapped with FSDP.
         """
-        from torchspec.models.target.target_utils import load_synced_target_lm_head
 
         self.target_lm_head = load_synced_target_lm_head(
             target_model_path,

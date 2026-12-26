@@ -692,7 +692,9 @@ def test_training_loop_with_loaded_eval_split(tmp_path, input_size, expected_siz
     )
     controller = controller_class(args, dp_size=args.dp_size)
     rows = [{"data_id": str(i), "prompt": f"prompt {i}"} for i in range(input_size)]
-    with patch("torchspec.data.dataset.load_conversation_dataset", return_value=rows):
+    with patch(
+        "torchspec.controller.training_controller.load_conversation_dataset", return_value=rows
+    ):
         assert controller.load_eval_dataset(args) == expected_size
 
     submitted = []

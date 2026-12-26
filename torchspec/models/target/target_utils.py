@@ -29,7 +29,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoModelForCausalLM
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +230,6 @@ class TargetLMHead(nn.Module):
 
     def _extract_norm_from_architecture(self) -> "nn.Module | None":
         """Instantiate the model on meta device and return the final norm module."""
-        from transformers import AutoModelForCausalLM
 
         with torch.device("meta"):
             skeleton = AutoModelForCausalLM.from_config(

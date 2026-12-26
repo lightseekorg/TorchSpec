@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
 from torchspec.transfer.mooncake.helpers import _format_bytes
 from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore
 from torchspec.utils.distributed import get_usp_rank_coords
@@ -31,7 +32,7 @@ from torchspec.utils.logging import logger
 from torchspec.utils.usp import split_usp_batch
 
 if TYPE_CHECKING:
-    from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
+    pass
 
 # Static lookup for dtype → element size in bytes (avoids creating a tensor
 # on every call to _compute_tensor_size).
@@ -426,8 +427,6 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             Eagle3TargetOutput with the retrieved tensors.
         """
         self._ensure_initialized()
-
-        from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
 
         keys = [f"{key}_hs", f"{key}_ids"]
         tensor_specs = [

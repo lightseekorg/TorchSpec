@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import math
 from typing import Optional
 
 import torch
@@ -356,3 +357,63 @@ def compiled_forward_kl_loss_from_hs(
     correct = (logits.argmax(-1) == target_logits.argmax(-1)).float()
     count = torch.ones_like(token_loss, dtype=torch.float32).sum()
     return token_loss.sum(), correct.sum(), count
+
+
+def validate_dflash_loss_weights(
+    ce_loss_alpha: float,
+    l1_loss_alpha: float,
+    *,
+    require_positive_total: bool = True,
+) -> None:
+    """Validate DFlash CE/L1 loss weights."""
+    ce = float(ce_loss_alpha)
+    l1 = float(l1_loss_alpha)
+    for name, value in (("dflash_ce_loss_alpha", ce), ("dflash_l1_loss_alpha", l1)):
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be finite and >= 0, got {value}")
+    if require_positive_total and (ce + l1) <= 0.0:
+        raise ValueError(
+            "At least one DFlash loss weight must be positive "
+            f"(got dflash_ce_loss_alpha={ce}, dflash_l1_loss_alpha={l1}); "
+            "all-zero weights produce zero gradients even on supervised tokens."
+        )
+
+
+def validate_dspark_loss_weights(
+    ce_loss_alpha: float,
+    l1_loss_alpha: float,
+    confidence_head_alpha: float,
+    *,
+    has_confidence_head: bool,
+) -> None:
+    """Validate DSpark CE/L1/confidence loss weights.
+
+    Rejects negative/non-finite weights and configurations where every active
+    loss component has zero weight (including a positive confidence weight when
+    ``enable_confidence_head`` is disabled).
+    """
+    ce = float(ce_loss_alpha)
+    l1 = float(l1_loss_alpha)
+    conf = float(confidence_head_alpha)
+    for name, value in (
+        ("dspark_ce_loss_alpha", ce),
+        ("dspark_l1_loss_alpha", l1),
+        ("dspark_confidence_head_alpha", conf),
+    ):
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be finite and >= 0, got {value}")
+
+    effective_conf = conf if has_confidence_head else 0.0
+    if (ce + l1 + effective_conf) <= 0.0:
+        detail = (
+            " (enable_confidence_head=false disables confidence loss)"
+            if conf > 0.0 and not has_confidence_head
+            else ""
+        )
+        raise ValueError(
+            "At least one active DSpark loss weight must be positive "
+            f"(got dspark_ce_loss_alpha={ce}, dspark_l1_loss_alpha={l1}, "
+            f"dspark_confidence_head_alpha={conf}, "
+            f"enable_confidence_head={has_confidence_head}){detail}; "
+            "all-zero active weights produce zero gradients on supervised tokens."
+        )

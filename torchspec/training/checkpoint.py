@@ -32,6 +32,9 @@ from safetensors import safe_open
 from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
 from torch.distributed.checkpoint.stateful import Stateful
 
+from torchspec.models.draft.base import Eagle3DraftModel
+from torchspec.models.draft.dflash2 import DFlash2DraftModel
+from torchspec.models.draft.dspark import DSparkDraftModel
 from torchspec.models.draft.eagle4_moe import stack_latent_experts
 from torchspec.models.draft.keymap import to_internal_keys
 from torchspec.utils.distributed import get_gloo_group
@@ -300,8 +303,6 @@ def load_initial_dflash_weights(draft_model: torch.nn.Module, path: str) -> Path
     absent, retaining their constructor initialization. Partial additions and missing
     backbone weights are errors. The embedding is loaded separately from the target.
     """
-    from torchspec.models.draft.dflash2 import DFlash2DraftModel
-    from torchspec.models.draft.dspark import DSparkDraftModel
 
     extra = set()
     if isinstance(draft_model, DFlash2DraftModel):
@@ -333,7 +334,6 @@ def load_initial_draft_weights(draft_model: torch.nn.Module, path: str) -> Path:
     The frozen EAGLE embedding may be absent because the trainer loads it from target.
     This path does not restore optimizer or scheduler state.
     """
-    from torchspec.models.draft.base import Eagle3DraftModel
 
     is_eagle = isinstance(draft_model, Eagle3DraftModel)
     extra = {key for key in draft_model.state_dict() if is_eagle and key.startswith("fc_norm.")}

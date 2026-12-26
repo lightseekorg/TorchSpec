@@ -83,7 +83,8 @@ def setup_file_logging(
             logger.removeHandler(h)
 
     try:
-        from torchspec.utils.misc import get_current_node_ip
+        # Import cycle.
+        from torchspec.utils.misc import get_current_node_ip  # noqa: PLC0415
 
         node_ip = get_current_node_ip()
     except Exception:
@@ -122,7 +123,8 @@ def init_tracking(args, primary: bool = True, **kwargs):
     if primary:
         wandb_utils.init_wandb_primary(args, **kwargs)
         if getattr(args, "use_tensorboard", False) and getattr(args, "output_dir", None):
-            from torch.utils.tensorboard import SummaryWriter
+            # Optional package.
+            from torch.utils.tensorboard import SummaryWriter  # noqa: PLC0415
 
             tb_log_dir = os.path.join(args.output_dir, "runs")
             os.makedirs(tb_log_dir, exist_ok=True)

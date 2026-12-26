@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import torch
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import InterpolationToMissingValueError, MissingMandatoryValue
 
@@ -48,11 +49,17 @@ from torchspec.config.train_config import (
     load_config,
 )
 from torchspec.config.utils import generate_draft_model_config
+from torchspec.models.draft.auto import AutoDraftModelConfig
+from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
+from torchspec.models.draft.dflash2 import DFlash2Config
+from torchspec.models.draft.dspark import DSparkConfig
+from torchspec.models.ops.loss import validate_dflash_loss_weights, validate_dspark_loss_weights
 from torchspec.offline.dataset import (
     OfflineDataset,
     check_training_capture,
     configure_offline_args,
 )
+from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import resolve_target_num_hidden_layers
 
@@ -551,66 +558,6 @@ def validate_placement_args(args: argparse.Namespace) -> None:
         )
 
 
-def validate_dflash_loss_weights(
-    ce_loss_alpha: float,
-    l1_loss_alpha: float,
-    *,
-    require_positive_total: bool = True,
-) -> None:
-    """Validate DFlash CE/L1 loss weights."""
-    ce = float(ce_loss_alpha)
-    l1 = float(l1_loss_alpha)
-    for name, value in (("dflash_ce_loss_alpha", ce), ("dflash_l1_loss_alpha", l1)):
-        if not math.isfinite(value) or value < 0.0:
-            raise ValueError(f"{name} must be finite and >= 0, got {value}")
-    if require_positive_total and (ce + l1) <= 0.0:
-        raise ValueError(
-            "At least one DFlash loss weight must be positive "
-            f"(got dflash_ce_loss_alpha={ce}, dflash_l1_loss_alpha={l1}); "
-            "all-zero weights produce zero gradients even on supervised tokens."
-        )
-
-
-def validate_dspark_loss_weights(
-    ce_loss_alpha: float,
-    l1_loss_alpha: float,
-    confidence_head_alpha: float,
-    *,
-    has_confidence_head: bool,
-) -> None:
-    """Validate DSpark CE/L1/confidence loss weights.
-
-    Rejects negative/non-finite weights and configurations where every active
-    loss component has zero weight (including a positive confidence weight when
-    ``enable_confidence_head`` is disabled).
-    """
-    ce = float(ce_loss_alpha)
-    l1 = float(l1_loss_alpha)
-    conf = float(confidence_head_alpha)
-    for name, value in (
-        ("dspark_ce_loss_alpha", ce),
-        ("dspark_l1_loss_alpha", l1),
-        ("dspark_confidence_head_alpha", conf),
-    ):
-        if not math.isfinite(value) or value < 0.0:
-            raise ValueError(f"{name} must be finite and >= 0, got {value}")
-
-    effective_conf = conf if has_confidence_head else 0.0
-    if (ce + l1 + effective_conf) <= 0.0:
-        detail = (
-            " (enable_confidence_head=false disables confidence loss)"
-            if conf > 0.0 and not has_confidence_head
-            else ""
-        )
-        raise ValueError(
-            "At least one active DSpark loss weight must be positive "
-            f"(got dspark_ce_loss_alpha={ce}, dspark_l1_loss_alpha={l1}, "
-            f"dspark_confidence_head_alpha={conf}, "
-            f"enable_confidence_head={has_confidence_head}){detail}; "
-            "all-zero active weights produce zero gradients on supervised tokens."
-        )
-
-
 def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config: Any) -> bool:
     """Return whether ``target_num_hidden_layers`` was explicitly declared on the draft config.
 
@@ -620,7 +567,6 @@ def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config
     omitted default from an explicit ``target_num_hidden_layers: 36`` without adding
     non-schema attributes to ``PretrainedConfig``.
     """
-    from torchspec.models.draft.dflash2 import DFlash2Config
 
     if isinstance(draft_model_config, DFlash2Config):
         return True
@@ -654,7 +600,6 @@ def expected_dflash_target_layer_ids(
     Use the target depth established by preflight. Return ``(None, False)``
     when the draft supplies neither explicit IDs nor a usable target depth.
     """
-    from torchspec.models.draft.dflash import build_target_layer_ids
 
     explicit_ids = getattr(draft_model_config, "target_layer_ids", None)
     if explicit_ids is not None:
@@ -1011,9 +956,6 @@ def validate_and_configure_dflash(
         ValueError: The draft, capture, or loss settings are inconsistent.
         NotImplementedError: The inference engine or tokenization mode is unsupported.
     """
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
 
     if not isinstance(draft_model_config, DFlashConfig):
         return {}
@@ -1118,7 +1060,6 @@ def _validate_dcp_files(directory: Path) -> None:
 
 def _validate_rng_file(path: Path) -> None:
     """Verify a saved RNG file and its CPU generator states."""
-    import torch
 
     try:
         rng = torch.load(path, map_location="cpu", weights_only=True)
@@ -1296,7 +1237,6 @@ def _validate_dcp_load_path(
 
 def validate_checkpoint_config(args: argparse.Namespace) -> tuple[CheckpointPlan, list[str]]:
     """Validate checkpoint / warm-start / resume settings and classify mode."""
-    from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
 
     warnings: list[str] = []
     initial_draft_path = getattr(args, "initial_draft_model_path", None)
@@ -1405,7 +1345,6 @@ def resolve_draft_model_config(
     args: argparse.Namespace, *, allow_target_autogenerate: bool = True
 ) -> Any | None:
     """Load explicit ``draft_model_config`` or optionally auto-generate from target."""
-    from torchspec import AutoDraftModelConfig
 
     draft_config_path = getattr(args, "draft_model_config", None)
     if draft_config_path is not None:
@@ -1425,10 +1364,6 @@ def resolve_draft_model_config(
 
 
 def _algorithm_name(args: argparse.Namespace, draft_model_config: Any | None) -> str:
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
-
     if isinstance(draft_model_config, DFlash2Config):
         return "DFlash2"
     if isinstance(draft_model_config, DSparkConfig):
@@ -1468,9 +1403,6 @@ def _build_preflight_report(
     Label each value with its source or derivation. Include the checkpoint plan
     and carry forward warnings about partial or deferred validation.
     """
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
 
     algorithm = _algorithm_name(flat_args, draft_model_config)
     entries: list[PreflightEntry] = []
@@ -1775,8 +1707,6 @@ def resolve_and_validate_config(
     )
     if draft_model_config is not None:
         flat_args.draft_model_config_obj = draft_model_config
-
-    from torchspec.models.draft.dflash import DFlashConfig
 
     dflash_warnings: list[str] = []
     if isinstance(draft_model_config, DFlashConfig):

@@ -27,6 +27,7 @@ Architecture overview:
   - Shared embedding and LM head from target model (frozen)
 """
 
+import glob
 import json
 import os
 from typing import List, Optional, Tuple
@@ -38,8 +39,9 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
 
-from torchspec.config.utils import _normalize_rope_scaling
 from torchspec.models.draft.llama3_eagle import build_rotary_embedding
+from torchspec.models.ops.flex_attention import compile_friendly_flex_attention
+from torchspec.models.ops.rope import _normalize_rope_scaling
 
 
 class DFlashConfig(PretrainedConfig):
@@ -252,8 +254,6 @@ class DFlashAttention(nn.Module):
         k = (k * cos_k) + (_rotate_half(k) * sin_k)
 
         if block_mask is not None:
-            from torchspec.models.ops.flex_attention import compile_friendly_flex_attention
-
             # Use enable_gqa=True to let FlexAttention handle GQA internally
             # instead of materializing expanded KV via _repeat_kv
             attn_output = compile_friendly_flex_attention(
@@ -494,9 +494,8 @@ class DFlashDraftModel(PreTrainedModel):
         """Load embedding weights from target model checkpoint."""
         if os.path.exists(model_path):
             glob_path = os.path.join(model_path, "*.index.json")
-            import glob as glob_mod
 
-            index_json_path = glob_mod.glob(glob_path)
+            index_json_path = glob.glob(glob_path)
 
             if len(index_json_path) == 0:
                 safetensors_path = os.path.join(model_path, "model.safetensors")

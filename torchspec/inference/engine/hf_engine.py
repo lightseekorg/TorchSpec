@@ -32,7 +32,9 @@ import ray
 import torch
 
 from torchspec.inference.engine.base import InferenceEngine
+from torchspec.inference.engine.hf_runner import HFRunner
 from torchspec.ray.ray_actor import RayActor
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.logging import logger, setup_file_logging
 
 
@@ -67,7 +69,6 @@ class HFEngine(InferenceEngine, RayActor):
         Args:
             mooncake_config: MooncakeConfig object for distributed storage.
         """
-        from torchspec.inference.engine.hf_runner import HFRunner
 
         if self.base_gpu_id is not None:
             local_gpu_id = self.setup_gpu(self.base_gpu_id)
@@ -79,10 +80,6 @@ class HFEngine(InferenceEngine, RayActor):
         self._mooncake_config = mooncake_config
 
         if mooncake_config is not None:
-            from torchspec.transfer.mooncake.utils import (
-                check_mooncake_master_available,
-            )
-
             check_mooncake_master_available(
                 mooncake_config.master_server_address, mooncake_config.metadata_server
             )
