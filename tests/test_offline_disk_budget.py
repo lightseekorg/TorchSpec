@@ -118,9 +118,10 @@ def test_another_process_filling_the_disk_stops_the_capture(tmp_path, monkeypatc
     assert _saved(tmp_path) == 3
 
 
-def test_the_limit_ignores_other_files(tmp_path):
+@pytest.mark.parametrize("name", [".DS_Store", "seg-backup.dat"])
+def test_the_limit_ignores_other_files(tmp_path, name):
     dataset = _open(tmp_path, DiskBudget(limit_gb=SEGMENT / GIB))
-    (tmp_path / "segments" / ".DS_Store").write_bytes(b"other")
+    (tmp_path / "segments" / name).write_bytes(b"other")
     _append(dataset, 0)
     dataset.close()
     assert _saved(tmp_path) == 1
@@ -136,8 +137,32 @@ def test_the_limit_counts_the_files_of_earlier_runs(tmp_path):
     assert _saved(tmp_path) == COUNT
 
 
+def _fail_to_list(monkeypatch, directory):
+    """Make listing ``directory`` fail, for every function that pathlib may use."""
+    for function in ("listdir", "scandir"):
+
+        def fail(path=".", real=getattr(os, function)):
+            if os.fspath(path) == str(directory):
+                raise OSError(errno.EIO, "I/O error")
+            return real(path)
+
+        monkeypatch.setattr(os, function, fail)
+
+
+def test_a_directory_that_can_not_be_listed_does_not_read_as_empty(tmp_path, monkeypatch):
+    assert _capture(_open(tmp_path)) is None
+    budget = DiskBudget(limit_gb=100 * SEGMENT / GIB)
+    with monkeypatch.context() as patched:
+        _fail_to_list(patched, tmp_path / "segments")
+        with pytest.raises(OSError, match="I/O error"):
+            budget.check(tmp_path / "segments", SEGMENT)
+        with pytest.raises(OSError, match="I/O error"):
+            _open(tmp_path, budget, overwrite=True)
+    assert _saved(tmp_path) == COUNT
+
+
 def test_without_a_limit_the_segment_files_are_not_read(tmp_path):
-    with patch.object(type(tmp_path), "glob", side_effect=AssertionError("listed the files")):
+    with patch.object(type(tmp_path), "iterdir", side_effect=AssertionError("listed the files")):
         assert _capture(_open(tmp_path)) is None
 
 

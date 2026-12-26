@@ -10,6 +10,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from torchspec.offline.segment_format import SEGMENT_NAME
+
 GIB = 1 << 30
 
 
@@ -23,6 +25,17 @@ def free_disk_bytes(path: Path) -> int:
     return stat.f_bavail * stat.f_frsize
 
 
+def _list(directory: Path) -> list[Path]:
+    """The entries of ``directory``, or none if there is no such directory.
+
+    ``Path.glob`` is not used here, as it also takes a directory it failed to read for an empty one.
+    """
+    try:
+        return list(directory.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
 def _reclaimable_bytes(root: Path) -> int:
     """Bytes that deleting the saved samples in ``root`` frees.
 
@@ -31,7 +44,8 @@ def _reclaimable_bytes(root: Path) -> int:
     """
     # The files directly in ``root`` are left out, because the new capture writes them again.
     # Deleting a linked directory only removes the link.
-    files = [path.lstat() for path in root.glob("*/*") if not path.parent.is_symlink()]
+    directories = [path for path in _list(root) if not path.is_symlink()]
+    files = [path.lstat() for directory in directories for path in _list(directory)]
     # Counts allocated blocks, as a file may have holes. One with another hard link frees nothing.
     return sum(info.st_blocks * 512 for info in files if info.st_nlink == 1)
 
@@ -71,7 +85,8 @@ class DiskBudget:
         """Raise :class:`DiskFullError` unless ``directory`` may take a file of ``new_bytes``."""
         used = 0
         if self.limit_gb is not None:  # else skip reading the size of every file
-            used = sum(path.stat().st_size for path in directory.glob("seg-*.dat"))
+            files = [path for path in directory.iterdir() if SEGMENT_NAME.fullmatch(path.name)]
+            used = sum(path.stat().st_size for path in files)
         self._check(free_disk_bytes(directory), used, new_bytes)
 
     def check_overwrite(self, root: Path, new_bytes: int) -> None:
@@ -79,9 +94,10 @@ class DiskBudget:
         # A larger file holds one sample, and the new samples may be as large as the old ones.
         # The margin covers the padding that the same sample gets in a segment file.
         largest = 0
-        for pattern, margin in (("segments/*.dat", 0), ("samples/*.pt", 1 << 20)):
+        for name, suffix, margin in (("segments", ".dat", 0), ("samples", ".pt", 1 << 20)):
             # A linked sample counts with the size of its target.
-            sizes = [path.stat().st_size for path in root.glob(pattern) if path.is_file()]
+            files = [path for path in _list(root / name) if path.suffix == suffix]
+            sizes = [path.stat().st_size for path in files if path.is_file()]
             largest = max([largest, *(size + margin for size in sizes)])
         free = free_disk_bytes(root)
         if not free:

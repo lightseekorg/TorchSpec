@@ -10,7 +10,6 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
-import re
 import shutil
 import stat
 from pathlib import Path
@@ -21,6 +20,7 @@ import torch
 from torchspec.offline.disk_budget import DiskBudget, disk_full_errors
 from torchspec.offline.segment_format import (
     CHECKSUM_IDS,
+    SEGMENT_NAME,
     SegmentFormatError,
     align_up,
     decode_record,
@@ -33,7 +33,6 @@ from torchspec.utils.logging import logger
 SEGMENT_FORMAT_VERSION = 1
 JOURNAL_FILE = "journal.log"
 SEGMENTS_DIR = "segments"
-_SEGMENT_NAME = re.compile(r"seg-(\d{6,})\.dat")
 
 # A commit costs a sync of the data and one of the journal, so samples share it. The limits
 # also bound what a killed capture has to infer again.
@@ -190,7 +189,7 @@ class SegmentStore:
         ends: dict[str, int] = {}
         for entry in self.entries:
             name = entry["segment"]
-            if _SEGMENT_NAME.fullmatch(name) is None:
+            if SEGMENT_NAME.fullmatch(name) is None:
                 raise SegmentFormatError(f"Invalid segment name {name!r} in {self.journal_path}")
             ends[name] = max(ends.get(name, 0), entry["offset"] + entry["length"])
         for name, end in ends.items():
@@ -231,7 +230,7 @@ class SegmentStore:
         numbers = [
             int(match[1])
             for name in os.listdir(self.segments_dir)
-            if (match := _SEGMENT_NAME.fullmatch(name))
+            if (match := SEGMENT_NAME.fullmatch(name))
         ]
         name = f"seg-{max(numbers, default=-1) + 1:06d}.dat"
         if self._segment_fd is not None:
