@@ -30,6 +30,7 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
+from huggingface_hub import snapshot_download
 from packaging.version import Version
 
 from torchspec.data.template import TEMPLATE_REGISTRY
@@ -128,8 +129,9 @@ def prepare_checkpoint(source, revision=None):
         ImportError: The bundled native binding is missing or older than required.
     """
     try:
-        from torchspec_smg import __version__ as version
-        from torchspec_smg import build_features
+        # Optional package.
+        from torchspec_smg import __version__ as version  # noqa: PLC0415
+        from torchspec_smg import build_features  # noqa: PLC0415
 
         if Version(version) < Version(SMG_MIN_BINDING_VERSION):
             raise ImportError(
@@ -144,8 +146,6 @@ def prepare_checkpoint(source, revision=None):
 
     root = Path(source)
     if not root.is_dir():
-        from huggingface_hub import snapshot_download
-
         root = Path(
             snapshot_download(
                 source,
@@ -215,7 +215,8 @@ class SmgRenderer:
         include_end_token=True,
         render_instant=None,
     ):
-        from torchspec_smg import Tokenizer
+        # Optional package.
+        from torchspec_smg import Tokenizer  # noqa: PLC0415
 
         self.template = TEMPLATE_REGISTRY.get(chat_template_name)
         self.header = self.template.assistant_header

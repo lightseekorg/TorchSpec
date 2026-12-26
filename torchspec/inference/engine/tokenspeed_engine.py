@@ -27,10 +27,12 @@ from typing import Any
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
+from transformers import AutoConfig
 
 from torchspec.inference.engine.base import InferenceEngine
 from torchspec.ray.ray_actor import RayActor
 from torchspec.transfer.mooncake.eagle_store import HIDDEN_STATES_STORAGE_DTYPE
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.logging import logger, setup_file_logging
 
 _PROTECTED_ENGINE_KEYS = frozenset(
@@ -109,16 +111,10 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
         mooncake_config.local_hostname = self.get_node_ip()
         mooncake_config.export_env()
 
-        from torchspec.transfer.mooncake.utils import (
-            check_mooncake_master_available,
-        )
-
         check_mooncake_master_available(
             mooncake_config.master_server_address,
             mooncake_config.metadata_server,
         )
-
-        from transformers import AutoConfig
 
         model_config = AutoConfig.from_pretrained(
             self.args.target_model_path,
@@ -178,7 +174,8 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
             "download_dir": getattr(self.args, "model_download_dir", None),
         }
 
-        from tokenspeed.runtime.entrypoints.engine import Engine
+        # Optional package.
+        from tokenspeed.runtime.entrypoints.engine import Engine  # noqa: PLC0415
 
         self._engine = Engine(**engine_kwargs)
         logger.info(

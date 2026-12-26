@@ -946,7 +946,7 @@ class TestDFlashVerifierNorm(unittest.TestCase):
         head.norm = mock.sentinel.norm
 
         with mock.patch(
-            "torchspec.models.target.target_utils.load_synced_target_lm_head",
+            "torchspec.training.dflash_trainer.load_synced_target_lm_head",
             return_value=head,
         ) as mock_load:
             trainer._init_target_lm_head("/nonexistent/target")
@@ -960,7 +960,7 @@ class TestDFlashVerifierNorm(unittest.TestCase):
         head.norm = None
 
         with mock.patch(
-            "torchspec.models.target.target_utils.load_synced_target_lm_head",
+            "torchspec.training.dflash_trainer.load_synced_target_lm_head",
             return_value=head,
         ) as mock_load:
             trainer._init_target_lm_head("/nonexistent/target")

@@ -143,8 +143,9 @@ def init_usp_groups(sp_ulysses_size: int = 1, sp_ring_size: int = 1):
         mesh_dim_names=("draft_dp_with_sp",),
     )
 
-    import yunchang
-    from yunchang.globals import PROCESS_GROUP as YUNCHANG_PROCESS_GROUP
+    # Optional package.
+    import yunchang  # noqa: PLC0415
+    from yunchang.globals import PROCESS_GROUP as YUNCHANG_PROCESS_GROUP  # noqa: PLC0415
 
     yunchang.set_seq_parallel_pg(
         sp_ulysses_degree=sp_ulysses_size,

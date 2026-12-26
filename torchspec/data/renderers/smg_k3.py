@@ -32,7 +32,8 @@ class _K3Tokenizer:
     """
 
     def __init__(self, source):
-        from torchspec_smg import Tokenizer
+        # Optional package.
+        from torchspec_smg import Tokenizer  # noqa: PLC0415
 
         self.native = Tokenizer(source)
         self.special_tokens = {

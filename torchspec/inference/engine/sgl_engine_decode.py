@@ -397,7 +397,8 @@ class SglDecodeEngineMixin:
         Returns:
             Dict with 'success' and 'message' keys.
         """
-        from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
+        # Optional package.
+        from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput  # noqa: PLC0415
 
         if self._engine is None:
             return {"success": False, "message": "Engine not initialized"}

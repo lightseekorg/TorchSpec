@@ -133,10 +133,8 @@ class TestVerifyForceDelete:
         mock_raw.batch_remove = MagicMock()
         mock_raw.batch_remove.__doc__ = "batch_remove(keys) -> list[int]"
         store = _make_base_store(mock_raw)
-        # Patch importlib.metadata.version to force fallback to docstring check
-        with patch.dict(
-            sys.modules, {"importlib.metadata": MagicMock(version=MagicMock(side_effect=Exception))}
-        ):
+        # Hide the installed version to force fallback to docstring check
+        with patch("torchspec.transfer.mooncake.store.version", side_effect=Exception):
             with pytest.raises(RuntimeError, match="batch_remove.*force.*not supported"):
                 store._verify_force_delete()
 

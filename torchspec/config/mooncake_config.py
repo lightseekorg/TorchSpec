@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Tuple
 from urllib.parse import urlparse
 
+from torchspec.ray.ray_actor import RayActor
 from torchspec.transfer.mooncake.helpers import calculate_eagle3_buffer_size
 
 
@@ -133,7 +134,6 @@ class MooncakeConfig:
         - local_hostname auto-resolution via RayActor.get_node_ip()
         - Size string parsing (handled automatically by __post_init__)
         """
-        from torchspec.ray.ray_actor import RayActor
 
         master_server_address = getattr(args, "mooncake_master_server_address", None)
         metadata_port = getattr(args, "mooncake_metadata_port", None)

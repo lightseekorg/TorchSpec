@@ -20,11 +20,14 @@
 
 import threading
 import time
+import uuid
 from abc import ABC
+from importlib.metadata import version
 from typing import Any, Dict, Optional, Sequence
 
 import torch
 from mooncake.store import MooncakeDistributedStore
+from packaging.version import Version
 
 from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.transfer.mooncake.buffers import (
@@ -339,7 +342,6 @@ class MooncakeHiddenStateStore(ABC):
 
     def warmup_rdma(self) -> None:
         """Do a small test PUT to warm up the RDMA data path."""
-        import uuid
 
         self._ensure_initialized()
         if self._host_buffer_pool is None:
@@ -498,10 +500,6 @@ class MooncakeHiddenStateStore(ABC):
                 "Requires mooncake-transfer-engine >= 0.3.10.post1."
             )
         try:
-            from importlib.metadata import version
-
-            from packaging.version import Version
-
             installed = Version(version("mooncake-transfer-engine"))
             if installed >= Version("0.3.10.post1"):
                 return
@@ -520,7 +518,8 @@ class MooncakeHiddenStateStore(ABC):
         if not self.config.enable_hard_pin:
             return
         try:
-            from mooncake.store import ReplicateConfig
+            # Missing in old versions.
+            from mooncake.store import ReplicateConfig  # noqa: PLC0415
 
             cfg = ReplicateConfig()
             if hasattr(cfg, "with_hard_pin"):

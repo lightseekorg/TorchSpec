@@ -393,7 +393,12 @@ def test_resume_refuses_another_target_depth(tmp_path, engine, layers):
 
 @pytest.mark.parametrize(
     ("before", "layers", "now", "new_layers"),
-    [("trtllm", [3, 2, 1, -1], "hf", [3, 2, 1]), ("hf", [3, 2, 1], "trtllm", [3, 2, 1])],
+    [
+        ("trtllm", [3, 2, 1, -1], "hf", [3, 2, 1]),
+        ("hf", [3, 2, 1], "trtllm", [3, 2, 1]),
+        ("hf", [17, 1, 32], "sgl", [17, 1, 32]),
+        ("hf", [17, 1, 32], "tokenspeed", [17, 1, 32]),
+    ],
 )
 def test_resume_does_not_mix_layer_orders(tmp_path, before, layers, now, new_layers):
     def args(engine, layers):
@@ -410,6 +415,46 @@ def test_resume_does_not_mix_layer_orders(tmp_path, before, layers, now, new_lay
     _open(tmp_path / "data", "pt", args(before, layers))
     _open(tmp_path / "sorted", "pt", args(before, [1, 2, 3]))
     _open(tmp_path / "sorted", "pt", args(now, [1, 2, 3]))
+
+
+@pytest.mark.parametrize(
+    ("before", "now"), [("vllm", "sgl"), ("sgl", "vllm"), ("vllm", "trtllm"), ("trtllm", "hf")]
+)
+def test_resume_does_not_change_engine_without_the_target_depth(tmp_path, before, now):
+    def args(engine):
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=[1, 17, 32, 35],
+            inference_engine_type=engine,
+        )
+
+    _open(tmp_path / "data", "pt", args(before))
+    with pytest.raises(ValueError, match="target config could not be read"):
+        _open(tmp_path / "data", "pt", args(now))
+    _open(tmp_path / "data", "pt", args(before))
+
+
+@pytest.mark.parametrize("error", [ImportError("missing package"), RuntimeError("bad config")])
+@pytest.mark.parametrize("local_files_only", [True, False])
+def test_training_check_survives_a_failing_config_class(tmp_path, error, local_files_only):
+    """Such as validation on a machine without a package that the config code needs."""
+    args = _args(target_model_path=str(tmp_path), inference_engine_type="vllm")
+    dataset = _open(tmp_path / "data", "pt", args)
+    with patch("torchspec.utils.misc.AutoConfig.from_pretrained", side_effect=error):
+        (warning,) = check_training_capture(dataset, args, local_files_only=local_files_only)
+    assert str(error) in warning
+
+
+def test_trtllm_does_not_take_repeated_layers(tmp_path):
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 1, 2],
+        inference_engine_type="trtllm",
+    )
+    with pytest.raises(ValueError, match="repeated layers"):
+        capture_settings(args)
+    args.inference_engine_type = "hf"
+    capture_settings(args)
 
 
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):

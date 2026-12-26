@@ -57,7 +57,7 @@ from torchspec.data.utils import (
     unpack_loss_mask,
 )
 from torchspec.utils.logging import logger
-from torchspec.utils.processing import load_tokenizer
+from torchspec.utils.misc import load_tokenizer
 
 _logging.getLogger("transformers_modules").setLevel(_logging.ERROR)
 

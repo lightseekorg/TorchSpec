@@ -37,7 +37,8 @@ if TYPE_CHECKING:
 
 
 def require_megatron_version(expected: str) -> None:
-    from megatron.core.package_info import __version__
+    # Optional package.
+    from megatron.core.package_info import __version__  # noqa: PLC0415
 
     if __version__ != expected:
         raise RuntimeError(f"Megatron-Core {expected} is required, found {__version__}")
@@ -48,9 +49,12 @@ def initialize_model_parallel(
 ) -> "ProcessGroupCollection":
     """Create TP1/PP1 Megatron groups with the given EP size and seed Megatron's CUDA RNG."""
 
-    from megatron.core import parallel_state
-    from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    # Optional package.
+    from megatron.core import parallel_state  # noqa: PLC0415
+    from megatron.core.process_groups_config import ProcessGroupCollection  # noqa: PLC0415
+    from megatron.core.tensor_parallel.random import (  # noqa: PLC0415
+        model_parallel_cuda_manual_seed,
+    )
 
     if not dist.is_initialized():
         raise RuntimeError("torch.distributed must be initialized first")

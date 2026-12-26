@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import List
 
 import ray
-from transformers import AutoConfig, PretrainedConfig
+from transformers import AutoConfig, AutoTokenizer, PretrainedConfig
 
 
 def get_current_node_ip():
@@ -142,3 +142,8 @@ def get_target_num_hidden_layers(args, *, local_files_only: bool = False) -> int
     except (OSError, ValueError):
         return None
     return getattr(getattr(config, "text_config", config), "num_hidden_layers", None)
+
+
+def load_tokenizer(name_or_path: str, **kwargs):
+    kwargs.setdefault("use_fast", True)
+    return AutoTokenizer.from_pretrained(name_or_path, **kwargs)

@@ -24,6 +24,9 @@ from typing import List, Optional
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed._composable.replicate import replicate
+from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
 
 from torchspec.utils.logging import logger
 
@@ -116,10 +119,6 @@ def fsdp2_load_full_state_dict(model, full_state, device_mesh, cpu_offload):
         device_mesh: Device mesh for FSDP.
         cpu_offload: If not None, enables StateDictOptions cpu_offload.
     """
-    from torch.distributed.checkpoint.state_dict import (
-        StateDictOptions,
-        set_model_state_dict,
-    )
 
     if dist.get_rank() == 0:
         model = model.to(device=torch.cuda.current_device(), non_blocking=True)
@@ -162,12 +161,6 @@ def apply_fsdp2(
             before sharding the root model.  When *None* the root model is
             sharded as a single unit.
     """
-    from torch.distributed._composable.replicate import replicate
-    from torch.distributed.fsdp import (
-        CPUOffloadPolicy,
-        MixedPrecisionPolicy,
-        fully_shard,
-    )
 
     strategy = getattr(args, "fsdp_strategy", "REPLICATE") if args else "REPLICATE"
     strategy = strategy.upper()

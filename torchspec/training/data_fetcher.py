@@ -27,6 +27,7 @@ Data flow:
 
 import functools
 import queue
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -738,7 +739,6 @@ class PrefetchedDataFetcher:
         except Exception as e:
             # Preserve the original traceback so re-raise in __next__
             # points to the actual failure site, not to __next__ itself.
-            import sys
 
             self._error = e.with_traceback(sys.exc_info()[2])
         finally:

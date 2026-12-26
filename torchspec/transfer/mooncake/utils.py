@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 
 import ray
 
-from torchspec.ray.ray_actor import RayActor
+from torchspec.ray.ray_actor import RayActor, node_affinity_for_ip
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
 
@@ -261,7 +261,6 @@ def launch_mooncake_master(args):
     Returns:
         The MooncakeMasterActor handle, or None if binary not found.
     """
-    from torchspec.ray.ray_actor import node_affinity_for_ip
 
     master_addr = getattr(args, "mooncake_master_server_address", None)
     scheduling_strategy = None

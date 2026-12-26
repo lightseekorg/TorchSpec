@@ -35,11 +35,13 @@ import ray
 import sglang as sgl
 import torch
 from omegaconf import DictConfig, OmegaConf
+from transformers import AutoConfig
 
 from torchspec.inference.engine.base import InferenceEngine
 from torchspec.inference.engine.sgl_engine_decode import SglDecodeEngineMixin
 from torchspec.ray.ray_actor import RayActor
 from torchspec.transfer.mooncake.eagle_store import HIDDEN_STATES_STORAGE_DTYPE
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.logging import logger, setup_file_logging
 from torchspec.utils.misc import get_default_eagle3_aux_layer_ids
 
@@ -182,10 +184,6 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
                 f"metadata_server={mooncake_config.metadata_server}, "
                 f"protocol={mooncake_config.protocol}, "
                 f"device_name={mooncake_config.device_name}"
-            )
-
-            from torchspec.transfer.mooncake.utils import (
-                check_mooncake_master_available,
             )
 
             check_mooncake_master_available(
@@ -535,7 +533,6 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         Returns:
             Hidden size dimension.
         """
-        from transformers import AutoConfig
 
         config = AutoConfig.from_pretrained(
             self.args.target_model_path,

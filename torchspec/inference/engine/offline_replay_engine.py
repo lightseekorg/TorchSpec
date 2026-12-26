@@ -14,6 +14,7 @@ from torchspec.offline.dataset import OfflineDataset, configure_offline_args
 from torchspec.offline.shards import check_local_shard
 from torchspec.ray.ray_actor import RayActor
 from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.logging import logger, setup_file_logging
 
 
@@ -39,8 +40,6 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
         """Open the dataset. ``shard`` is the entry in the shard index that must be on this node."""
         if mooncake_config is None:
             raise ValueError("OfflineReplayEngine requires a Mooncake configuration")
-
-        from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 
         mooncake_config = dataclasses.replace(
             mooncake_config,

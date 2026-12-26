@@ -291,6 +291,32 @@ def test_a_capture_the_draft_cannot_use_keeps_the_dataset_it_would_overwrite(tmp
     assert sorted(tmp_path.rglob("*")) == before
 
 
+def test_a_failing_config_class_keeps_the_dataset_a_capture_would_overwrite(tmp_path):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, "pt")
+    writer.close()
+    args.target_model_path = str(tmp_path / "model")
+    args.inference_engine_type = "vllm"
+    args.aux_hidden_states_layers = [1, 17, 32]
+    args.offline_storage_backend = "pt"
+    args.offline_checksum = False
+    before = sorted(tmp_path.rglob("*"))
+    with (
+        patch.object(generate, "_get_draft_model_config", return_value=SimpleNamespace()),
+        patch.object(generate, "_validate_and_configure_dflash"),
+        patch.object(generate, "_ensure_ray_initialized", side_effect=RuntimeError("too late")),
+        patch(
+            "torchspec.utils.misc.AutoConfig.from_pretrained",
+            side_effect=ImportError("missing package"),
+        ),
+        pytest.raises(ImportError, match="missing package"),
+    ):
+        # The engine would fail on the same error, after the old samples are gone.
+        generate.materialize(args, str(tmp_path), overwrite=True)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
 def test_a_failed_capture_startup_releases_the_dataset(tmp_path):
     from torchspec.offline import generate
 
@@ -494,7 +520,7 @@ def test_controller_common_loader_handles_online_train_and_eval(tmp_path):
     train_rows = [{"data_id": "train-1"}]
     eval_rows = [{"data_id": f"eval-{i}"} for i in range(3)]
     with patch(
-        "torchspec.data.dataset.load_conversation_dataset",
+        "torchspec.controller.training_controller.load_conversation_dataset",
         side_effect=[train_rows, eval_rows],
     ) as load_conversation_dataset:
         assert controller.load_dataset(args) == 1
@@ -725,7 +751,7 @@ def test_replay_engine_refuses_a_shard_of_another_capture(tmp_path):
     with (
         patch(f"{module}.setup_file_logging"),
         patch(f"{module}.EagleMooncakeStore") as store,
-        patch("torchspec.transfer.mooncake.utils.check_mooncake_master_available"),
+        patch(f"{module}.check_mooncake_master_available"),
         patch.object(OfflineReplayEngine, "get_node_ip", return_value="127.0.0.1"),
     ):
         engine = OfflineReplayEngine(args, rank=0)

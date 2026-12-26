@@ -49,6 +49,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from torchspec.config.mooncake_config import MooncakeConfig
+from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+
 try:
     # Detect the API, not the version: nightly version numbers do not say which
     # cache group type they use.
@@ -279,7 +282,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         if kv_cache_config is None:
             return 0
 
-        from vllm.v1.kv_cache_interface import HiddenStateCacheSpec
+        # Optional package.
+        from vllm.v1.kv_cache_interface import HiddenStateCacheSpec  # noqa: PLC0415
 
         groups = kv_cache_config.kv_cache_groups
         group_ids = [
@@ -306,7 +310,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def _get_tp_rank(self) -> int:
         if self._tp_rank is None:
             try:
-                from vllm.distributed import get_tensor_model_parallel_rank
+                # Optional package.
+                from vllm.distributed import get_tensor_model_parallel_rank  # noqa: PLC0415
 
                 self._tp_rank = get_tensor_model_parallel_rank()
             except Exception:
@@ -316,7 +321,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def _get_pp_rank(self) -> int:
         if self._pp_rank is None:
             try:
-                from vllm.distributed import get_pp_group
+                # Optional package.
+                from vllm.distributed import get_pp_group  # noqa: PLC0415
 
                 self._pp_rank = get_pp_group().rank_in_group
             except Exception:
@@ -352,9 +358,6 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             self._mooncake_setup_done = True
             return False
 
-        from torchspec.config.mooncake_config import MooncakeConfig
-        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
-
         config = MooncakeConfig.from_env()
         store = EagleMooncakeStore(config)
 
@@ -388,7 +391,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             self._mooncake_store.check_async_errors()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        from vllm.model_executor.models.extract_hidden_states import (
+        # Optional package.
+        from vllm.model_executor.models.extract_hidden_states import (  # noqa: PLC0415
             CacheOnlyAttentionLayer,
         )
 

@@ -30,15 +30,18 @@ from torchspec.transfer.mooncake.utils import (
 def __getattr__(name):
     # Lazy imports to avoid circular dependency with config.mooncake_config
     if name == "MooncakeConfig":
-        from torchspec.config.mooncake_config import MooncakeConfig
+        # Import cycle.
+        from torchspec.config.mooncake_config import MooncakeConfig  # noqa: PLC0415
 
         return MooncakeConfig
     if name == "MooncakeHiddenStateStore":
-        from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore
+        # Import cycle.
+        from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore  # noqa: PLC0415
 
         return MooncakeHiddenStateStore
     if name == "EagleMooncakeStore":
-        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+        # Import cycle.
+        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore  # noqa: PLC0415
 
         return EagleMooncakeStore
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
