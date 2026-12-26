@@ -48,13 +48,17 @@ Two replay workers load the saved samples and send them to the trainers through
 Mooncake. Set `inference.offline.num_engines` to change the number.
 
 - **They run on the node that starts training,** so the dataset only has to be there.
-  Trainers can be on any node.
+  Trainers can be on any node. A capture that is
+  [split across nodes](#train-from-a-capture-split-across-nodes) has this many workers on
+  each node with data.
 - **They share `mooncake.global_segment_size`.** Each worker after the first adds
   `inference.inference_batch_size` × `training.max_concurrent_batches` ×
   `mooncake.host_buffer_size` to the total, for the samples it has in progress. By default
   `host_buffer_size` is twice the largest possible sample, so with many workers or large
   batches this can exceed the setting itself. Each worker's staging buffers, also of
-  `host_buffer_size`, come on top. Check that the node has enough memory for all of it.
+  `host_buffer_size`, come on top. Check that the node has enough memory for all of it. For
+  a capture split across nodes, count the workers on all nodes; each worker holds an equal
+  part of the total on its own node.
 - **`mooncake.global_segment_size` must hold the samples of one training step,** including
   gradient accumulation. When Mooncake is full, samples are dropped and training can stall.
 - **The training order does not depend on the number of workers.** Samples reach the
@@ -142,6 +146,37 @@ which stores a CRC32 for each sample. Set it again for training to verify every 
 on each load. A dataset captured without checksums cannot be verified later, but one
 captured with them can still be trained without verifying. CRC32 detects accidental
 damage, not deliberate changes.
+
+## Train from a capture split across nodes
+
+A capture can be larger than one node's disk. Its samples are then split into shards, each
+on the local disk of one node, at the same path on every node:
+
+| File | Where | Content |
+|---|---|---|
+| `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
+| `shard.json` | Every node with a shard | The shard's name and digest |
+| `shards.json` | The node that starts training | All shards, and all samples in training order |
+
+Start training on the node that has `shards.json`, and set `inference.offline.data_path` to
+the shared path, as for any other capture. Every node with a shard must be in the Ray cluster.
+Each one runs `inference.offline.num_engines` workers, and each sample is read on the node
+that has it. The training order is the one in `shards.json`, whichever node a sample is on.
+
+Training stops before the first step, and names the shard, if:
+
+- no live node has one of the shards.
+- several nodes have the same shard. This also happens when the path is on storage that the
+  nodes share.
+- a node has a shard of another capture, or its samples changed after the capture finished.
+- the node that starts training has a `shard.json` but no `shards.json`. Its directory is then
+  only one piece of the capture.
+- the capture is not finished. Run it again to complete it.
+
+A shard's digest covers the split, id, length and input digest of each sample, and the
+capture settings. **It does not cover the tensor data.** Two captures of the same samples with
+the same settings have the same digest, even if the weights at the model path changed in
+between. To detect damaged tensors, use [checksums](#optional-checksums).
 
 ## Use your own data
 

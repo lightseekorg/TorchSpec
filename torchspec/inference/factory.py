@@ -22,6 +22,7 @@
 
 import dataclasses
 import math
+import os
 
 import ray
 from ray.util.scheduling_strategies import (
@@ -29,6 +30,7 @@ from ray.util.scheduling_strategies import (
     PlacementGroupSchedulingStrategy,
 )
 
+from torchspec.offline.shards import SHARD_INDEX_FILE, ShardIndex, load_shard_index, read_shard
 from torchspec.transfer.mooncake.helpers import calculate_eagle3_buffer_size
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
@@ -140,10 +142,67 @@ def _warn_if_batch_may_not_fit(args, mooncake_config) -> None:
         )
 
 
+def _locate_shards(data_path: str, index: ShardIndex, env_vars: dict) -> list[str]:
+    """Return the id of the one live node that holds each shard with samples, in index order."""
+    nodes = [node for node in ray.nodes() if node["Alive"]]
+    probe = ray.remote(read_shard)
+    found = ray.get(
+        [
+            probe.options(
+                num_cpus=0,
+                runtime_env={"env_vars": env_vars},
+                scheduling_strategy=NodeAffinitySchedulingStrategy(
+                    node_id=node["NodeID"], soft=False
+                ),
+            ).remote(data_path)
+            for node in nodes
+        ],
+        timeout=300,
+    )
+    digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
+    holders: dict[str, list[dict]] = {
+        shard["shard_id"]: [] for shard in index.shards_with_samples()
+    }
+    for node, shard in zip(nodes, found, strict=True):
+        if shard is None:
+            continue
+        shard_id, address = shard["shard_id"], node["NodeManagerAddress"]
+        if digests.get(shard_id) != shard["digest"]:
+            raise ValueError(
+                f"Node {address} holds {shard_id} of another capture than the one that "
+                f"{data_path}/{SHARD_INDEX_FILE} describes"
+            )
+        if shard_id in holders:
+            holders[shard_id].append(node)
+
+    missing = [shard_id for shard_id, held_by in holders.items() if not held_by]
+    if missing:
+        lost = sum(row["shard_id"] in missing for row in index.entries)
+        raise ValueError(
+            f"No live node holds {', '.join(missing)} at {data_path}, so {lost} of "
+            f"{len(index.entries)} samples are missing"
+        )
+    repeated = {
+        shard_id: [node["NodeManagerAddress"] for node in held_by]
+        for shard_id, held_by in holders.items()
+        if len(held_by) > 1
+    }
+    if repeated:
+        raise ValueError(
+            f"Several nodes hold the same shard at {data_path}: {repeated}. Each shard must be on "
+            "the local disk of one node, not on storage that the nodes share."
+        )
+    return [held_by[0]["NodeID"] for held_by in holders.values()]
+
+
 def _prepare_offline_replay_engines(
     args, mooncake_config, engine_group: int = 0
 ) -> tuple[list, list]:
-    """Create CPU replay actors; they do not consume inference placement GPUs."""
+    """Create CPU replay actors; they do not consume inference placement GPUs.
+
+    Every node that holds a shard gets ``num_engines`` of them. A capture that is not sharded
+    is replayed on this node.
+    """
     from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
 
     num_engines = args.offline_num_engines
@@ -152,28 +211,44 @@ def _prepare_offline_replay_engines(
     ReplayRayActor = ray.remote(OfflineReplayEngine)
     env_vars = get_torchspec_env_vars()
     _warn_if_batch_may_not_fit(args, mooncake_config)
-    samples_per_engine = args.inference_batch_size * args.max_concurrent_batches
+    index = load_shard_index(args.offline_data_path)
+    if index is None:
+        # The capture may be on a local disk, and this node has already read it for validation.
+        node_ids, shards = [ray.get_runtime_context().get_node_id()], [None]
+    else:
+        # The other nodes do not share this process's working directory.
+        args.offline_data_path = os.path.abspath(os.path.expanduser(args.offline_data_path))
+        node_ids = _locate_shards(args.offline_data_path, index, env_vars)
+        shards = index.shards_with_samples()
+        # The inference manager sends each sample to an engine that has its shard.
+        args.offline_engine_shards = [
+            shard["shard_id"] for shard in shards for _ in range(num_engines)
+        ]
+    # Mooncake places samples on any node, so all engines count toward the memory they share.
     mooncake_config = dataclasses.replace(
         mooncake_config,
-        global_segment_size=_replay_segment_size(mooncake_config, num_engines, samples_per_engine),
+        global_segment_size=_replay_segment_size(
+            mooncake_config,
+            num_engines * len(node_ids),
+            args.inference_batch_size * args.max_concurrent_batches,
+        ),
     )
-    # The capture may be on a local disk, and this node has already read it for validation.
-    scheduling = NodeAffinitySchedulingStrategy(
-        node_id=ray.get_runtime_context().get_node_id(), soft=False
+    engines, init_refs = [], []
+    for node_id, shard in zip(node_ids, shards, strict=True):
+        for _ in range(num_engines):
+            engine = ReplayRayActor.options(
+                # Training may have reserved this node's CPUs, and an engine that has to run here
+                # would then wait for one forever.
+                num_cpus=0,
+                num_gpus=0,
+                runtime_env={"env_vars": env_vars},
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False),
+            ).remote(args=args, rank=len(engines), engine_group=engine_group)
+            engines.append(engine)
+            init_refs.append(engine.init.remote(mooncake_config=mooncake_config, shard=shard))
+    logger.info(
+        "Preparing %d CPU offline replay engine(s) on %d node(s)", len(engines), len(node_ids)
     )
-    engines = [
-        ReplayRayActor.options(
-            # Training may have reserved this node's CPUs, and an engine that has to run here
-            # would then wait for one forever.
-            num_cpus=0,
-            num_gpus=0,
-            runtime_env={"env_vars": env_vars},
-            scheduling_strategy=scheduling,
-        ).remote(args=args, rank=rank, engine_group=engine_group)
-        for rank in range(num_engines)
-    ]
-    init_refs = [engine.init.remote(mooncake_config=mooncake_config) for engine in engines]
-    logger.info("Preparing %d CPU offline replay engine(s)", num_engines)
     return engines, init_refs
 
 

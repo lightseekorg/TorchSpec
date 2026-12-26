@@ -1,24 +1,34 @@
 """Tests for captures split over the local disks of several nodes."""
 
+import asyncio
 import json
+from argparse import Namespace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from torchspec.config.preflight import resolve_and_validate_config, validate_offline_dataset_config
+from torchspec.controller import inference_manager
+from torchspec.controller.training_controller import AsyncTrainingController
+from torchspec.inference import factory
 from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.shards import (
     ShardIndex,
     check_local_shard,
     load_shard_index,
     open_training_dataset,
+    read_shard,
     shard_digest,
     write_shard,
     write_shard_index,
 )
 
+ROOT = Path(__file__).resolve().parents[1]
 CAPTURE = {
     "target_model_path": "org/model",
-    "aux_hidden_states_layers": [1, 3],
+    "aux_hidden_states_layers": [1, 9, 17, 25, 33],
     "store_last_hidden_states": True,
 }
 
@@ -123,6 +133,13 @@ def test_one_piece_of_a_capture_is_refused(tmp_path):
         open_training_dataset(_sharded(tmp_path)[1])
 
 
+def test_part_of_an_unfinished_capture_is_refused(tmp_path):
+    _dataset(tmp_path, ["a"])
+    (tmp_path / "shard_plan.json").write_text("{}")
+    with pytest.raises(ValueError, match="not finished"):
+        open_training_dataset(tmp_path)
+
+
 def test_shard_of_another_capture_is_refused(tmp_path):
     expected = load_shard_index(_sharded(tmp_path)[0]).shards[1]
     # Same ids and lengths, but another model.
@@ -175,3 +192,168 @@ def test_damaged_index_is_refused(tmp_path, change, message):
     path.write_text(json.dumps(index))
     with pytest.raises(ValueError, match=message):
         load_shard_index(path.parent)
+
+
+def _training_args(node, **overrides):
+    values = {
+        "inference_engine_type": "offline",
+        "offline_data_path": str(node),
+        "target_model_path": CAPTURE["target_model_path"],
+        "aux_hidden_states_layers": CAPTURE["aux_hidden_states_layers"],
+    }
+    return Namespace(**(values | overrides))
+
+
+def test_training_is_validated_against_the_index(tmp_path):
+    driver, other = _sharded(tmp_path)
+    args = _training_args(driver)
+    sources = validate_offline_dataset_config(args)
+    assert args.last_hidden_states_prenorm is True
+    assert sources["inference.last_hidden_states_prenorm"].endswith("shards.json")
+
+    with pytest.raises(ValueError, match="layers"):
+        validate_offline_dataset_config(_training_args(driver, aux_hidden_states_layers=[1, 4]))
+    with pytest.raises(ValueError, match="holds only shard-01"):
+        validate_offline_dataset_config(_training_args(other))
+
+
+def test_pool_limit_does_not_grow_with_the_nodes(tmp_path):
+    """Replay workers on all nodes share the memory that pooled samples wait in."""
+    _dataset(tmp_path / "single", ["a"])
+    limits = set()
+    for path in (_sharded(tmp_path)[0], tmp_path / "single"):
+        _, args, _ = resolve_and_validate_config(
+            config_path=str(ROOT / "configs/sglang_qwen3_8b_dflash.yaml"),
+            cli_args=[
+                "inference.inference_engine_type=offline",
+                f"inference.offline.data_path={path}",
+                "inference.inference_batch_size=64",
+                "inference.max_sample_pool_size=0",  # derive it
+            ],
+        )
+        limits.add(args.max_sample_pool_size)
+    assert limits == {128}
+
+
+def _actor_class(actor):
+    # Another test module may have replaced ray.remote before the class was imported.
+    metadata = getattr(actor, "__ray_metadata__", None)
+    return metadata.modified_class if metadata else actor
+
+
+def _load(node, split="train"):
+    controller = object.__new__(_actor_class(AsyncTrainingController))
+    return controller._load_dataset_split(_training_args(node), split)
+
+
+def test_controller_loads_every_shard_in_training_order(tmp_path):
+    samples = _load(_sharded(tmp_path)[0])
+    assert [(s["data_id"], s["metadata"].get("offline_shard")) for s in samples] == [
+        ("a", "shard-01"),
+        ("b", "shard-00"),
+        ("c", "shard-01"),
+        ("d", "shard-00"),
+    ]
+
+
+def test_controller_loads_a_single_dataset_as_before(tmp_path):
+    _dataset(tmp_path, ["a"])
+    assert _load(tmp_path) == [{"data_id": "a", "metadata": {"offline_replay": True}, "seq_len": 3}]
+
+
+class _Engine:
+    """A replay worker that can only read the samples on its own node."""
+
+    def __init__(self, node):
+        self.dataset = OfflineDataset(node)
+        self.batches = []
+        self.generate = SimpleNamespace(remote=self._generate)
+
+    async def _generate(self, data_id, **_kwargs):
+        self.batches.append(data_id)
+        for item in data_id:
+            self.dataset.load(item)
+        return [{"mooncake_key": f"key-{item}"} for item in data_id]
+
+
+@pytest.mark.parametrize("batch_size", [1, 3, 4])
+def test_two_shards_are_replayed_in_training_order(tmp_path, monkeypatch, batch_size):
+    nodes = _sharded(tmp_path)
+    monkeypatch.setattr(inference_manager.ray, "put", lambda value: value, raising=False)
+    engines = [_Engine(node) for node in nodes for _ in range(2)]
+    args = Namespace(offline_engine_shards=["shard-00", "shard-00", "shard-01", "shard-01"])
+    manager = _actor_class(inference_manager.AsyncInferenceManager)(
+        args, SimpleNamespace(), inference_engines=engines
+    )
+    entries = [
+        inference_manager.InferenceInput(data_id=s["data_id"], metadata=s["metadata"])
+        for s in _load(nodes[0])
+    ]
+
+    async def replay():
+        done = []
+        for start in range(0, len(entries), batch_size):
+            done += await manager._dispatch_batch(entries[start : start + batch_size])
+        return done
+
+    done = asyncio.run(replay())
+    assert [(entry.data_id, output["mooncake_key"]) for entry, output in done] == [
+        (name, f"key-{name}") for name in "abcd"
+    ]
+    if batch_size == 1:  # Both workers of each node take part.
+        assert [engine.batches for engine in engines] == [[["b"]], [["d"]], [["a"]], [["c"]]]
+
+
+def _locate(monkeypatch, index, directories):
+    """Find the shards on fake Ray nodes that each see their own directory."""
+
+    class Probe:
+        def options(self, *, scheduling_strategy, **_kwargs):
+            node = directories[scheduling_strategy.node_id]
+            return SimpleNamespace(remote=lambda _path: read_shard(node))
+
+    nodes = [
+        {"NodeID": name, "NodeManagerAddress": f"ip-{name}", "Alive": True} for name in directories
+    ]
+    nodes.append({"NodeID": "dead", "NodeManagerAddress": "ip-dead", "Alive": False})
+    fake_ray = SimpleNamespace(
+        nodes=lambda: nodes, remote=lambda _function: Probe(), get=lambda refs, timeout: refs
+    )
+    monkeypatch.setattr(factory, "ray", fake_ray)
+    monkeypatch.setattr(
+        factory, "NodeAffinitySchedulingStrategy", lambda node_id, soft: Namespace(node_id=node_id)
+    )
+    return factory._locate_shards("/data/capture", index, {})
+
+
+def test_each_shard_is_found_on_its_node(tmp_path, monkeypatch):
+    nodes = _sharded(tmp_path)
+    index = load_shard_index(nodes[0])
+    directories = {"trainer": tmp_path / "empty", "x": nodes[1], "y": nodes[0]}
+    assert _locate(monkeypatch, index, directories) == ["y", "x"]
+
+
+def test_an_empty_shard_needs_no_worker_and_no_live_node(tmp_path, monkeypatch):
+    full, empty = tmp_path / "full", tmp_path / "empty"
+    shards = [
+        write_shard(_dataset(empty, []), "shard-00"),
+        write_shard(_dataset(full, ["a"]), "shard-01"),
+    ]
+    index = write_shard_index(empty, shards, ["a"])
+    assert [shard["shard_id"] for shard in index.shards_with_samples()] == ["shard-01"]
+    assert _locate(monkeypatch, index, {"x": empty, "y": full}) == ["y"]
+    assert _locate(monkeypatch, index, {"y": full}) == ["y"]
+
+
+def test_missing_repeated_and_mixed_shards_are_refused(tmp_path, monkeypatch):
+    nodes = _sharded(tmp_path)
+    index = load_shard_index(nodes[0])
+    other = tmp_path / "other"
+    write_shard(_dataset(other, ["a", "c", "e"]), "shard-01")
+
+    with pytest.raises(ValueError, match="No live node holds shard-01 .* 2 of 5 samples"):
+        _locate(monkeypatch, index, {"x": nodes[0]})
+    with pytest.raises(ValueError, match="Several nodes .*'shard-01': .*'ip-y', 'ip-z'"):
+        _locate(monkeypatch, index, {"x": nodes[0], "y": nodes[1], "z": nodes[1]})
+    with pytest.raises(ValueError, match="Node ip-y holds shard-01 of another capture"):
+        _locate(monkeypatch, index, {"x": nodes[0], "y": other})

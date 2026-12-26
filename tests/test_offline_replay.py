@@ -21,6 +21,7 @@ from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
     OfflineDataset,
 )
+from torchspec.offline.shards import write_shard, write_shard_index
 
 
 def _args(tmp_path, **overrides):
@@ -51,21 +52,21 @@ def _tensors(seq_len=4):
     }
 
 
-def _write_dataset(tmp_path, storage="pt"):
+def _write_dataset(tmp_path, storage="pt", *, train_id="train-1", eval_id="eval-1"):
     args = _args(tmp_path)
     writer = OfflineDataset(
         tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
     )
     writer.append(
         "train",
-        data_id="train-1",
+        data_id=train_id,
         tensors=_tensors(),
         packed_loss_mask="2,2",
         metadata={"source": "test"},
     )
     writer.append(
         "eval",
-        data_id="eval-1",
+        data_id=eval_id,
         tensors=_tensors(3),
         packed_loss_mask="1,2",
     )
@@ -674,6 +675,65 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
         used = engine.init.remote.call_args.kwargs["mooncake_config"]
         assert used.global_segment_size == 4.5 * 1024**3
     assert config.global_segment_size == 8 * 1024**3
+
+
+def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path):
+    args, writer = _write_dataset(tmp_path)
+    _args_obj, other = _write_dataset(tmp_path / "other", eval_id="eval-2", train_id="train-2")
+    shards = [write_shard(writer, "shard-00"), write_shard(other, "shard-01")]
+    index = write_shard_index(tmp_path, shards, ["train-2", "train-1"])
+    args.offline_num_engines = 2
+    args.inference_batch_size = 1
+    args.max_concurrent_batches = 1
+    args.global_batch_size = 1
+    node_ids = ["a" * 56, "b" * 56]
+    actor_class = MagicMock()
+    actor_class.options.return_value.remote.side_effect = [MagicMock() for _ in range(4)]
+
+    with (
+        patch("torchspec.inference.factory.ray.remote", return_value=actor_class),
+        patch("torchspec.inference.factory._locate_shards", return_value=node_ids),
+        patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
+    ):
+        config = MooncakeConfig(global_segment_size="8GB", host_buffer_size="1GB")
+        engines, refs = _prepare_offline_replay_engines(args, config)
+
+    assert len(engines) == len(refs) == 4
+    used_nodes = [
+        call.kwargs["scheduling_strategy"].node_id for call in actor_class.options.call_args_list
+    ]
+    assert used_nodes == [node_ids[0], node_ids[0], node_ids[1], node_ids[1]]
+    assert args.offline_engine_shards == ["shard-00", "shard-00", "shard-01", "shard-01"]
+    for engine, shard_id in zip(engines, args.offline_engine_shards, strict=True):
+        shard = engine.init.remote.call_args.kwargs["shard"]
+        assert shard == next(s for s in index.shards if s["shard_id"] == shard_id)
+    # Mooncake is one pool, so engines on different nodes share the setting as well. Together
+    # they have the 8 GiB, and 1 GiB for each engine after the first.
+    for engine in engines:
+        used = engine.init.remote.call_args.kwargs["mooncake_config"]
+        assert used.global_segment_size == (8 + 3) * 1024**3 / 4
+    for call in actor_class.options.call_args_list:
+        assert call.kwargs["num_cpus"] == 0
+
+
+def test_replay_engine_refuses_a_shard_of_another_capture(tmp_path):
+    from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
+
+    args, writer = _write_dataset(tmp_path)
+    shard = write_shard(writer, "shard-00")
+    module = "torchspec.inference.engine.offline_replay_engine"
+    with (
+        patch(f"{module}.setup_file_logging"),
+        patch(f"{module}.EagleMooncakeStore") as store,
+        patch("torchspec.transfer.mooncake.utils.check_mooncake_master_available"),
+        patch.object(OfflineReplayEngine, "get_node_ip", return_value="127.0.0.1"),
+    ):
+        engine = OfflineReplayEngine(args, rank=0)
+        with pytest.raises(ValueError, match="another capture"):
+            engine.init(MooncakeConfig(), shard={**shard, "digest": "0" * 64})
+        store.assert_not_called()
+        engine.init(MooncakeConfig(), shard=shard)
+    assert engine.health_check()
 
 
 @pytest.mark.parametrize("engines", [1, 2, 3])

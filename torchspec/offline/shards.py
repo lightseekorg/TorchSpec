@@ -29,6 +29,8 @@ from torchspec.offline.dataset import OfflineDataset
 SHARD_VERSION = 1
 SHARD_FILE = "shard.json"
 SHARD_INDEX_FILE = "shards.json"
+# On every node from the start of a sharded capture, so an unfinished one can be told apart.
+SHARD_PLAN_FILE = "shard_plan.json"
 _SPLITS = ("train", "eval")
 # The part of dataset.json that all shards of a capture share.
 _SETTINGS = ("last_hidden_states_prenorm", "capture")
@@ -49,6 +51,10 @@ class ShardIndex:
 
     def rows(self, split: str) -> list[dict[str, Any]]:
         return [row for row in self.entries if row["split"] == split]
+
+    def shards_with_samples(self) -> list[dict[str, Any]]:
+        """The shards that replay needs; a node that captured nothing has an empty one."""
+        return [shard for shard in self.shards if shard["train"] or shard["eval"]]
 
 
 def shard_digest(metadata: dict[str, Any], rows: Iterable[dict[str, Any]]) -> str:
@@ -148,6 +154,11 @@ def open_training_dataset(
         raise ValueError(
             f"{root} holds only {shard['shard_id']} of a sharded capture, and has no "
             f"{SHARD_INDEX_FILE}. Start training on the node that has {SHARD_INDEX_FILE}."
+        )
+    if (Path(root).expanduser() / SHARD_PLAN_FILE).exists():
+        raise ValueError(
+            f"{root} holds part of a sharded capture that is not finished. Run the capture again "
+            "to complete it."
         )
     return OfflineDataset(root, checksum=checksum)
 
