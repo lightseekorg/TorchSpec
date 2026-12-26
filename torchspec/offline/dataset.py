@@ -493,10 +493,13 @@ def check_draft_layers(capture: dict[str, Any], draft, *, source: str = "This ca
     engine = capture.get("engine") or {}
     if draft is None or hasattr(draft, "target_layer_ids"):
         return  # DFlash-family drafts name their layers.
-    if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
-        return  # The target depth is unknown, and so is the number of saved layers.
     saved, takes = _saved_layers(capture), eagle3_num_aux_layers(draft)
-    if len(saved) != takes:
+    if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
+        # The target depth is unknown. It can only lower the number of saved layers.
+        wrong = len(saved) < takes
+    else:
+        wrong = len(saved) != takes
+    if wrong:
         raise ValueError(
             f"{source} holds hidden states of {len(saved)} layers ({saved}), but the draft model "
             f"takes {takes}. Check inference.aux_hidden_states_layers"

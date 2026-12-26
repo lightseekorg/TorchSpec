@@ -449,6 +449,15 @@ def test_validation_compares_negative_layers_without_the_target_depth(tmp_path):
     assert "checked at launch" in warning
 
 
+def test_too_few_layers_are_refused_without_the_target_depth(tmp_path):
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, -1])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="trtllm"))
+    settings["aux_hidden_states_layers"] = [1, 17]
+    training = _args(**settings, draft_model_config_obj=Namespace())
+    with pytest.raises(ValueError, match="holds hidden states of 2 layers"):
+        check_training_capture(dataset, training)
+
+
 def test_training_accepts_a_capture_made_without_the_target_depth(tmp_path):
     settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
     dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
