@@ -719,6 +719,7 @@ def _resolve_dflash_target_depths(
     *,
     algo: str,
     fetch_target_config: bool,
+    require_target_config: bool,
 ) -> tuple[int | None, int | None]:
     """Return the draft-declared and target-resolved decoder depths."""
     raw_target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
@@ -732,7 +733,7 @@ def _resolve_dflash_target_depths(
     resolved_target_depth = _resolve_target_num_hidden_layers(
         args, local_files_only=not fetch_target_config
     )
-    if resolved_target_depth is None and fetch_target_config and target_path:
+    if resolved_target_depth is None and require_target_config and target_path:
         raise ValueError(
             f"Could not resolve {algo} target model depth from model.target_model_path="
             f"{target_path!r}. Supply a readable target config before launching training."
@@ -784,7 +785,9 @@ def _configure_dflash_capture(
         args,
         draft_model_config,
         algo=algo,
-        fetch_target_config=allow_remote_target_config and engine_type != "offline",
+        fetch_target_config=allow_remote_target_config,
+        # Offline training starts no engine here, so only the trainers must be able to read it.
+        require_target_config=allow_remote_target_config and engine_type != "offline",
     )
     target_path = getattr(args, "target_model_path", None)
     effective_target_num_hidden = (

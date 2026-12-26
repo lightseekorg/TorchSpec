@@ -35,6 +35,11 @@ def _parse_args():
     parser.add_argument("--config", "-c", required=True)
     parser.add_argument("--output", "-o", required=True)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--allow-changed-input",
+        action="store_true",
+        help="resume even if the input of saved samples changed, and keep those samples",
+    )
     cli, unknown = parser.parse_known_args()
     args = config_to_flat_args(load_config(cli.config, cli_args=unknown or None))
     args.rank = 0
@@ -58,7 +63,9 @@ def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
     os.replace(temporary, path)
 
 
-def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, int]:
+def materialize(
+    args, output_dir: str, *, overwrite: bool = False, allow_changed_input: bool = False
+) -> dict[str, int]:
     if getattr(args, "inference_engine_type", None) == "offline":
         raise ValueError("Materialization requires a live inference engine")
 
@@ -90,7 +97,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
         )
         input_digests = ray.get(controller.input_digests.remote())
         # Before anything is written, so a refused resume leaves the dataset as it was.
-        dataset.check_inputs(input_digests)
+        dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         _save_vocab_mapping(controller, output_dir, draft_config)
         if dataset.storage == "segment":
@@ -189,7 +196,12 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
 
 def main() -> None:
     cli, args = _parse_args()
-    materialize(args, cli.output, overwrite=cli.overwrite)
+    materialize(
+        args,
+        cli.output,
+        overwrite=cli.overwrite,
+        allow_changed_input=cli.allow_changed_input,
+    )
 
 
 if __name__ == "__main__":

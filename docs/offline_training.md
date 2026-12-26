@@ -94,9 +94,13 @@ A resumed capture must continue the one it started as. It stops before capturing
   tokenizer, chat template or `max_seq_length`. Each saved sample records a digest of its
   tokens and loss mask.
 
-Adding new samples to the dataset and resuming works. The model is compared by path only,
+Adding new samples to the dataset and resuming works. If the target's chat template prints
+the current date, adding samples on a later day changes the input of the saved ones too. Pass
+`--allow-changed-input` to keep the saved samples and resume anyway.
+
+The model is compared by path only,
 so replacing the weights at the same path goes unnoticed, as does changing an image or
-video behind an unchanged URL. Captures made before these checks existed resume with a
+video behind an unchanged URL. Samples that hold decoded videos are not checked. Captures made before these checks existed resume with a
 warning.
 
 Training stops if the capture holds other layers than the training config expects. It

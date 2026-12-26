@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
@@ -94,8 +95,6 @@ class OfflineDataset:
             and self.metadata.get("last_hidden_states_prenorm") != last_hidden_states_prenorm
         ):
             raise ValueError("Offline dataset uses a different hidden-state representation")
-        if create and capture is not None:
-            self._check_capture(capture)
 
         self._rows: dict[str, list[dict[str, str]]] = {"train": [], "eval": []}
         self._by_id: dict[str, dict[str, str]] = {}
@@ -110,6 +109,8 @@ class OfflineDataset:
             for row in self._segments.entries:
                 self._add_row(row)
             if create:
+                if capture is not None:
+                    self._check_capture(capture)
                 self.open_writer()
             return
         manifest = self.root / "manifest.jsonl"
@@ -138,6 +139,8 @@ class OfflineDataset:
                         item["input_digest"] = row["input_digest"]
                     self._rows[split].append(item)
                     self._by_id[data_id] = item
+        if create and capture is not None:
+            self._check_capture(capture)
 
     def _check_capture(self, capture: dict[str, Any]) -> None:
         """Refuse to add samples made with other settings than the ones already here."""
@@ -154,6 +157,11 @@ class OfflineDataset:
             for name, value in capture.items()
             if recorded.get(name) != value
         ]
+        if changed and not self._by_id:
+            raise ValueError(
+                f"Offline dataset {self.root} was created with other settings: "
+                f"{'; '.join(changed)}. It has no samples yet, so --overwrite loses nothing."
+            )
         if changed:
             raise ValueError(
                 f"Offline dataset {self.root} was captured with other settings: "
@@ -162,37 +170,47 @@ class OfflineDataset:
                 "capture.target_model_path in dataset.json."
             )
 
-    def check_inputs(self, digests: dict[str, dict[str, str]]) -> None:
+    def check_inputs(
+        self, digests: dict[str, dict[str, str | None]], *, allow_changed: bool = False
+    ) -> None:
         """Refuse to resume when a saved sample was made from a different model input.
 
         ``digests`` maps each split to the :func:`input_digest` of every sample in this run.
+        ``allow_changed`` warns instead, and keeps the saved samples.
         """
         changed, unchecked, absent = [], 0, 0
         for split, rows in self._rows.items():
             for row in rows:
                 current = digests[split].get(row["data_id"])
-                if current is None:
+                if row["data_id"] not in digests[split]:
                     absent += 1
-                elif "input_digest" not in row:
+                elif current is None or "input_digest" not in row:
                     unchecked += 1
                 elif row["input_digest"] != current:
                     changed.append(row["data_id"])
         if changed:
-            raise ValueError(
+            message = (
                 f"{len(changed)} samples saved in {self.root} have different input in this run, "
-                f"for example {changed[0]!r}. The data, tokenizer, chat template or a dataset "
-                "setting changed. Restore it, capture to a new path, or replace the dataset with "
-                "--overwrite."
+                f"for example {changed[0]!r}."
             )
+            if not allow_changed:
+                raise ValueError(
+                    f"{message} The data, tokenizer, chat template or a dataset setting changed, "
+                    "or the template prints the current date. Restore it, capture to a new path, "
+                    "or replace the dataset with --overwrite. If the difference does not matter, "
+                    "keep the saved samples with --allow-changed-input."
+                )
+            logger.warning("%s Keeping them, as --allow-changed-input asks", message)
         if unchecked:
             logger.warning(
-                "%d samples saved in %s do not record their input, so this run cannot check them",
+                "%d samples saved in %s have no digest to compare, so this run cannot check them",
                 unchecked,
                 self.root,
             )
         if absent:
             logger.warning(
-                "%d samples saved in %s are not in this run's data; training will still use them",
+                "%d samples saved in %s are not in this run's data. Training will still use them, "
+                "but a reduced draft vocabulary is chosen from this run's data alone",
                 absent,
                 self.root,
             )
@@ -353,11 +371,26 @@ def capture_settings(args) -> dict[str, Any]:
     }
 
 
+def _encode_media(value: Any) -> dict[str, Any]:
+    """JSON form of a decoded media value that is the same in every process."""
+    if isinstance(value, bytes):
+        shape, data = "bytes", value
+    elif isinstance(value, np.ndarray) and not value.dtype.hasobject:
+        shape, data = [value.dtype.str, value.shape], value.tobytes()
+    elif type(value).__module__.startswith("PIL."):  # Pillow is optional.
+        value.load()
+        shape, data = [value.mode, value.size, value.getpalette()], value.tobytes()
+    else:
+        raise TypeError(f"No stable encoding for {type(value).__name__}")
+    return {"media": shape, "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def input_digest(
     sample: dict[str, Any], *, max_seq_length: int | None = None, previous: str = ""
-) -> str:
+) -> str | None:
     """Digest of what the target model and the loss see of one tokenized or formatted sample.
 
+    None if the sample holds media without a stable encoding, such as a video decoder.
     ``previous`` chains the digests of samples that share a data id.
     """
     digest = hashlib.sha256(previous.encode())
@@ -368,7 +401,10 @@ def input_digest(
     if sample.get("input_ids") is None or sample.get("multimodal_inputs") is not None:
         # The engine makes the final tokens, so it is what applies the length limit.
         fields.append({"max_seq_length": max_seq_length})
-    digest.update(json.dumps(fields, sort_keys=True, default=str).encode())
+    try:
+        digest.update(json.dumps(fields, sort_keys=True, default=_encode_media).encode())
+    except TypeError:
+        return None
     input_ids = sample.get("input_ids")
     if input_ids is not None:
         digest.update(torch.as_tensor(input_ids, dtype=torch.int64).contiguous().numpy())

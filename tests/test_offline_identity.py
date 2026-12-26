@@ -1,5 +1,6 @@
 """Tests that a resumed capture continues the one it started as."""
 
+import io
 import json
 from argparse import Namespace
 from unittest.mock import MagicMock, patch
@@ -59,8 +60,13 @@ def warnings():
 )
 def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
     _open(tmp_path, storage).close()
+    with pytest.raises(ValueError, match="no samples yet, so --overwrite loses nothing"):
+        _open(tmp_path, storage, _args(**{name: value}))
 
-    with pytest.raises(ValueError, match=f"other settings: {name} was"):
+    dataset = _open(tmp_path, storage)
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    with pytest.raises(ValueError, match=f"captured with other settings: {name} was"):
         _open(tmp_path, storage, _args(**{name: value}))
     _open(tmp_path, storage).close()
     _open(tmp_path, storage, _args(**{name: value}), overwrite=True).close()
@@ -80,8 +86,13 @@ def test_resume_compares_the_input_of_saved_samples(tmp_path, storage, warnings)
     assert warnings == []
     with pytest.raises(ValueError, match="1 samples .* for example 'b'"):
         resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}})
+    resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}}, allow_changed=True)
+    assert "'b'" in warnings.pop() and warnings == []
     resumed.check_inputs({"train": {"a": "digest-a"}, "eval": {}})
-    assert len(warnings) == 1 and "1 samples" in warnings[0] and "not in this run" in warnings[0]
+    assert "1 samples" in warnings[0] and "draft vocabulary" in warnings.pop()
+    # Media without a stable encoding has no digest to compare.
+    resumed.check_inputs({"train": {**same, "b": None}, "eval": {}})
+    assert "1 samples" in warnings[0] and "cannot check" in warnings.pop()
 
 
 @STORAGES
@@ -97,7 +108,7 @@ def test_a_capture_without_identity_resumes_with_warnings(tmp_path, storage, war
     resumed.close()
 
     assert "does not record which model" in warnings[0]
-    assert "do not record their input" in warnings[1]
+    assert "have no digest to compare" in warnings[1]
     assert check_training_capture(resumed, _args(target_model_path="other")) == []
 
 
@@ -172,6 +183,32 @@ def test_input_digest_covers_which_turns_a_later_built_mask_supervises():
     assert digest("2,2", has_thinking=True) == digest("2,2", has_thinking=False)
 
 
+def _media_sample(image):
+    media = {"images": [image], "videos": None}
+    return {"input_ids": None, "formatted_prompt": "text", "multimodal_inputs": media}
+
+
+@pytest.mark.parametrize("mode", ["RGB", "P"])
+def test_input_digest_of_a_decoded_image_depends_on_its_pixels_only(mode):
+    from PIL import Image
+
+    def load(color):
+        stream = io.BytesIO()
+        Image.new("RGB", (4, 3), color).convert(mode).save(stream, "PNG")
+        return Image.open(stream)
+
+    # Both stay alive, so they cannot share an address.
+    first, again, other = load("red"), load("red"), load("blue")
+    assert input_digest(_media_sample(first)) == input_digest(_media_sample(again))
+    assert input_digest(_media_sample(first)) != input_digest(_media_sample(other))
+    raw = {name: {"bytes": name, "path": None} for name in (b"one", b"two")}
+    assert input_digest(_media_sample(raw[b"one"])) != input_digest(_media_sample(raw[b"two"]))
+
+
+def test_a_sample_without_a_stable_encoding_has_no_digest():
+    assert input_digest(_media_sample(object())) is None
+
+
 def test_controller_digests_use_the_captured_ids():
     from torchspec.controller.training_controller import AsyncTrainingController
 
@@ -189,6 +226,9 @@ def test_controller_digests_use_the_captured_ids():
     digests = controller.input_digests()
     assert digests["eval"] == {"eval_7": input_digest(first)}
     assert digests["train"] == {"7": input_digest(second, previous=input_digest(first))}
+
+    controller._stored_dataset = [{**_media_sample(object()), "data_id": 7}, second]
+    assert controller.input_digests()["train"] == {"7": None}
 
     # The engine truncates text it tokenizes itself.
     controller._stored_dataset = [{"data_id": 7, "input_ids": None, "formatted_prompt": "text"}]

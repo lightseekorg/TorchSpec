@@ -342,17 +342,20 @@ class AsyncTrainingController:
         logger.info("Samples left to capture: %d train, %d eval", *sizes)
         return sizes
 
-    def input_digests(self) -> dict[str, dict[str, str]]:
+    def input_digests(self) -> dict[str, dict[str, str | None]]:
         """Digest of every stored sample's model input, by split and captured data id."""
         from torchspec.offline.dataset import input_digest
 
-        digests: dict[str, dict[str, str]] = {"train": {}, "eval": {}}
+        digests: dict[str, dict[str, str | None]] = {"train": {}, "eval": {}}
 
         def add(split: str, data_id: str, sample: dict) -> None:
+            previous = digests[split].get(data_id, "")
+            if previous is None:
+                return  # An earlier sample with this id has no digest.
             digests[split][data_id] = input_digest(
                 sample,
                 max_seq_length=getattr(self.args, "max_seq_length", None),
-                previous=digests[split].get(data_id, ""),
+                previous=previous,
             )
 
         for sample in self._stored_dataset:

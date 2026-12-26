@@ -560,6 +560,7 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
     controller.load_dataset.remote.return_value = 1
     controller.load_eval_dataset.remote.return_value = 0
     controller.input_digests.remote.return_value = {"train": {"a": "after"}, "eval": {}}
+    controller.skip_saved.remote.return_value = (1, 0)
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
     names += ("AsyncTrainingController", "create_placement_groups")
@@ -570,6 +571,9 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
             generate.materialize(args, str(tmp_path))
         generate._save_vocab_mapping.assert_not_called()
         generate.create_placement_groups.assert_not_called()
+        generate.create_placement_groups.side_effect = RuntimeError("inference started")
+        with pytest.raises(RuntimeError, match="inference started"):
+            generate.materialize(args, str(tmp_path), allow_changed_input=True)
 
         args.target_model_path = "other/model"
         with pytest.raises(ValueError, match="target_model_path was 'target/model'"):
