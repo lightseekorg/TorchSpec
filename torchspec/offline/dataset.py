@@ -421,25 +421,28 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
 # apart, as the last hidden state.
 _LAYER_LIMIT_OFFSETS = {"vllm": -1, "trtllm": 0}
 
+# The lowest layer id that an engine takes. -1 is the input of the first layer. TensorRT-LLM drops
+# all negative ids.
+_LOWEST_LAYERS = {"hf": 0, "tokenspeed": 0, "sgl": -1, "vllm": -1}
+
 
 def capture_settings(args) -> dict[str, Any]:
     """The settings that change what the target model saves for a given input."""
     layers = getattr(args, "aux_hidden_states_layers", None)
     engine = getattr(args, "inference_engine_type", None)
     layer_limit = None
-    if layers is None or engine in _LAYER_LIMIT_OFFSETS:
-        depth = get_target_num_hidden_layers(args)
-        if layers is None:
-            if not depth:
-                raise ValueError(
-                    "Cannot tell which layers this capture saves, because the number of layers "
-                    f"of target model {str(args.target_model_path)!r} could not be read from its "
-                    "config. Check model.target_model_path, or set "
-                    "inference.aux_hidden_states_layers."
-                )
-            layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
-        if depth and engine in _LAYER_LIMIT_OFFSETS:
-            layer_limit = depth + _LAYER_LIMIT_OFFSETS[engine]
+    depth = get_target_num_hidden_layers(args)
+    if layers is None:
+        if not depth:
+            raise ValueError(
+                "Cannot tell which layers this capture saves, because the number of layers "
+                f"of target model {str(args.target_model_path)!r} could not be read from its "
+                "config. Check model.target_model_path, or set "
+                "inference.aux_hidden_states_layers."
+            )
+        layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
+    if depth and engine in _LAYER_LIMIT_OFFSETS:
+        layer_limit = depth + _LAYER_LIMIT_OFFSETS[engine]
     # Checked here because an engine fails only after an overwrite has deleted the old dataset.
     if len(set(layers)) != len(layers):
         raise ValueError(
@@ -450,6 +453,18 @@ def capture_settings(args) -> dict[str, Any]:
         raise ValueError(
             "inference.aux_hidden_states_layers must be in ascending order for vLLM, got "
             f"{list(layers)}"
+        )
+    lowest = _LOWEST_LAYERS.get(engine)
+    outside = [
+        layer
+        for layer in layers
+        if (lowest is not None and layer < lowest)
+        or (depth and engine not in _LAYER_LIMIT_OFFSETS and layer >= depth)
+    ]
+    if outside:
+        raise ValueError(
+            f"inference.aux_hidden_states_layers has layers that {engine} cannot capture: {outside}"
+            + (f". The target model has layers 0 to {depth - 1}" if depth else "")
         )
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):
@@ -580,6 +595,11 @@ def check_training_capture(
             warnings.append(config_error)
         if depth:
             engine["layer_limit"] = depth + _LAYER_LIMIT_OFFSETS[engine["type"]]
+        elif not config_error:
+            config_error = (
+                f"The number of layers of target model {str(args.target_model_path)!r} could not "
+                "be read from its config"
+            )
         depth_unknown = not depth
         recorded = {**recorded, "engine": engine}
     # A config that names no layers trains on whichever ones were captured.

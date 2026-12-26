@@ -1,6 +1,7 @@
 """Tests for the offline dataset, saver, and replay contract."""
 
 import ctypes
+import json
 from argparse import Namespace
 from queue import Queue
 from types import SimpleNamespace
@@ -313,6 +314,9 @@ def test_a_failing_config_class_keeps_the_dataset_a_capture_would_overwrite(tmp_
     [
         *((engine, [1, 1, 2], "repeated") for engine in ("hf", "sgl", "vllm", "trtllm")),
         ("vllm", [17, 1, 32], "ascending order"),
+        *((engine, [1, 17, 36], "cannot capture") for engine in ("hf", "sgl", "tokenspeed")),
+        *((engine, [-1, 1, 17], "cannot capture") for engine in ("hf", "tokenspeed")),
+        *((engine, [-2, 1, 17], "cannot capture") for engine in ("sgl", "vllm")),
     ],
 )
 def test_layers_the_engine_cannot_capture_keep_the_dataset_to_overwrite(
@@ -323,6 +327,8 @@ def test_layers_the_engine_cannot_capture_keep_the_dataset_to_overwrite(
     args, writer = _write_dataset(tmp_path, "pt")
     writer.close()
     args.target_model_path = str(tmp_path / "model")
+    (tmp_path / "model").mkdir()
+    (tmp_path / "model" / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
     args.inference_engine_type = engine
     args.aux_hidden_states_layers = layers
     args.offline_storage_backend = "pt"

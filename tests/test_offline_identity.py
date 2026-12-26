@@ -460,6 +460,38 @@ def test_a_layer_mismatch_names_the_config_error_behind_it(tmp_path, local_files
             check_training_capture(dataset, args, local_files_only=local_files_only)
 
 
+def test_a_layer_mismatch_says_that_the_depth_is_unknown(tmp_path):
+    args = _args(
+        target_model_path=str(tmp_path / "missing"),
+        aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type="vllm",
+    )
+    dataset = _open(tmp_path / "data", "pt", args)
+    args.aux_hidden_states_layers = [1, 17, 32]
+    with pytest.raises(ValueError, match="training expects layers .*could not be read"):
+        check_training_capture(dataset, args)
+
+
+@pytest.mark.parametrize(
+    ("engine", "layers"),
+    [
+        ("hf", [0, 35]),
+        ("tokenspeed", [0, 35]),
+        ("sgl", [-1, 35]),
+        ("vllm", [-1, 35, 36]),
+        ("trtllm", [-1, 35, 36]),
+    ],
+)
+def test_layers_at_the_edge_of_the_model_can_be_captured(tmp_path, engine, layers):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=layers,
+        inference_engine_type=engine,
+    )
+    assert capture_settings(args)["aux_hidden_states_layers"] == layers
+
+
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "gpt2").mkdir()
