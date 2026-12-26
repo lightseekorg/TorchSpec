@@ -1174,6 +1174,58 @@ def test_print_and_validate_only_reject_dflash2_block_size_mismatch(monkeypatch,
         parse_config()
 
 
+@pytest.mark.parametrize(
+    ("recipe", "key", "value"),
+    [
+        ("sglang_qwen3_8b", "lr_wsd_decay_ratio", "1.1"),
+        ("sglang_qwen3_8b_dflash", "lr_wsd_decay_style", "unknown"),
+        ("sglang_qwen3_8b_dflash2", "wsd_decay_ratio", "0"),
+        ("sglang_qwen3_8b_dspark", "wsd_decay_style", "unknown"),
+    ],
+)
+def test_validate_only_rejects_invalid_wsd_setting(monkeypatch, recipe, key, value):
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "torchspec.train_entry",
+            "--config",
+            f"configs/{recipe}.yaml",
+            "--validate-only",
+            "training.lr_decay_style=WSD",
+            f"training.{key}={value}",
+        ],
+    )
+    with pytest.raises(ValueError, match=rf"^{key} must"):
+        parse_config()
+
+
+@pytest.mark.parametrize(
+    ("recipe", "settings"),
+    [
+        ("sglang_qwen3_8b", ["lr_wsd_decay_ratio=1.1", "lr_wsd_decay_style=bad"]),
+        ("sglang_qwen3_8b", ["lr_decay_style=WSD", "wsd_decay_ratio=1.1", "wsd_decay_style=bad"]),
+        (
+            "sglang_qwen3_8b_dflash",
+            [
+                "lr_decay_style=WSD",
+                "lr_wsd_decay_ratio=1.1",
+                "lr_wsd_decay_style=bad",
+                "wsd_decay_ratio=1",
+                "wsd_decay_style=minus_sqrt",
+            ],
+        ),
+    ],
+)
+def test_preflight_ignores_unused_wsd_settings(monkeypatch, recipe, settings):
+    monkeypatch.chdir(ROOT)
+    resolve_and_validate_config(
+        config_path=f"configs/{recipe}.yaml",
+        cli_args=[f"training.{setting}" for setting in settings],
+    )
+
+
 def test_validate_only_reports_sources_and_avoids_snapshot_and_ray(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(ROOT)
     out_dir = tmp_path / "preflight_out"

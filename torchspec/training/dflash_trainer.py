@@ -30,6 +30,7 @@ from torchspec.models.dflash import DFlashModel
 from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 from torchspec.training import checkpoint
 from torchspec.training.fsdp import apply_fsdp2, fsdp2_load_full_state_dict
+from torchspec.training.lr_scheduler import resolve_wsd_decay_params
 from torchspec.training.optimizer import BF16Optimizer
 from torchspec.training.trainer import Trainer
 from torchspec.utils.distributed import get_gloo_group
@@ -186,6 +187,9 @@ class DFlashTrainer(Trainer):
         total_steps = self.args.lr_total_steps
         decay_style = getattr(self.args, "lr_decay_style", "cosine")
         warmup_ratio = getattr(self.args, "warmup_ratio", 0.1)
+        wsd_decay_steps, wsd_decay_style = resolve_wsd_decay_params(
+            self.args, total_steps, prefer_dflash_keys=True
+        )
 
         self.optimizer = BF16Optimizer(
             self.draft_model,
@@ -194,24 +198,11 @@ class DFlashTrainer(Trainer):
             max_grad_norm=self.args.max_grad_norm,
             warmup_ratio=warmup_ratio,
             total_steps=total_steps,
-            decay_style=decay_style if decay_style != "WSD" else "cosine",
+            decay_style=decay_style,
             min_lr=getattr(self.args, "min_lr", 0.0),
+            wsd_decay_steps=wsd_decay_steps,
+            wsd_decay_style=wsd_decay_style,
         )
-
-        if decay_style == "WSD" and total_steps:
-            from torchspec.training.lr_scheduler import LRSchedulerWithWarmup
-
-            wsd_ratio = getattr(self.args, "wsd_decay_ratio", 0.2)
-            self.optimizer.scheduler = LRSchedulerWithWarmup(
-                self.optimizer.optimizer,
-                max_lr=self.args.learning_rate,
-                total_steps=total_steps,
-                warmup_steps=int(warmup_ratio * total_steps),
-                decay_style="WSD",
-                min_lr=getattr(self.args, "min_lr", 0.0),
-                wsd_decay_steps=int(wsd_ratio * total_steps),
-                wsd_decay_style=getattr(self.args, "wsd_decay_style", "cosine"),
-            )
 
         self.lr_scheduler = self.optimizer.lr_scheduler
 
