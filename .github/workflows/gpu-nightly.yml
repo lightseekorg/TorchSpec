@@ -39,7 +39,9 @@ jobs:
 
           mapfile -t changed_files < <(
             git log --since="24 hours ago" --name-only --pretty=format: -- \
-              torchspec configs tools tests docker pyproject.toml uv.lock \
+              torchspec configs tools tests docker patches bindings \
+              pyproject.toml setup.py uv.lock \
+              .github/workflows/docker-nightly.yml \
               .github/workflows/gpu-integration.yml \
               .github/workflows/gpu-nightly.yml \
               | sed "/^[[:space:]]*$/d" | sort -u

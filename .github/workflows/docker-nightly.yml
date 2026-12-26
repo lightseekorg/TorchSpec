@@ -58,7 +58,8 @@ jobs:
             elif [[ -z "${digest}" || "${digest}" != "${alias_digest}" ]]; then
               reason="nightly-vllm and nightly-vllm-pp differ after a failed push, so building."
             elif git diff --quiet "${published}" "${GITHUB_SHA}" -- \
-              . ':(exclude)docs' ':(exclude)tests' ':(exclude).github' ':(exclude)skills'; then
+              . ':(exclude)docs' ':(exclude)tests' ':(exclude).github' ':(exclude)skills' \
+              && git diff --quiet "${published}" "${GITHUB_SHA}" -- .github/workflows/docker-nightly.yml; then
               should_build=false
               reason="No relevant change since ${published}; build skipped."
             else
@@ -210,7 +211,7 @@ jobs:
           {
             echo "### Published TorchSpec image"
             echo
-            echo "- Immutable: \`${IMAGE}:${IMMUTABLE_TAG}\`"
+            echo "- This build: \`${IMAGE}:${IMMUTABLE_TAG}\`"
             echo "- Moving: \`${IMAGE}:${MOVING_TAG}\`"
             echo "- Moving (former name): \`${IMAGE}:${ALIAS_TAG}\`"
             echo "- Digest: \`${digest}\`"
