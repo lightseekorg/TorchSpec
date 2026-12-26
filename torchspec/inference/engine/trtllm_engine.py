@@ -47,10 +47,12 @@ from typing import Any
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
+from transformers import AutoConfig
 
 from torchspec.inference.engine.base import InferenceEngine
 from torchspec.ray.ray_actor import RayActor
 from torchspec.transfer.mooncake.eagle_store import HIDDEN_STATES_STORAGE_DTYPE
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.logging import logger, setup_file_logging
 from torchspec.utils.misc import get_default_eagle3_aux_layer_ids
 
@@ -219,8 +221,6 @@ class TrtllmEngine(InferenceEngine, RayActor):
         mooncake_config.local_hostname = local_ip
         mooncake_config.export_env()
 
-        from torchspec.transfer.mooncake.utils import check_mooncake_master_available
-
         check_mooncake_master_available(
             mooncake_config.master_server_address,
             mooncake_config.metadata_server,
@@ -234,7 +234,6 @@ class TrtllmEngine(InferenceEngine, RayActor):
         sglang).  The final post-norm state is requested separately via the
         ``-1`` entry added in ``_init_engine``.
         """
-        from transformers import AutoConfig
 
         cfg = AutoConfig.from_pretrained(
             self.args.target_model_path,
@@ -258,8 +257,11 @@ class TrtllmEngine(InferenceEngine, RayActor):
         # Imported here (not at module scope) so that importing this module
         # without a CUDA driver -- e.g. on an HF/vLLM/SGLang-only host -- does
         # not trigger tensorrt_llm's libcuda load and break the engine package.
-        from tensorrt_llm import LLM
-        from tensorrt_llm.llmapi import KvCacheConfig, SaveHiddenStatesDecodingConfig
+        from tensorrt_llm import LLM  # noqa: PLC0415
+        from tensorrt_llm.llmapi import (  # noqa: PLC0415
+            KvCacheConfig,
+            SaveHiddenStatesDecodingConfig,
+        )
 
         # eagle3_layers_to_capture: aux layers + the final post-norm state (-1).
         # The resource manager orders -1 last in the capture buffer, which is the
@@ -400,7 +402,7 @@ class TrtllmEngine(InferenceEngine, RayActor):
 
         # Prefill-only: SaveHiddenStates forces max_new_tokens=1 internally, but
         # we set it here too to avoid allocating decode resources.
-        from tensorrt_llm import SamplingParams
+        from tensorrt_llm import SamplingParams  # noqa: PLC0415
 
         sampling_params = SamplingParams(max_tokens=1)
 
@@ -456,8 +458,6 @@ class TrtllmEngine(InferenceEngine, RayActor):
         }
 
     def _get_hidden_size_from_engine(self) -> int:
-        from transformers import AutoConfig
-
         config = AutoConfig.from_pretrained(
             self.args.target_model_path,
             trust_remote_code=getattr(self.args, "trust_remote_code", True),

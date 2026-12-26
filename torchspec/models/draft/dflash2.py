@@ -36,6 +36,7 @@ from torchspec.models.draft.dflash import (
     DFlashDraftModel,
     build_target_layer_ids,
 )
+from torchspec.models.draft.dspark import K3DSparkMLAAttention
 
 _SERVING_KEY_REMAP = (
     ("context_proj.", "fc."),
@@ -475,8 +476,6 @@ class CandidateSelector(nn.Module):
 class DFlash2DecoderLayer(DFlashDecoderLayer):
     def __init__(self, config: DFlash2Config):
         if config.attention_mode == "mla":
-            from torchspec.models.draft.dspark import K3DSparkMLAAttention
-
             self.attention_class = K3DSparkMLAAttention
         super().__init__(config)
         conv_args = {

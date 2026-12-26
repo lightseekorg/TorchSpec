@@ -44,6 +44,7 @@ import torch
 import torch.nn.functional as F
 
 from torchspec.models.dflash import DFlashModel, block_accept_counts
+from torchspec.models.ops.loss import validate_dspark_loss_weights
 
 
 class DSparkModel(DFlashModel):
@@ -73,7 +74,6 @@ class DSparkModel(DFlashModel):
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
         # Keep this import local to avoid a cycle through the training config.
-        from torchspec.config.preflight import validate_dspark_loss_weights
 
         validate_dspark_loss_weights(
             self.ce_loss_alpha,

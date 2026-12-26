@@ -148,7 +148,8 @@ class _MemrayMemoryProfiler(_BaseMemoryProfiler):
 
     def start(self):
         logger.info("Memray tracker started.")
-        import memray
+        # Optional package.
+        import memray  # noqa: PLC0415
 
         self._tracker = memray.Tracker(
             file_name=self._path_dump,

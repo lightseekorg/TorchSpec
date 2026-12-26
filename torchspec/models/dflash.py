@@ -34,6 +34,7 @@ import torch.nn.functional as F
 
 from torchspec.models.ops.anchors import sample_anchor_positions
 from torchspec.models.ops.flex_attention import compile_friendly_create_block_mask
+from torchspec.models.ops.loss import validate_dflash_loss_weights
 
 _VALID_DFLASH_LOSS_OBJECTIVES = {"decay", "dpace"}
 
@@ -171,7 +172,6 @@ class DFlashModel(nn.Module):
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
         # Keep this import local to avoid a cycle through the training config.
-        from torchspec.config.preflight import validate_dflash_loss_weights
 
         validate_dflash_loss_weights(
             self.ce_loss_alpha,

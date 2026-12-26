@@ -35,18 +35,22 @@ from torchspec.utils.logging import setup_file_logging
 
 def _trainer_class_for_config(draft_model_config):
     if isinstance(draft_model_config, DFlash2Config):
-        from torchspec.training.dflash2_trainer import DFlash2Trainer
+        # Loads only the trainer in use.
+        from torchspec.training.dflash2_trainer import DFlash2Trainer  # noqa: PLC0415
 
         return DFlash2Trainer
     if isinstance(draft_model_config, DSparkConfig):
-        from torchspec.training.dspark_trainer import DSparkTrainer
+        # Loads only the trainer in use.
+        from torchspec.training.dspark_trainer import DSparkTrainer  # noqa: PLC0415
 
         return DSparkTrainer
     if isinstance(draft_model_config, DFlashConfig):
-        from torchspec.training.dflash_trainer import DFlashTrainer
+        # Loads only the trainer in use.
+        from torchspec.training.dflash_trainer import DFlashTrainer  # noqa: PLC0415
 
         return DFlashTrainer
-    from torchspec.training.eagle3_trainer import Eagle3Trainer
+    # Loads only the trainer in use.
+    from torchspec.training.eagle3_trainer import Eagle3Trainer  # noqa: PLC0415
 
     return Eagle3Trainer
 

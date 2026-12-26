@@ -27,6 +27,7 @@ from typing import Any, Optional
 from omegaconf import DictConfig, OmegaConf
 
 from torchspec.config.inference_config import InferenceConfig, _validate_inference_batch_config
+from torchspec.data.renderers.smg import effective_renderer
 from torchspec.data.utils import is_local_data_path
 from torchspec.utils.logging import logger
 
@@ -439,7 +440,6 @@ def config_to_flat_args(config: DictConfig) -> argparse.Namespace:
                 _add(f"{prefix}{key}", val, f"{section_name}.{key}")
 
     # --- Computed / alias fields ---
-    from torchspec.data.renderers.smg import effective_renderer
 
     flat["renderer"] = effective_renderer(argparse.Namespace(**flat))
     flat["world_size"] = flat["training_num_nodes"] * flat["training_num_gpus_per_node"]

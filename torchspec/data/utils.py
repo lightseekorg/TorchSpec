@@ -19,10 +19,12 @@
 # SOFTWARE.
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+import pyarrow.parquet as pq
 import torch
 from datasets import IterableDataset, load_dataset
 from huggingface_hub import hf_hub_download, list_repo_files
@@ -423,8 +425,6 @@ def estimate_row_count(data_path):
             return sum(1 for _ in f)
     if data_path.endswith(".parquet"):
         try:
-            import pyarrow.parquet as pq
-
             return pq.ParquetFile(data_path).metadata.num_rows
         except Exception:
             return None
@@ -553,7 +553,6 @@ def load_hf_dataset(data_path: str):
         # Schema inference / card-parsing failures (e.g., mixed-type columns in
         # Arrow/Parquet, malformed dataset_info YAML). Fall back to direct file
         # streaming — parquet first, then JSON/JSONL.
-        import logging
 
         log = logging.getLogger(__name__)
         log.info(f"load_dataset failed for '{data_path}' ({e}), trying direct file streaming")

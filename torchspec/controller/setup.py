@@ -23,14 +23,17 @@
 import math
 
 import ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from torchspec.config.mooncake_config import MooncakeConfig
+from torchspec.controller.inference_manager import AsyncInferenceManager
+from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
 
 
 def build_mooncake_config(args):
     """Build MooncakeConfig from flat args namespace."""
-    from torchspec.config.mooncake_config import MooncakeConfig
 
     return MooncakeConfig.from_flat_args(args)
 
@@ -50,16 +53,12 @@ def setup_async_training_with_engines(
         inference_engines: List of Ray actor engine handles for distributed generation.
         controller: Optional pre-created AsyncTrainingController. If None, a new one is created.
     """
-    from torchspec.controller.inference_manager import AsyncInferenceManager
-    from torchspec.controller.training_controller import AsyncTrainingController
 
     dp_size = (
         getattr(args, "dp_size", None) or args.training_num_nodes * args.training_num_gpus_per_node
     )
 
     if controller is None:
-        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-
         driver_node_id = ray.get_runtime_context().get_node_id()
         controller = AsyncTrainingController.options(
             runtime_env={"env_vars": get_torchspec_env_vars()},

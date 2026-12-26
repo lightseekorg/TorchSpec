@@ -49,6 +49,7 @@ Batch Size Design:
 """
 
 import copy
+import random
 import threading
 import time
 from collections import deque
@@ -58,6 +59,8 @@ from typing import Any
 import ray
 from ray.util.queue import Queue
 
+from torchspec.data.dataset import load_conversation_dataset
+from torchspec.data.preprocessing import generate_vocab_mapping
 from torchspec.data.utils import length_grouped_order
 from torchspec.offline.dataset import OfflineDataset, input_digest
 from torchspec.training.data_fetcher import TrainSample
@@ -234,8 +237,6 @@ class AsyncTrainingController:
         if not data_path:
             return []
 
-        from torchspec.data.dataset import load_conversation_dataset
-
         dataset_args = args
         if split == "eval":
             dataset_args = copy.copy(args)
@@ -270,8 +271,6 @@ class AsyncTrainingController:
         """
         data = list(self._stored_dataset)
         if self._shuffle_dataset:
-            import random
-
             rng = random.Random(self._dataset_seed + self._dataset_epoch)
             rng.shuffle(data)
 
@@ -383,7 +382,6 @@ class AsyncTrainingController:
         Requires the dataset to have been loaded with defer_tokenization=False,
         since vocab mapping needs input_ids.
         """
-        from torchspec.data.preprocessing import generate_vocab_mapping
 
         assert self._stored_dataset is not None, "No stored dataset for vocab mapping"
         assert "input_ids" in self._stored_dataset[0], (

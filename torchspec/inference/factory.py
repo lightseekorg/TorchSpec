@@ -109,7 +109,10 @@ def _prepare_offline_replay_engines(
     args, mooncake_config, engine_group: int = 0
 ) -> tuple[list, list]:
     """Create CPU replay actors; they do not consume inference placement GPUs."""
-    from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
+    # Loads that engine's packages.
+    from torchspec.inference.engine.offline_replay_engine import (  # noqa: PLC0415
+        OfflineReplayEngine,
+    )
 
     num_engines = getattr(args, "offline_num_engines", 1)
     if num_engines <= 0:
@@ -170,7 +173,8 @@ def _prepare_hf_engines(args, pg, mooncake_config=None, engine_group: int = 0) -
 
     logger.info(f"Initializing {num_engines} HF engines ({num_gpus_per_engine} GPU(s) each)")
 
-    from torchspec.inference.engine.hf_engine import HFEngine
+    # Loads that engine's packages.
+    from torchspec.inference.engine.hf_engine import HFEngine  # noqa: PLC0415
 
     HFRayActor = ray.remote(HFEngine)
     return _create_and_init_actors(
@@ -228,7 +232,8 @@ def _prepare_sgl_engines(
         f"({gpus_per_engine} GPU(s) each, nnodes={nnodes}, replicas={num_replicas})"
     )
 
-    from torchspec.inference.engine.sgl_engine import SglEngine
+    # Loads that engine's packages.
+    from torchspec.inference.engine.sgl_engine import SglEngine  # noqa: PLC0415
 
     pg_obj, reordered_bundle_indices, reordered_gpu_ids = pg
 
@@ -371,7 +376,8 @@ def _prepare_vllm_engines(
         f"({gpus_per_engine} GPU(s) each, nnodes={nnodes}, replicas={num_replicas})"
     )
 
-    from torchspec.inference.engine.vllm_engine import VllmEngine
+    # Loads that engine's packages.
+    from torchspec.inference.engine.vllm_engine import VllmEngine  # noqa: PLC0415
 
     pg_obj, reordered_bundle_indices, reordered_gpu_ids = pg
 
@@ -500,7 +506,8 @@ def _prepare_trtllm_engines(
         f"({gpus_per_engine} GPU(s) each, tp_size={gpus_per_engine})"
     )
 
-    from torchspec.inference.engine.trtllm_engine import TrtllmEngine
+    # Loads that engine's packages.
+    from torchspec.inference.engine.trtllm_engine import TrtllmEngine  # noqa: PLC0415
 
     pg_obj, reordered_bundle_indices, reordered_gpu_ids = pg
 
@@ -569,7 +576,8 @@ def _prepare_tokenspeed_engines(
     if num_engines <= 0:
         raise ValueError("TokenSpeed requires at least one inference engine")
 
-    from torchspec.inference.engine.tokenspeed_engine import TokenSpeedEngine
+    # Loads that engine's packages.
+    from torchspec.inference.engine.tokenspeed_engine import TokenSpeedEngine  # noqa: PLC0415
 
     pg_obj, reordered_bundle_indices, reordered_gpu_ids = pg
     TokenSpeedRayActor = ray.remote(TokenSpeedEngine)

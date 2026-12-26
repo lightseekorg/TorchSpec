@@ -34,7 +34,10 @@ from collections import namedtuple
 from contextlib import contextmanager
 from typing import Any, Generator
 
+import ray
+import torch
 from omegaconf import OmegaConf
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from torchspec.config.preflight import (
     resolve_and_validate_config,
@@ -44,12 +47,24 @@ from torchspec.config.preflight import (
     validate_checkpoint_config,
     validate_usp_args,
 )
+from torchspec.controller import (
+    AsyncTrainingController,
+    auto_calculate_training_steps,
+    build_mooncake_config,
+    run_training_loop,
+    setup_async_training_with_engines,
+)
+from torchspec.inference.factory import prepare_inference_engines
 from torchspec.offline.dataset import (
     OfflineDataset,
     check_training_capture,
     configure_offline_args,
 )
-from torchspec.utils.logging import logger
+from torchspec.ray.placement_group import allocate_train_group, create_placement_groups
+from torchspec.training.trainer_actor import TrainerActor
+from torchspec.transfer.mooncake.utils import launch_mooncake_master
+from torchspec.utils.env import get_torchspec_env_vars
+from torchspec.utils.logging import init_tracking, logger
 
 _Phase = namedtuple("_Phase", ["name", "duration", "is_async", "blocked"])
 
@@ -75,7 +90,6 @@ class _InitTimer:
 
     def wait(self, name: str, refs) -> Any:
         """Wrap ray.get for async phases. Returns the result."""
-        import ray
 
         if name not in self._pending:
             raise ValueError(f"No async phase '{name}' was started via begin_async()")
@@ -200,26 +214,6 @@ def train_async_no_generation(args):
     with speculative decoding. Uses distributed Ray actors with placement groups.
     Engines store tensors in mooncake and return keys to AsyncInferenceManager.
     """
-    import ray
-    import torch
-    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-
-    from torchspec.controller import (
-        AsyncTrainingController,
-        auto_calculate_training_steps,
-        build_mooncake_config,
-        run_training_loop,
-        setup_async_training_with_engines,
-    )
-    from torchspec.inference.factory import prepare_inference_engines
-    from torchspec.ray.placement_group import (
-        allocate_train_group,
-        create_placement_groups,
-    )
-    from torchspec.training.trainer_actor import TrainerActor
-    from torchspec.transfer.mooncake.utils import launch_mooncake_master
-    from torchspec.utils.env import get_torchspec_env_vars
-    from torchspec.utils.logging import init_tracking
 
     if (
         getattr(args, "train_with_decode", False)

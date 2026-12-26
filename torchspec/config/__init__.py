@@ -18,20 +18,25 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from torchspec.config.preflight import (
-    CheckpointPlan,
-    PreflightEntry,
-    PreflightReport,
-    resolve_and_validate_config,
-)
+from importlib import import_module
+from typing import Any
+
 from torchspec.config.train_config import Config, config_to_flat_args, load_config
 
-__all__ = [
+# Loaded on first use. preflight loads the draft models, which patch CUTLASS, and the inference
+# engines import this package.
+_PREFLIGHT_EXPORTS = (
     "CheckpointPlan",
-    "Config",
     "PreflightEntry",
     "PreflightReport",
-    "config_to_flat_args",
-    "load_config",
     "resolve_and_validate_config",
-]
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _PREFLIGHT_EXPORTS:
+        return getattr(import_module("torchspec.config.preflight"), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["Config", "config_to_flat_args", "load_config", *_PREFLIGHT_EXPORTS]

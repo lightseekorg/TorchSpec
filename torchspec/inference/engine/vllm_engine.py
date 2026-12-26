@@ -40,9 +40,11 @@ from typing import Any
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
+from transformers import AutoConfig
 
 from torchspec.inference.engine.base import InferenceEngine
 from torchspec.ray.ray_actor import RayActor
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.logging import logger, setup_file_logging
 from torchspec.utils.misc import get_default_eagle3_aux_layer_ids
 
@@ -115,7 +117,8 @@ class VllmEngine(InferenceEngine, RayActor):
         which that stage does not hold. vLLM also rejects this, but only after
         loading the weights and only when the AttnRes stream is enabled.
         """
-        from vllm.distributed.utils import get_pp_indices
+        # Optional package.
+        from vllm.distributed.utils import get_pp_indices  # noqa: PLC0415
 
         # Capture id N is the output of 0-based layer N - 1.
         stage_ends = [get_pp_indices(num_layers, rank, pp_size)[1] for rank in range(pp_size - 1)]
@@ -160,10 +163,6 @@ class VllmEngine(InferenceEngine, RayActor):
             # initialize their own Mooncake stores via MooncakeConfig.from_env().
             mooncake_config.export_env()
 
-            from torchspec.transfer.mooncake.utils import (
-                check_mooncake_master_available,
-            )
-
             check_mooncake_master_available(
                 mooncake_config.master_server_address,
                 mooncake_config.metadata_server,
@@ -183,9 +182,7 @@ class VllmEngine(InferenceEngine, RayActor):
                     f"Using default aux hidden state layer ids: {self.aux_hidden_state_layer_ids}"
                 )
 
-        from transformers import AutoConfig as _AC
-
-        _outer_cfg = _AC.from_pretrained(
+        _outer_cfg = AutoConfig.from_pretrained(
             self.args.target_model_path,
             trust_remote_code=getattr(self.args, "trust_remote_code", True),
         )
@@ -379,7 +376,8 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"(node_rank={self.node_rank}) with layers={self.aux_hidden_state_layer_ids}"
             )
         else:
-            from vllm import LLM
+            # Optional package.
+            from vllm import LLM  # noqa: PLC0415
 
             self._engine = LLM(**engine_kwargs)
             logger.info(
@@ -417,11 +415,12 @@ class VllmEngine(InferenceEngine, RayActor):
         second EngineCore on each follower and makes it issue control-plane
         collective RPCs without the leader message queue.
         """
-        from vllm import EngineArgs
-        from vllm.config import CompilationConfig
-        from vllm.config.kv_transfer import KVTransferConfig
-        from vllm.usage.usage_lib import UsageContext
-        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+        # Optional package.
+        from vllm import EngineArgs  # noqa: PLC0415
+        from vllm.config import CompilationConfig  # noqa: PLC0415
+        from vllm.config.kv_transfer import KVTransferConfig  # noqa: PLC0415
+        from vllm.usage.usage_lib import UsageContext  # noqa: PLC0415
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor  # noqa: PLC0415
 
         headless_kwargs = dict(engine_kwargs)
 
@@ -465,8 +464,6 @@ class VllmEngine(InferenceEngine, RayActor):
         max_len = engine_kwargs.get("max_model_len")
         if max_len is None:
             return base
-
-        from transformers import AutoConfig
 
         hf_cfg = AutoConfig.from_pretrained(
             self.args.target_model_path,
@@ -547,7 +544,8 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"data_id length {len(data_id)} does not match batch size {batch_size}"
             )
 
-        from vllm import SamplingParams
+        # Optional package.
+        from vllm import SamplingParams  # noqa: PLC0415
 
         sampling_params = SamplingParams(max_tokens=1, temperature=0)
 
@@ -646,7 +644,8 @@ class VllmEngine(InferenceEngine, RayActor):
         mm_data: dict = {}
         images = mm_input.get("images")
         if images:
-            from vllm.multimodal.utils import fetch_image
+            # Optional package.
+            from vllm.multimodal.utils import fetch_image  # noqa: PLC0415
 
             loaded = VllmEngine._resolve_media(images, fetch_image)
             if loaded:
@@ -654,7 +653,8 @@ class VllmEngine(InferenceEngine, RayActor):
         videos = mm_input.get("videos")
         if videos:
             try:
-                from vllm.multimodal.utils import fetch_video
+                # Optional package.
+                from vllm.multimodal.utils import fetch_video  # noqa: PLC0415
 
                 loaded = VllmEngine._resolve_media(videos, fetch_video)
             except ImportError:
@@ -761,8 +761,6 @@ class VllmEngine(InferenceEngine, RayActor):
         }
 
     def _get_hidden_size_from_engine(self) -> int:
-        from transformers import AutoConfig
-
         config = AutoConfig.from_pretrained(
             self.args.target_model_path,
             trust_remote_code=getattr(self.args, "trust_remote_code", True),

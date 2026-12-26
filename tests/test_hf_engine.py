@@ -169,7 +169,7 @@ class TestHFEngineSetup:
         mock_engine_class.from_pretrained.return_value = mock_inference_engine
 
         with patch(
-            "torchspec.inference.engine.hf_runner.HFRunner",
+            "torchspec.inference.engine.hf_engine.HFRunner",
             mock_engine_class,
         ):
             engine.init(mooncake_config=None)
@@ -193,11 +193,11 @@ class TestHFEngineSetup:
         mooncake_config = MooncakeConfig(master_server_address="localhost:50051")
 
         with patch(
-            "torchspec.inference.engine.hf_runner.HFRunner",
+            "torchspec.inference.engine.hf_engine.HFRunner",
             mock_engine_class,
         ):
             with patch(
-                "torchspec.transfer.mooncake.utils.check_mooncake_master_available",
+                "torchspec.inference.engine.hf_engine.check_mooncake_master_available",
             ):
                 engine.init(mooncake_config=mooncake_config)
 
@@ -218,7 +218,7 @@ class TestHFEngineSetup:
         mock_engine_class.from_pretrained.return_value = MagicMock()
 
         with patch(
-            "torchspec.inference.engine.hf_runner.HFRunner",
+            "torchspec.inference.engine.hf_engine.HFRunner",
             mock_engine_class,
         ):
             with patch("torch.cuda.set_device") as mock_set_device:

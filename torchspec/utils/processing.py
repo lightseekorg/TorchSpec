@@ -18,15 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from transformers import AutoTokenizer
-
+from torchspec.data.renderers import RENDERER_REGISTRY
+from torchspec.data.renderers.smg import effective_renderer
+from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.models.ops.loss_mask import AssistantHeader
 from torchspec.utils.logging import logger
-
-
-def load_tokenizer(name_or_path: str, **kwargs):
-    kwargs.setdefault("use_fast", True)
-    return AutoTokenizer.from_pretrained(name_or_path, **kwargs)
+from torchspec.utils.misc import load_tokenizer
 
 
 def get_assistant_token_ids(
@@ -40,9 +37,6 @@ def get_assistant_token_ids(
         merge issues. Pass this to ``compute_assistant_loss_mask`` so it skips
         the formatting newline after the role name.
     """
-    from torchspec.data.renderers import RENDERER_REGISTRY
-    from torchspec.data.renderers.smg import effective_renderer
-    from torchspec.data.template import TEMPLATE_REGISTRY
 
     renderer_name = effective_renderer(args)
     if renderer_name in ("smg", "smg-kimi-k3"):

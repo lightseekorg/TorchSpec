@@ -511,7 +511,7 @@ def test_controller_common_loader_handles_online_train_and_eval(tmp_path):
     train_rows = [{"data_id": "train-1"}]
     eval_rows = [{"data_id": f"eval-{i}"} for i in range(3)]
     with patch(
-        "torchspec.data.dataset.load_conversation_dataset",
+        "torchspec.controller.training_controller.load_conversation_dataset",
         side_effect=[train_rows, eval_rows],
     ) as load_conversation_dataset:
         assert controller.load_dataset(args) == 1

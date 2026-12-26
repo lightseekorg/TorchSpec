@@ -189,7 +189,7 @@ class TestLaunchMooncakeMaster:
             ),
             mock.patch("atexit.register"),
             mock.patch(
-                "torchspec.ray.ray_actor.node_affinity_for_ip",
+                "torchspec.transfer.mooncake.utils.node_affinity_for_ip",
                 return_value=None,
             ),
         ):
@@ -229,7 +229,7 @@ class TestLaunchMooncakeMaster:
             ),
             mock.patch("atexit.register"),
             mock.patch(
-                "torchspec.ray.ray_actor.node_affinity_for_ip",
+                "torchspec.transfer.mooncake.utils.node_affinity_for_ip",
                 return_value=None,
             ),
         ):
@@ -249,7 +249,7 @@ class TestLaunchMooncakeMaster:
             ),
             mock.patch("os.path.exists", return_value=False),
             mock.patch(
-                "torchspec.ray.ray_actor.node_affinity_for_ip",
+                "torchspec.transfer.mooncake.utils.node_affinity_for_ip",
                 return_value=None,
             ),
         ):
@@ -276,7 +276,7 @@ class TestLaunchMooncakeMaster:
             mock.patch("ray.remote", return_value=mock_decorator),
             mock.patch("ray.get", side_effect=RuntimeError("start failed")),
             mock.patch(
-                "torchspec.ray.ray_actor.node_affinity_for_ip",
+                "torchspec.transfer.mooncake.utils.node_affinity_for_ip",
                 return_value=None,
             ),
         ):

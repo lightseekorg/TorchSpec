@@ -31,7 +31,6 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from transformers.activations import ACT2FN
 from transformers.models.llama.configuration_llama import LlamaConfig
 
-from torchspec.config.utils import _normalize_rope_scaling, resolve_rope_theta
 from torchspec.models.draft.base import Eagle3DraftModel, build_lm_head, draft_sliding_window
 from torchspec.models.draft.eagle4_moe import Eagle4MoE
 from torchspec.models.ops.flex_attention import (
@@ -39,6 +38,7 @@ from torchspec.models.ops.flex_attention import (
     eagle3_block_mask,
     generate_eagle3_mask,
 )
+from torchspec.models.ops.rope import _normalize_rope_scaling, resolve_rope_theta
 from torchspec.utils.distributed import get_sp_ring_group, get_sp_ulysses_group
 from torchspec.utils.logging import logger, print_with_rank
 
@@ -77,19 +77,23 @@ except ImportError as _e:
 
 def _import_standard_flash_attn():
     try:
-        import flash_attn as mod
-        from flash_attn import flash_attn_varlen_func as varlen_func
-        from flash_attn.bert_padding import pad_input, unpad_input
-        from flash_attn.flash_attn_interface import (
+        # Optional package.
+        import flash_attn as mod  # noqa: PLC0415
+        from flash_attn import flash_attn_varlen_func as varlen_func  # noqa: PLC0415
+        from flash_attn.bert_padding import (  # noqa: PLC0415
+            pad_input,
+            unpad_input,
+        )
+        from flash_attn.flash_attn_interface import (  # noqa: PLC0415
             _flash_attn_backward as backward,
         )
-        from flash_attn.flash_attn_interface import (
+        from flash_attn.flash_attn_interface import (  # noqa: PLC0415
             _flash_attn_forward as forward,
         )
-        from flash_attn.flash_attn_interface import (
+        from flash_attn.flash_attn_interface import (  # noqa: PLC0415
             _flash_attn_varlen_backward as varlen_backward,
         )
-        from flash_attn.flash_attn_interface import (
+        from flash_attn.flash_attn_interface import (  # noqa: PLC0415
             _flash_attn_varlen_forward as varlen_forward,
         )
     except ImportError as exc:
@@ -163,11 +167,11 @@ try:
                 export TORCHSPEC_FLASH_ATTN_OPT_LEVEL=1
                 export TORCHSPEC_FLASH_ATTN_PTXAS_OPT=1
         """
-        import os
 
         # ── Patch 1: disk cache ───────────────────────────────────────────────
         try:
-            from cutlass.base_dsl.dsl import BaseDSL
+            # Optional package.
+            from cutlass.base_dsl.dsl import BaseDSL  # noqa: PLC0415
         except ImportError:
             return
         if not getattr(BaseDSL, "_disk_cache_enabled", False):
@@ -199,7 +203,8 @@ try:
             BaseDSL.compile_and_cache = _compile_and_cache_with_disk
             BaseDSL._disk_cache_enabled = True
 
-            from cutlass.base_dsl.cache_helpers import default_generated_ir_path
+            # Optional package.
+            from cutlass.base_dsl.cache_helpers import default_generated_ir_path  # noqa: PLC0415
 
             cache_dir = os.environ.get("CUTE_DSL_CACHE_DIR", default_generated_ir_path)
             logger.debug(
@@ -211,7 +216,8 @@ try:
         # ── Patch 2: opt-level injection ──────────────────────────────────────
         # cute.compile is a CompileCallable instance; _compile is the instance method.
         try:
-            from cutlass.base_dsl.compiler import CompileCallable
+            # Optional package.
+            from cutlass.base_dsl.compiler import CompileCallable  # noqa: PLC0415
         except ImportError:
             return
         if getattr(CompileCallable, "_opt_level_patched", False):
@@ -2080,7 +2086,8 @@ def _update_ring_out_and_lse(
 class _USPRingFlashCachedMergeFunc(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, cache_k, cache_v, ring_group: dist.ProcessGroup, softmax_scale: float):
-        from yunchang.ring.ring_flash_attn import ring_flash_attn_forward
+        # Optional package.
+        from yunchang.ring.ring_flash_attn import ring_flash_attn_forward  # noqa: PLC0415
 
         bsz, q_len, num_heads, head_dim, num_blocks, num_kv_heads, num_groups = (
             _USPFlashCachedMergeFunc._merge_dims(q, cache_k)
@@ -2118,7 +2125,8 @@ class _USPRingFlashCachedMergeFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        from yunchang.ring.ring_flash_attn import ring_flash_attn_backward
+        # Optional package.
+        from yunchang.ring.ring_flash_attn import ring_flash_attn_backward  # noqa: PLC0415
 
         q, cache_k, cache_v, out, merged_lse = ctx.saved_tensors
         bsz, q_len, num_heads, head_dim, num_blocks, num_kv_heads, num_groups = (
@@ -2182,7 +2190,8 @@ class LlamaUSPFlashAttention(LlamaAttention):
                 "LlamaUSPFlashAttention requires torch.distributed to be initialized first."
             )
         try:
-            from yunchang.comm import SeqAllToAll4D
+            # Optional package.
+            from yunchang.comm import SeqAllToAll4D  # noqa: PLC0415
         except ImportError as exc:
             raise RuntimeError(
                 "USP requires yunchang; please install it to use USP attention."
