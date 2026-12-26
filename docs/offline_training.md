@@ -45,6 +45,59 @@ python -m torchspec.train_entry \
 This uses one GPU for training and does not start an inference engine. The
 saved dataset can be reused for as many training runs as needed.
 
+## Choose a storage backend
+
+`torchspec.offline.generate` writes one of two formats. Training detects which one
+a dataset uses, so its config does not need this setting.
+
+| `inference.offline.storage_backend` | Files | Use it for |
+|---|---|---|
+| `pt` (default) | One `.pt` file per sample | Small captures that are cheap to repeat |
+| `segment` | Files of about 1 GiB that each hold many samples | Captures that are large or slow to repeat |
+
+```bash
+python -m torchspec.offline.generate \
+  --config configs/sglang_qwen3_8b_dflash.yaml \
+  --output outputs/qwen3-8b-dflash-offline-segment \
+  inference.offline.storage_backend=segment \
+  inference.inference_num_gpus=1 \
+  inference.inference_num_gpus_per_node=1
+```
+
+With `segment`:
+
+- **Loading skips a copy.** Each sample is read from its file straight into the buffer
+  Mooncake sends from. With `pt`, it is mapped into memory and then copied there.
+- **An interrupted capture stays usable.** Samples are committed in batches of up
+  to 16 samples or about 1 GiB. After a crash, the dataset holds every batch
+  committed before it.
+- **Resuming skips saved samples.** Run the same command again and only the missing
+  samples go through the target model. With `pt`, a resumed capture runs inference
+  for every sample and skips only the write.
+
+The format is chosen when the output directory is created. To switch an existing
+directory, capture again with `--overwrite` or to a new path. Resuming does not check
+that the model or dataset is the same as before, so keep the config unchanged.
+
+Do not start two captures on the same directory. With `segment`, a file lock refuses the
+second one. Some network mounts have no locks, or apply them only within one node, such
+as Lustre with `localflock` or NFS with `nolock`. A second writer there is usually caught
+when it saves, but two saves at the same moment can still lose samples. `pt` has no such
+protection.
+
+### Optional checksums
+
+Tensor data is not checked by default, because hashing every byte slows down both
+capture and training. A changed byte in a hidden state then goes unnoticed. Lost or
+truncated files and damaged sample descriptions are always detected, and training
+stops with the sample's id and file.
+
+To check tensor data as well, set `inference.offline.checksum=true` for the capture,
+which stores a CRC32 for each sample. Set it again for training to verify every sample
+on each load. A dataset captured without checksums cannot be verified later, but one
+captured with them can still be trained without verifying. CRC32 detects accidental
+damage, not deliberate changes.
+
 ## Use your own data
 
 Override the dataset path while materializing:

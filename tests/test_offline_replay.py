@@ -1,7 +1,9 @@
 """Tests for the offline dataset, saver, and replay contract."""
 
+import ctypes
 from argparse import Namespace
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -41,9 +43,11 @@ def _tensors(seq_len=4):
     }
 
 
-def _write_dataset(tmp_path):
+def _write_dataset(tmp_path, storage="pt"):
     args = _args(tmp_path)
-    writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+    writer = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
+    )
     writer.append(
         "train",
         data_id="train-1",
@@ -57,6 +61,7 @@ def _write_dataset(tmp_path):
         tensors=_tensors(3),
         packed_loss_mask="1,2",
     )
+    writer.flush()
     return args, writer
 
 
@@ -124,6 +129,7 @@ def test_offline_dataset_rejects_cross_split_ids_and_missing_tensors(tmp_path):
 class _FakeMooncakeStore:
     def __init__(self):
         self.put_calls = []
+        self.direct_keys = []
         self.flush_count = 0
 
     @staticmethod
@@ -143,6 +149,11 @@ class _FakeMooncakeStore:
         self.put_calls.append(kwargs)
         return self._meta(kwargs)
 
+    def put_from_reader(self, key, nbytes, read):
+        sample = read(torch.empty(nbytes, dtype=torch.uint8))
+        self.direct_keys.append(key)
+        return sample, self.put(key=key, **{name: sample.get(name) for name in _tensors()})
+
     def flush(self):
         self.flush_count += 1
 
@@ -157,11 +168,14 @@ def _make_replay_engine(tmp_path, args):
     rows = dataset.rows("train") + dataset.rows("eval")
     engine._rows_by_id = {row["data_id"]: row for row in rows}
     engine._mooncake_store = _FakeMooncakeStore()
+    engine._mooncake_config = SimpleNamespace(host_buffer_size=1 << 20)
     return engine
 
 
-def test_replay_engine_returns_live_engine_contract(tmp_path):
-    args, _writer = _write_dataset(tmp_path)
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_replay_engine_returns_live_engine_contract(tmp_path, storage):
+    args, writer = _write_dataset(tmp_path, storage)
+    writer.close()
     engine = _make_replay_engine(tmp_path, args)
 
     outputs = engine.generate(data_id=["train-1"])
@@ -209,6 +223,60 @@ def test_saving_actor_consumes_normal_train_sample(tmp_path):
     assert actor.save_from_queue("train") == 1
     assert actor.dataset.append.call_args.kwargs["data_id"] == "train-1"
     actor.store.remove_eagle3_tensors.assert_called_once()
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_saving_actor_rejects_a_dataset_replaced_since_the_driver_opened_it(tmp_path, storage):
+    from torchspec.offline import saving_actor
+
+    metadata = {}
+    for prenorm in (True, False):
+        dataset = OfflineDataset(
+            tmp_path,
+            create=True,
+            last_hidden_states_prenorm=prenorm,
+            overwrite=True,
+            storage=storage,
+        )
+        metadata[prenorm] = dataset.metadata
+        dataset.close()
+    actor_class = saving_actor.OfflineSavingActor.__ray_metadata__.modified_class
+    with (
+        patch.object(saving_actor.dataclasses, "replace"),
+        patch.object(saving_actor, "RayActor"),
+        patch.object(saving_actor, "EagleMooncakeStore"),
+    ):
+        with pytest.raises(RuntimeError, match="replaced"):
+            actor_class(tmp_path, MagicMock(), metadata[True])
+        saving_actor.EagleMooncakeStore.return_value.setup.side_effect = OSError("no store")
+        with pytest.raises(OSError, match="no store"):
+            actor_class(tmp_path, MagicMock(), metadata[False])
+        saving_actor.EagleMooncakeStore.return_value.setup.side_effect = None
+
+        # Neither failure kept the writer lock.
+        actor = actor_class(tmp_path, MagicMock(), metadata[False])
+        if storage == "segment":
+            with pytest.raises(RuntimeError, match="Another process is writing"):
+                OfflineDataset(tmp_path, create=True, storage=storage)
+        actor.close()
+
+
+def test_a_failed_capture_startup_releases_the_dataset(tmp_path):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, "segment")
+    writer.close()
+    args.offline_storage_backend = "segment"
+    args.offline_checksum = False
+    names = ("_get_draft_model_config", "_validate_and_configure_dflash")
+    with patch.multiple(generate, **{name: MagicMock() for name in names}):
+        with patch.object(
+            generate, "_ensure_ray_initialized", side_effect=RuntimeError("no cluster")
+        ):
+            with pytest.raises(RuntimeError, match="no cluster") as error:
+                generate.materialize(args, str(tmp_path))
+    assert error.tb is not None  # keeps the failed frame, and so its dataset, alive
+    OfflineDataset(tmp_path, create=True, storage="segment").close()
 
 
 class _FragmentStore:
@@ -281,15 +349,19 @@ def _make_saving_actor(dataset, store, sample):
     return actor
 
 
-def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path):
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, storage):
     from torchspec.training.data_fetcher import MooncakeDataset
 
     sample, fragments = _vllm_sample()
-    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True)
+    dataset = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage
+    )
     actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
 
     assert actor.save_from_queue("train") == 1
     assert sorted(actor.store.removed) == sorted(fragments)
+    dataset.close()
 
     record = OfflineDataset(tmp_path).load("train-1")
     assert record["metadata"] == {"source": "test"}
@@ -431,6 +503,46 @@ def test_controller_preserves_data_id_in_train_queue(tmp_path):
     assert sample.data_id == "source-id"
 
 
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, storage):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, storage)
+    writer.close()
+    args.offline_storage_backend = storage
+    args.offline_checksum = False
+    controller = MagicMock()
+    controller.load_dataset.remote.return_value = 1
+    controller.load_eval_dataset.remote.return_value = 1
+    controller.skip_saved.remote.return_value = (0, 0)
+    names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
+    names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
+    names += ("AsyncTrainingController", "create_placement_groups")
+    with patch.multiple(generate, **{name: MagicMock() for name in names}):
+        generate.ray.get = lambda value: value
+        generate.AsyncTrainingController.options.return_value.remote.return_value = controller
+        generate.create_placement_groups.side_effect = RuntimeError("inference started")
+        if storage == "pt":
+            with pytest.raises(RuntimeError, match="inference started"):
+                generate.materialize(args, str(tmp_path))
+            controller.skip_saved.remote.assert_not_called()
+        else:
+            assert generate.materialize(args, str(tmp_path)) == {"train": 1, "eval": 1}
+            controller.skip_saved.remote.assert_called_once_with(
+                {"train": {"train-1"}, "eval": {"eval-1"}}
+            )
+
+
+def test_training_rejects_missing_checksums_before_starting_ray(tmp_path):
+    from torchspec.train_entry import train_async_no_generation
+
+    _write_dataset(tmp_path, storage="segment")
+    args = _args(tmp_path, inference_engine_type="offline", offline_checksum=True)
+
+    with pytest.raises(ValueError, match="captured without checksums"):
+        train_async_no_generation(args)
+
+
 def test_factory_creates_cpu_replay_actors(tmp_path):
     args, _writer = _write_dataset(tmp_path)
     args.offline_num_engines = 2
@@ -524,6 +636,63 @@ def test_mooncake_put_accepts_cpu_replay_tensors_without_cuda_events():
     store._put_raw_tensors(["key"], [torch.ones(2)])
 
     store._async_put_manager.submit.assert_called_once_with(["key"], [123], [8], 123)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_put_from_reader_publishes_the_same_bytes_as_put(dtype):
+    from torchspec.transfer.mooncake.buffers import HostBuffer
+    from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+
+    ids = torch.arange(4)
+    hidden = torch.arange(8, dtype=dtype).reshape(1, 4, 2)
+    published = {}
+
+    def submit(keys, pointers, sizes, _owner):
+        published.update(
+            {key: ctypes.string_at(p, n) for key, p, n in zip(keys, pointers, sizes, strict=True)}
+        )
+
+    buffer = object.__new__(HostBuffer)
+    buffer.size = 256
+    buffer._tensor = torch.zeros(256, dtype=torch.uint8)
+    buffer._ptr = buffer._tensor.data_ptr()
+    store = object.__new__(EagleMooncakeStore)
+    store._ensure_initialized = lambda: None
+    store._gpu_direct_available = False
+    store._gpu_send_buffer = None
+    store._host_buffer_pool = MagicMock()
+    store._host_buffer_pool.get_buffer.return_value = buffer
+    store._async_put_manager = MagicMock()
+    store._async_put_manager.submit.side_effect = submit
+
+    def read(raw):
+        raw[8:40] = ids.view(torch.uint8)
+        raw[128 : 128 + hidden.nbytes] = hidden.reshape(-1).view(torch.uint8)
+        return {
+            "input_ids": raw[8:40].view(torch.int64),
+            "hidden_states": raw[128 : 128 + hidden.nbytes].view(dtype).reshape(1, 4, 2),
+            "metadata": {},
+        }
+
+    _, meta = store.put_from_reader("a", 200, read)
+    direct = {key.removeprefix("a_"): value for key, value in published.items()}
+    published.clear()
+    expected_meta = store.put(key="b", hidden_states=hidden, input_ids=ids, last_hidden_states=None)
+
+    assert direct == {key.removeprefix("b_"): value for key, value in published.items()}
+    assert meta == expected_meta
+
+
+def test_replay_reads_a_segment_sample_straight_into_the_staging_buffer(tmp_path):
+    args, _dataset = _write_dataset(tmp_path, storage="segment")
+    engine = _make_replay_engine(tmp_path, args)
+    engine.generate("train-1")
+    assert len(engine._mooncake_store.direct_keys) == 1
+
+    engine._mooncake_config.host_buffer_size = 16  # too small, so put() takes its normal path
+    engine.generate("train-1")
+    assert len(engine._mooncake_store.direct_keys) == 1
+    assert len(engine._mooncake_store.put_calls) == 2
 
 
 def test_mooncake_cpu_client_does_not_create_cuda_stream():

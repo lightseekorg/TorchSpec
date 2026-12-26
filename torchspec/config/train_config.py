@@ -289,6 +289,11 @@ def _validate_vocab_mapping_config(config: DictConfig) -> None:
 
 
 def _validate_offline_config(config: DictConfig) -> None:
+    storage_backend = config.inference.offline.storage_backend
+    if storage_backend not in ("pt", "segment"):
+        raise ValueError(
+            f"inference.offline.storage_backend must be 'pt' or 'segment', got {storage_backend!r}"
+        )
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:
             raise ValueError(

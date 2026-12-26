@@ -1375,7 +1375,9 @@ def validate_offline_dataset_config(
 
     from torchspec.offline.dataset import OfflineDataset, configure_offline_args
 
-    offline_dataset = OfflineDataset(args.offline_data_path)
+    offline_dataset = OfflineDataset(
+        args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
+    )
     configure_offline_args(offline_dataset, args)
     metadata_path = offline_dataset.root / "dataset.json"
     derived_sources = {

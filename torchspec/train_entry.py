@@ -228,7 +228,9 @@ def train_async_no_generation(args):
             configure_offline_args,
         )
 
-        offline_dataset = OfflineDataset(args.offline_data_path)
+        offline_dataset = OfflineDataset(
+            args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
+        )
         configure_offline_args(offline_dataset, args)
 
     # Resolve & validate draft model config and checkpoint settings before tracking or Ray actors.

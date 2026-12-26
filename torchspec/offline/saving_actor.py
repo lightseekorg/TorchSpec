@@ -20,8 +20,21 @@ from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 class OfflineSavingActor:
     """Consume the normal training queues and persist their tensors."""
 
-    def __init__(self, output_dir, mooncake_config) -> None:
+    def __init__(self, output_dir, mooncake_config, dataset_metadata) -> None:
         self.dataset = OfflineDataset(output_dir)
+        self.dataset.open_writer()
+        try:
+            # The driver released the lock for this actor, so another capture may have come between.
+            if self.dataset.metadata != dataset_metadata:
+                raise RuntimeError(f"Another process replaced the offline dataset {output_dir}")
+            self.store = self._connect(mooncake_config)
+        except BaseException:
+            self.dataset.close()
+            raise
+        self.queues = {}
+
+    @staticmethod
+    def _connect(mooncake_config) -> EagleMooncakeStore:
         config = dataclasses.replace(
             mooncake_config,
             local_hostname=RayActor.get_node_ip(),
@@ -29,9 +42,9 @@ class OfflineSavingActor:
             async_put_pool_size=0,
             enable_gpu_direct=False,
         )
-        self.store = EagleMooncakeStore(config)
-        self.store.setup(device=torch.device("cpu"))
-        self.queues = {}
+        store = EagleMooncakeStore(config)
+        store.setup(device=torch.device("cpu"))
+        return store
 
     def set_queues(self, train_queue, eval_queue) -> None:
         self.queues = {"train": train_queue, "eval": eval_queue}
@@ -94,5 +107,11 @@ class OfflineSavingActor:
     def counts(self) -> dict[str, int]:
         return {split: self.dataset.count(split) for split in ("train", "eval")}
 
+    def flush(self) -> None:
+        self.dataset.flush()
+
     def close(self) -> None:
-        self.store.close()
+        try:
+            self.dataset.close()
+        finally:
+            self.store.close()
