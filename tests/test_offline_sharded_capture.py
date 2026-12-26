@@ -17,6 +17,7 @@ import torch
 pytest.importorskip("mooncake.store", exc_type=ImportError)
 
 from torchspec.controller import inference_manager, training_controller
+from torchspec.inference import factory
 from torchspec.offline import generate, saving_actor, sharded_capture
 from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.disk_budget import DiskFullError
@@ -1028,6 +1029,36 @@ def test_a_driver_without_a_shard_gets_the_vocab_mapping(cluster):
     with patch.object(controller, "compute_vocab_mapping", return_value=mapping):
         cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
     assert (cluster.disk("n2") / "capture" / "vocab_mapping.pt").exists()
+
+
+def test_training_refuses_the_index_from_before_the_capture_grew(cluster):
+    _add_storage(cluster)
+
+    def locate(driver):
+        nodes = [
+            {"NodeID": node, "NodeManagerAddress": address, "Alive": True}
+            for node, address in cluster.nodes.items()
+        ]
+        with (
+            cluster.on(driver),
+            patch.object(factory.ray, "nodes", return_value=nodes),
+            patch.object(factory, "try_on_nodes", cluster._try_on_nodes),
+        ):
+            return factory._locate_shards(OUTPUT, load_shard_index(OUTPUT))
+
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    assert locate("n2") == ["n3"]
+    # The driver, which holds only the index, is away while another one adds a sample.
+    away, cluster.driver = cluster.nodes.pop("n2"), "n1"
+    cluster.engines.remove("n2")
+    cluster.train.append(_sample("t6"))
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.1.0"]})
+    assert locate("n1") == ["n3", "s0"]
+
+    cluster.nodes["n2"] = away
+    del cluster.nodes["s0"]
+    with pytest.raises(ValueError, match=r"out of date.*shard-01-\w+ on node 10\.0\.1\.0"):
+        locate("n2")
 
 
 def test_training_refuses_an_unfinished_capture_on_a_driver_without_a_shard(cluster):
