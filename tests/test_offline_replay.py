@@ -925,3 +925,34 @@ def test_mooncake_cpu_client_does_not_create_cuda_stream():
 
     cuda_stream.assert_not_called()
     store.close()
+
+
+def test_mooncake_cpu_client_starts_on_a_node_without_a_gpu():
+    from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore
+
+    allocate = torch.empty
+
+    def empty_without_accelerator(*args, pin_memory=False, **kwargs):
+        if pin_memory:
+            raise RuntimeError("Cannot access accelerator device when none is available.")
+        return allocate(*args, **kwargs)
+
+    client = MagicMock()
+    client.setup.return_value = 0
+    client.batch_remove.__doc__ = "batch_remove(keys, force=False)"
+    config = MooncakeConfig(async_put_pool_size=1, host_buffer_size=64, enable_gpu_direct=False)
+    store = MooncakeHiddenStateStore(config)
+    with (
+        patch(
+            "torchspec.transfer.mooncake.store.MooncakeDistributedStore",
+            return_value=client,
+        ),
+        patch("torch.cuda.is_available", return_value=False),
+        patch("torch.empty", empty_without_accelerator),
+    ):
+        store.setup(device=torch.device("cpu"))
+
+    buffer = store._host_buffer_pool.get_buffer()
+    buffer.copy_from_tensor(torch.arange(4))
+    assert buffer.view(32).view(torch.int64).tolist() == [0, 1, 2, 3]
+    store.close()

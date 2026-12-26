@@ -1,8 +1,8 @@
 """Files that split one capture over the local disks of several nodes.
 
 Every node keeps its samples at the same path. Its directory is a complete offline dataset
-plus ``shard.json``, which names the shard. The directory of the node that starts training
-also has ``shards.json``, which lists every shard and every sample::
+plus ``shard.json``, which names the shard. The node that starts training has ``shards.json``,
+which lists every shard and every sample, and may hold no samples itself::
 
     shard.json   {"version": 1, "shard_id": "shard-00", "digest": "<sha256>"}
     shards.json  {"version": 1, "last_hidden_states_prenorm": bool, "capture": {...},
@@ -131,6 +131,7 @@ def write_shard_index(
     }
     path = Path(root).expanduser().resolve() / SHARD_INDEX_FILE
     index = _parse_index(path, payload)  # An index that training would refuse is never written.
+    path.parent.mkdir(parents=True, exist_ok=True)  # This node may hold no samples.
     _write_json(path, payload)
     return index
 

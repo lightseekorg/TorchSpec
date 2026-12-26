@@ -159,9 +159,13 @@ on the local disk of one node, at the same path on every node:
 | `shards.json` | The node that starts training | All shards, and all samples in training order |
 
 Start training on the node that has `shards.json`, and set `inference.offline.data_path` to
-the shared path, as for any other capture. Every node with a shard must be in the Ray cluster.
-Each one runs `inference.offline.num_engines` workers, and each sample is read on the node
-that has it. The training order is the one in `shards.json`, whichever node a sample is on.
+the shared path, as for any other capture. That node does not need a shard of its own. Every
+node with a shard must be in the Ray cluster before training starts. Each one runs
+`inference.offline.num_engines` workers, and each sample is read on the node that has it. The
+training order is the one in `shards.json`, whichever node a sample is on.
+
+A node with a shard does not need a GPU, but it does need TorchSpec and a Mooncake build that
+loads without CUDA, such as `mooncake-transfer-engine-non-cuda`.
 
 Training stops before the first step, and names the shard, if:
 

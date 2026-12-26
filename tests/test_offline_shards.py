@@ -304,6 +304,25 @@ def test_two_shards_are_replayed_in_training_order(tmp_path, monkeypatch, batch_
         assert [engine.batches for engine in engines] == [[["b"]], [["d"]], [["a"]], [["c"]]]
 
 
+def test_the_driver_needs_no_samples_of_its_own(tmp_path, monkeypatch):
+    nodes, driver = [tmp_path / "node0", tmp_path / "node1"], tmp_path / "driver"
+    shards = [
+        write_shard(_dataset(nodes[0], ["b"]), "shard-00"),
+        write_shard(_dataset(nodes[1], ["a", "eval_0"]), "shard-01"),
+    ]
+    write_shard_index(driver, shards, ["a", "b", "eval_0"])
+    assert [path.name for path in driver.iterdir()] == ["shards.json"]
+
+    validate_offline_dataset_config(_training_args(driver))
+    assert [(s["data_id"], s["metadata"]["offline_shard"]) for s in _load(driver)] == [
+        ("a", "shard-01"),
+        ("b", "shard-00"),
+    ]
+    assert [s["data_id"] for s in _load(driver, "eval")] == ["eval_0"]
+    directories = {"driver": driver, "x": nodes[1], "y": nodes[0]}
+    assert _locate(monkeypatch, load_shard_index(driver), directories) == ["y", "x"]
+
+
 def _locate(monkeypatch, index, directories):
     """Find the shards on fake Ray nodes that each see their own directory."""
 
