@@ -1140,6 +1140,7 @@ def test_print_and_validate_only_reject_dflash2_block_size_mismatch(monkeypatch,
     ],
 )
 def test_validate_only_rejects_invalid_wsd_setting(monkeypatch, recipe, key, value):
+    monkeypatch.chdir(ROOT)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -1173,7 +1174,8 @@ def test_validate_only_rejects_invalid_wsd_setting(monkeypatch, recipe, key, val
         ),
     ],
 )
-def test_preflight_ignores_unused_wsd_settings(recipe, settings):
+def test_preflight_ignores_unused_wsd_settings(monkeypatch, recipe, settings):
+    monkeypatch.chdir(ROOT)
     resolve_and_validate_config(
         config_path=f"configs/{recipe}.yaml",
         cli_args=[f"training.{setting}" for setting in settings],

@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import math
-from typing import Literal, Optional
+from typing import Literal, NamedTuple, Optional
 
 import torch
 from torch.optim.lr_scheduler import LRScheduler
@@ -286,7 +286,14 @@ def get_lr_scheduler(
     )
 
 
-def _wsd_decay_settings(args, prefer_dflash_keys: bool) -> tuple[str, float, str, str]:
+class _WSDDecaySettings(NamedTuple):
+    ratio_key: str
+    ratio: float
+    style_key: str
+    style: str
+
+
+def _wsd_decay_settings(args, prefer_dflash_keys: bool) -> _WSDDecaySettings:
     """Resolve each WSD setting separately, retaining the key that supplied it."""
 
     def setting(name, default):
@@ -306,17 +313,20 @@ def _wsd_decay_settings(args, prefer_dflash_keys: bool) -> tuple[str, float, str
     # Truncating first can hide an oversized ratio (e.g. int(4 * 1.1) == 4).
     if wsd_ratio_f > 1.0:
         raise ValueError(f"{ratio_key} must be <= 1, got {wsd_ratio!r}")
-    return ratio_key, wsd_ratio_f, style_key, wsd_style
+    return _WSDDecaySettings(
+        ratio_key=ratio_key, ratio=wsd_ratio_f, style_key=style_key, style=wsd_style
+    )
 
 
 def validate_wsd_decay_config(args, *, prefer_dflash_keys: bool) -> None:
     """Check the selected WSD fields before dataset-dependent step counts are available."""
-    ratio_key, ratio, style_key, style = _wsd_decay_settings(args, prefer_dflash_keys)
-    if ratio <= 0:
-        raise ValueError(f"{ratio_key} must be > 0, got {ratio!r}")
-    if style not in VALID_WSD_DECAY_STYLES:
+    settings = _wsd_decay_settings(args, prefer_dflash_keys)
+    if settings.ratio <= 0:
+        raise ValueError(f"{settings.ratio_key} must be > 0, got {settings.ratio!r}")
+    if settings.style not in VALID_WSD_DECAY_STYLES:
         raise ValueError(
-            f"{style_key} must be one of {', '.join(VALID_WSD_DECAY_STYLES)}, got {style!r}"
+            f"{settings.style_key} must be one of {', '.join(VALID_WSD_DECAY_STYLES)}, "
+            f"got {settings.style!r}"
         )
 
 
@@ -336,13 +346,13 @@ def resolve_wsd_decay_params(
     if getattr(args, "lr_decay_style", "cosine") != "WSD" or not total_steps or total_steps <= 0:
         return None, None
 
-    _, wsd_ratio_f, _, wsd_style = _wsd_decay_settings(args, prefer_dflash_keys)
-    wsd_decay_steps = int(wsd_ratio_f * total_steps)
-    if wsd_ratio_f > 0.0:
+    settings = _wsd_decay_settings(args, prefer_dflash_keys)
+    wsd_decay_steps = int(settings.ratio * total_steps)
+    if settings.ratio > 0.0:
         # Short runs (e.g. 1-4 steps with default 0.2 ratio) floor to 0; keep positive ratios valid
         # while still letting zero or negative steps fail scheduler validation.
         wsd_decay_steps = max(1, wsd_decay_steps)
-    return wsd_decay_steps, wsd_style
+    return wsd_decay_steps, settings.style
 
 
 def get_lr_scheduler_from_args(args, optimizer: torch.optim.Optimizer) -> LRSchedulerWithWarmup:
