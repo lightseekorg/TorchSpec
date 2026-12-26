@@ -6,11 +6,13 @@ which lists every shard and every sample, and may hold no samples itself::
 
     shard.json   {"version": 1, "shard_id": "shard-00", "digest": "<sha256>"}
     shards.json  {"version": 1, "last_hidden_states_prenorm": bool, "capture": {...},
-                  "shards": [{"shard_id": "shard-00", "train": n, "eval": n, "digest": "..."}],
+                  "shards": [{"shard_id": "shard-00", "train": n, "eval": n, "digest": "...",
+                              "max_sample_size": n}],
                   "rows": [{"split": "train", "data_id": "...", "seq_len": n,
                             "shard_id": "shard-00"}]}
 
-Rows are in dataset order, before any shuffling. They also have ``input_digest`` when the dataset records it.
+``max_sample_size`` is the stored size of the shard's longest sample in bytes. Rows are in
+dataset order, before any shuffling. They also have ``input_digest`` when the dataset records it.
 """
 
 from __future__ import annotations
@@ -40,8 +42,8 @@ _SETTINGS = ("last_hidden_states_prenorm", "capture")
 class ShardIndex:
     """Every sample of a sharded capture. Holds no tensors.
 
-    ``metadata`` and ``rows`` match :class:`OfflineDataset`, so training can validate and
-    order either one the same way.
+    ``metadata``, ``rows`` and ``max_sample_size`` match :class:`OfflineDataset`, so training
+    can use either one the same way.
     """
 
     root: Path
@@ -55,6 +57,10 @@ class ShardIndex:
     def shards_with_samples(self) -> list[dict[str, Any]]:
         """The shards that replay needs; a node that captured nothing has an empty one."""
         return [shard for shard in self.shards if shard["train"] or shard["eval"]]
+
+    def max_sample_size(self) -> int:
+        """See :meth:`OfflineDataset.max_sample_size`; this is the largest over all shards."""
+        return max(shard["max_sample_size"] for shard in self.shards)
 
 
 def shard_digest(metadata: dict[str, Any], rows: Iterable[dict[str, Any]]) -> str:
@@ -89,6 +95,7 @@ def write_shard(dataset: OfflineDataset, shard_id: str) -> dict[str, Any]:
     return {
         "shard_id": shard_id,
         "digest": digest,
+        "max_sample_size": dataset.max_sample_size(),
         "metadata": {name: dataset.metadata.get(name) for name in _SETTINGS},
         "rows": rows,
     }
@@ -124,6 +131,7 @@ def write_shard_index(
                 "shard_id": shard["shard_id"],
                 **{split: sum(r["split"] == split for r in shard["rows"]) for split in _SPLITS},
                 "digest": shard["digest"],
+                "max_sample_size": shard["max_sample_size"],
             }
             for shard in shards
         ],

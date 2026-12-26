@@ -98,7 +98,13 @@ def test_files_match_the_documented_layout(tmp_path):
         "digest": index["shards"][0]["digest"],
     }
     assert index.keys() == {"version", "last_hidden_states_prenorm", "capture", "shards", "rows"}
-    assert index["shards"][0].keys() == {"shard_id", "train", "eval", "digest"}
+    assert index["shards"][0].keys() == {
+        "shard_id",
+        "train",
+        "eval",
+        "digest",
+        "max_sample_size",
+    }
     assert index["rows"][0] == {
         "split": "train",
         "data_id": "a",
@@ -311,14 +317,15 @@ def test_the_driver_needs_no_samples_of_its_own(tmp_path, monkeypatch):
     nodes, driver = [tmp_path / "node0", tmp_path / "node1"], tmp_path / "driver"
     shards = [
         write_shard(_dataset(nodes[0], ["b"]), "shard-00"),
-        write_shard(_dataset(nodes[1], ["a", "eval_0"], seq_len=5), "shard-01"),
+        write_shard(_dataset(nodes[1], ["a", "eval_0"], seq_len=5000), "shard-01"),
     ]
     write_shard_index(driver, shards, ["a", "b", "eval_0"])
     assert [path.name for path in driver.iterdir()] == ["shards.json"]
 
     args = _training_args(driver)
     validate_offline_dataset_config(args)
-    assert args.offline_max_seq_len == 5  # over all shards, to size the replay memory
+    # Over all shards, to size the replay memory: 5000 int64 ids and 4 float32 states each.
+    assert 5000 * 24 <= args.offline_max_sample_size < 5000 * 24 * 1.1
     assert [(s["data_id"], s["metadata"]["offline_shard"]) for s in _load(driver)] == [
         ("a", "shard-01"),
         ("b", "shard-00"),

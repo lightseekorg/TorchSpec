@@ -13,7 +13,6 @@ from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.config.preflight import resolve_batch_size
 from torchspec.config.train_config import config_to_flat_args, load_config
 from torchspec.inference.factory import (
-    _largest_sample_size,
     _prepare_offline_replay_engines,
     _replay_segment_size,
     _warn_if_step_may_not_fit,
@@ -679,8 +678,7 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     args.inference_batch_size = 1
     args.max_concurrent_batches = 1
     args.global_batch_size = 1
-    args.offline_max_seq_len = 8192
-    args.draft_model_config_obj = SimpleNamespace(hidden_size=4096)
+    args.offline_max_sample_size = 256 * 1024**2
     node_id = "a" * 56
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock(), MagicMock()]
@@ -704,7 +702,7 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     for engine in engines:
         used = engine.init.remote.call_args.kwargs["mooncake_config"]
         # Half of the setting, plus room for the sample the other engine has in progress.
-        assert 4 * 1024**3 < used.global_segment_size < 5 * 1024**3
+        assert used.global_segment_size == 4.25 * 1024**3
     assert config.global_segment_size == 8 * 1024**3
 
 
@@ -717,8 +715,7 @@ def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path):
     args.inference_batch_size = 1
     args.max_concurrent_batches = 1
     args.global_batch_size = 1
-    args.offline_max_seq_len = 8192
-    args.draft_model_config_obj = SimpleNamespace(hidden_size=4096)
+    args.offline_max_sample_size = 256 * 1024**2
     node_ids = ["a" * 56, "b" * 56]
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock() for _ in range(4)]
@@ -741,11 +738,10 @@ def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path):
         shard = engine.init.remote.call_args.kwargs["shard"]
         assert shard == next(s for s in index.shards if s["shard_id"] == shard_id)
     # Mooncake is one pool, so engines on different nodes share the setting as well.
-    expected = _replay_segment_size(config, 4, 1, _largest_sample_size(args, config))
-    assert 2 * 1024**3 < expected < 3 * 1024**3
+    # Each one after the first adds twice the largest sample.
     for engine in engines:
         used = engine.init.remote.call_args.kwargs["mooncake_config"]
-        assert used.global_segment_size == expected
+        assert used.global_segment_size == (8 + 3 * 0.5) * 1024**3 / 4
     for call in actor_class.options.call_args_list:
         assert call.kwargs["num_cpus"] == 0
 
@@ -787,32 +783,22 @@ def test_memory_enough_for_one_replay_engine_is_enough_for_several(
     assert engines * (segment // sample_size) >= fits_with_one + waiting
 
 
-@pytest.mark.parametrize(
-    "draft",
-    [
-        SimpleNamespace(hidden_size=5120),
-        SimpleNamespace(hidden_size=1024, target_hidden_size=5120),
-    ],
-)
-def test_largest_sample_uses_the_saved_length_and_target_hidden_size(draft):
-    """Not the Mooncake settings, which can be smaller than the samples of a capture."""
-    config = MooncakeConfig(max_seq_len=2048, hidden_dim=4096, num_aux_layers=5)
-    args = Namespace(draft_model_config_obj=draft, offline_max_seq_len=16384)
-    assert _largest_sample_size(args, config) == 16384 * (5120 * 6 * 2 + 8)
-
-
 @pytest.mark.parametrize("storage", ["pt", "segment"])
-def test_offline_args_record_the_longest_saved_sample(tmp_path, storage):
+def test_max_sample_size_is_measured_from_the_longest_saved_sample(tmp_path, storage):
     writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage)
-    for split, seq_len in (("train", 4), ("eval", 9), ("train", 6)):
+    for split, seq_len in (("train", 1000), ("eval", 9000), ("train", 6000)):
         writer.append(
             split, data_id=f"{split}-{seq_len}", tensors=_tensors(seq_len), packed_loss_mask=None
         )
     writer.flush()
     writer.close()
     args = Namespace()
+
     configure_offline_args(OfflineDataset(tmp_path), args)
-    assert args.offline_max_seq_len == 9
+
+    tensors = [value for value in _tensors(9000).values() if value is not None]
+    tensor_bytes = sum(value.nbytes for value in tensors)
+    assert tensor_bytes <= args.offline_max_sample_size < tensor_bytes * 1.1
 
 
 @pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])
@@ -823,10 +809,11 @@ def test_warns_when_a_training_step_may_not_fit_in_mooncake(accumulation_steps, 
         training_num_gpus_per_node=1,
         micro_batch_size=1,
         draft_accumulation_steps=accumulation_steps,
+        offline_max_sample_size=256 * 1024**2,
     )
     resolve_batch_size(args)
     with patch("torchspec.inference.factory.logger.warning") as warning:
-        _warn_if_step_may_not_fit(args, config, sample_size=256 * 1024**2)
+        _warn_if_step_may_not_fit(args, config)
     assert warning.called == warns
 
 

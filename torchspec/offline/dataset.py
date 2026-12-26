@@ -302,6 +302,16 @@ class OfflineDataset:
             raise ValueError(f"Offline sample has missing tensors: {path}")
         return record
 
+    def max_sample_size(self) -> int:
+        """Stored bytes of the longest sample, slightly more than its tensors take."""
+        # Measured, because the training config can differ in length, hidden size or layers.
+        longest = max(self._by_id.values(), key=lambda row: row["seq_len"], default=None)
+        if longest is None:
+            return 0
+        if self._segments is not None:
+            return longest["length"]
+        return (self.root / longest["file"]).stat().st_size
+
     def direct_read_size(self, row: dict[str, Any]) -> int | None:
         """Buffer size :meth:`read_into` needs for ``row``, or None if only ``load`` works."""
         return row["length"] if self._segments is not None else None
@@ -414,8 +424,7 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
     if value is None:
         raise ValueError("Offline dataset does not declare last_hidden_states_prenorm")
     args.last_hidden_states_prenorm = bool(value)
-    rows = dataset.rows("train") + dataset.rows("eval")
-    args.offline_max_seq_len = max((row["seq_len"] for row in rows), default=0)
+    args.offline_max_sample_size = dataset.max_sample_size()
 
 
 # These engines save no layer from depth + offset up with the others. vLLM saves its final layer
