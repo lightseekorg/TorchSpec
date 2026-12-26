@@ -55,8 +55,8 @@ Mooncake. Set `inference.offline.num_engines` to change the number.
   many workers on each node with data.** Each of these nodes then needs the memory and the
   RDMA device, and the starting node does not unless it has data too.
 - **They share `mooncake.global_segment_size`.** Each worker after the first adds
-  `inference.inference_batch_size` × `training.max_concurrent_batches` × twice the largest
-  saved sample to the total, for the samples it has in progress. With many workers or
+  `inference.inference_batch_size` × `training.max_concurrent_batches` × 2.25 times the
+  largest saved sample to the total, for the samples it has in progress. With many workers or
   large batches this can exceed the setting itself. For a split capture, count the workers on
   all nodes; each worker holds an equal part of the total on its own node.
 - **Each worker also allocates its own buffers:** `mooncake.local_buffer_size`, and
@@ -190,6 +190,7 @@ on the local disk of one node, at the same path on every node:
 |---|---|---|
 | `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
 | `shard.json` | Every node with a shard | The shard's name and digest |
+| `shard_plan.json` | Every node with a shard | The names and nodes of all shards |
 | `shards.json` | The node that starts training | All shards, and all samples in dataset order |
 | `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
 
@@ -215,7 +216,10 @@ Training stops before the first step, and names the shard, if:
   only one piece of the capture.
 - the capture is not finished. Run it again to complete it.
 - the capture was extended from another node, so this node's `shards.json` is out of date. Start
-  training on the node where the capture last ran.
+  training on the node where the capture last ran. If the node with the new shard is offline,
+  only the `shard_plan.json` of the other nodes shows this. If you copy a capture, copy these
+  files too, and use the latest `shards.json`: without a current plan, training leaves out the
+  new samples and does not warn.
 
 A shard's digest covers the split, id, length and input digest of each sample, and the
 capture settings. **It does not cover the tensor data.** Two captures of the same samples with

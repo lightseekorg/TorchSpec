@@ -491,3 +491,10 @@ def test_an_index_from_before_the_capture_grew_is_refused(tmp_path, monkeypatch)
     _write_plan(nodes[1], "shard-01", ["shard-00", "shard-01", "shard-02"])
     with pytest.raises(ValueError, match="out of date.* shard-02 on node ip-shard-02"):
         _locate(monkeypatch, index, directories)
+
+    # The new node says the same when it answers, even before the others.
+    added = tmp_path / "added"
+    write_shard(_dataset(added, ["f"]), "shard-02")
+    _write_plan(added, "shard-02", ["shard-00", "shard-01", "shard-02"])
+    with pytest.raises(ValueError, match="out of date.* shard-02 on node ip-shard-02"):
+        _locate(monkeypatch, index, {"w": added, **directories})

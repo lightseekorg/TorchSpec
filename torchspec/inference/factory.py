@@ -125,8 +125,9 @@ def _replay_segment_size(
     """Split the configured Mooncake memory between replay engines."""
     # Samples wait in Mooncake for earlier ones from another engine. Without room for them, a
     # setting that is enough for one engine could fill up before a training batch is complete.
-    # Twice their size, because each segment can end in a gap too small for another sample.
-    waiting = (num_engines - 1) * samples_per_engine * 2 * sample_size
+    # Twice their size, because each segment can end in a gap too small for another sample. An
+    # eighth more, because Mooncake rounds sizes up to steps of at most that much.
+    waiting = (num_engines - 1) * samples_per_engine * 2.25 * sample_size
     return math.ceil((mooncake_config.global_segment_size + waiting) / num_engines)
 
 
@@ -156,16 +157,14 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
         logger.warning("Could not look for a shard of %s on: %s", data_path, "; ".join(unknown))
     digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
     holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
-    unlisted = {}
+    unlisted, other_capture = {}, []
     for node, (shard, planned) in found.items():
         if shard is None:
             continue
         shard_id, address = shard["shard_id"], addresses[node]
         if digests.get(shard_id) != shard["digest"]:
-            raise ValueError(
-                f"Node {address} holds {shard_id} of another capture than the one that "
-                f"{data_path}/{SHARD_INDEX_FILE} describes"
-            )
+            other_capture.append(f"Node {address} holds {shard_id}")
+            continue
         if shard_id in holders:
             holders[shard_id].append(node)
         unlisted.update({other: home for other, home in planned if other not in digests})
@@ -175,6 +174,11 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             f"{data_path}/{SHARD_INDEX_FILE} on this node is out of date. The capture also has "
             f"{', '.join(f'{other} on node {home}' for other, home in unlisted.items())}. Start "
             "training on the node where the capture last ran."
+        )
+    if other_capture:
+        raise ValueError(
+            f"{'; '.join(other_capture)} of another capture than the one that "
+            f"{data_path}/{SHARD_INDEX_FILE} describes"
         )
 
     missing = [shard_id for shard_id, held_by in holders.items() if not held_by]
