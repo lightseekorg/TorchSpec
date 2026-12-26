@@ -248,9 +248,35 @@ def test_saving_actor_rejects_a_dataset_replaced_since_the_driver_opened_it(tmp_
     ):
         with pytest.raises(RuntimeError, match="replaced"):
             actor_class(tmp_path, MagicMock(), metadata[True])
+        saving_actor.EagleMooncakeStore.return_value.setup.side_effect = OSError("no store")
+        with pytest.raises(OSError, match="no store"):
+            actor_class(tmp_path, MagicMock(), metadata[False])
+        saving_actor.EagleMooncakeStore.return_value.setup.side_effect = None
+
+        # Neither failure kept the writer lock.
+        actor = actor_class(tmp_path, MagicMock(), metadata[False])
         if storage == "segment":
             with pytest.raises(RuntimeError, match="Another process is writing"):
-                actor_class(tmp_path, MagicMock(), metadata[False])
+                OfflineDataset(tmp_path, create=True, storage=storage)
+        actor.close()
+
+
+def test_a_failed_capture_startup_releases_the_dataset(tmp_path):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, "segment")
+    writer.close()
+    args.offline_storage_backend = "segment"
+    args.offline_checksum = False
+    names = ("_get_draft_model_config", "_validate_and_configure_dflash")
+    with patch.multiple(generate, **{name: MagicMock() for name in names}):
+        with patch.object(
+            generate, "_ensure_ray_initialized", side_effect=RuntimeError("no cluster")
+        ):
+            with pytest.raises(RuntimeError, match="no cluster") as error:
+                generate.materialize(args, str(tmp_path))
+    assert error.tb is not None  # keeps the failed frame, and so its dataset, alive
+    OfflineDataset(tmp_path, create=True, storage="segment").close()
 
 
 def test_saving_actor_rejects_vllm_pp_sample():

@@ -471,36 +471,143 @@ def test_lost_data_in_the_last_commit_does_not_hide_damage_before_it(first_size,
         scan_journal(bytes(data))
 
 
-def test_overwrite_deletes_the_journal_only_after_closing_it(tmp_path, monkeypatch):
-    """NFS keeps a deleted file that is still open, so the directory could not be removed."""
+def test_overwrite_keeps_the_journal_file_so_its_lock_stays_valid(tmp_path):
     _write(tmp_path, range(1))
     journal = tmp_path / "journal.log"
-    opened, closed_first = {}, []
-    real_open, real_close, real_unlink = os.open, os.close, os.unlink
+    inode = journal.stat().st_ino
 
-    def track_open(path, *args, **kwargs):
-        fd = real_open(path, *args, **kwargs)
-        if Path(path).name == journal.name:
-            opened[fd] = True
-        return fd
+    segment_store.clear_dataset(tmp_path)
 
-    def track_close(fd):
-        opened.pop(fd, None)
-        real_close(fd)
+    assert [path.name for path in tmp_path.iterdir()] == ["journal.log"]
+    assert (journal.stat().st_ino, journal.stat().st_size) == (inode, 0)
 
-    def track_unlink(path, *args, **kwargs):
-        if Path(path).name == journal.name:
-            closed_first.append(not opened)
-        real_unlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "open", track_open)
-    monkeypatch.setattr(os, "close", track_close)
-    monkeypatch.setattr(os, "unlink", track_unlink)
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_overwrite_never_empties_a_linked_journal(tmp_path, link):
+    """A hard-linked copy of a dataset shares its journal."""
+    _write(tmp_path / "data", range(1))
+    journal, other = tmp_path / "data" / "journal.log", tmp_path / "other"
+    journal.rename(other)
+    link(other, journal)
+    content = other.read_bytes()
 
-    segment_store.remove_dataset(tmp_path)
+    with pytest.raises(RuntimeError, match="link"):
+        _create(tmp_path / "data", overwrite=True)
 
-    assert closed_first == [True]
-    assert not tmp_path.exists()
+    assert other.read_bytes() == content
+    assert (tmp_path / "data" / "dataset.json").exists()
+
+
+def test_a_writer_rejects_an_empty_dataset_replaced_since_it_was_opened(tmp_path):
+    _create(tmp_path).close()
+    stale = OfflineDataset(tmp_path)
+    other = {"create": True, "storage": "segment", "last_hidden_states_prenorm": True}
+    OfflineDataset(tmp_path, overwrite=True, **other).close()
+
+    for _ in range(2):  # the rejected attempt must not keep the lock
+        with pytest.raises(RuntimeError, match="changed after it was opened"):
+            stale.open_writer()
+    OfflineDataset(tmp_path, **other).close()
+
+
+def test_a_writer_rejects_a_journal_replaced_while_it_was_locking(tmp_path, monkeypatch):
+    _create(tmp_path).close()
+    dataset = OfflineDataset(tmp_path)
+    journal = tmp_path / "journal.log"
+    real_flock = segment_store.fcntl.flock
+
+    def replace_then_lock(fd, operation):
+        journal.unlink()
+        journal.touch()
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(segment_store.fcntl, "flock", replace_then_lock)
+    with pytest.raises(RuntimeError, match="changed after it was opened"):
+        dataset.open_writer()
+
+
+def _journal_with(last_byte=None, size_mod=None):
+    """Two commits; the second ends with ``last_byte`` and the size is ``size_mod`` past a page."""
+    first = encode_frame(0, [{"data_id": "a"}])
+    for salt in range(20000):
+        head = encode_frame(1, [{"data_id": "", "salt": f"{salt:05d}"}])
+        pad = (size_mod - len(first) - len(head)) % 4096
+        frame = encode_frame(1, [{"data_id": "x" * pad, "salt": f"{salt:05d}"}])
+        if frame[-1] == last_byte:
+            assert (len(first) + len(frame)) % 4096 == size_mod
+            return first, frame
+    raise AssertionError("no such frame")
+
+
+def test_a_digest_that_ends_in_zero_is_not_a_lost_page():
+    first, frame = _journal_with(last_byte=0, size_mod=1)
+    data = bytearray(first + frame)
+    data[len(first) + 100] ^= 1
+
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        scan_journal(bytes(data))
+
+
+def test_a_crash_that_lost_only_the_end_of_the_digest_is_unfinished():
+    first, frame = _journal_with(last_byte=1, size_mod=1)
+
+    assert scan_journal(first + frame[:-1] + b"\0")[1] == len(first)
+
+
+def test_zeros_over_two_commits_are_damage_when_the_last_end_marker_survives():
+    entries = [{"data_id": f"sample-{index}"} for index in range(400)]
+    first, second, third = (encode_frame(i, entries) for i in range(3))
+    data = bytearray(first + second + third)
+    last = len(first) + len(second)
+    data[len(first) : last + 4096] = bytes(len(second) + 4096)
+
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        scan_journal(bytes(data))
+
+
+def test_a_surviving_header_of_a_later_commit_means_damage():
+    """The earlier commit and the later one's end marker are zeros; only its header is left."""
+    entries = [{"data_id": f"sample-{index}"} for index in range(400)]
+    first = encode_frame(0, entries[:1])
+    empty = encode_frame(1, [{"data_id": ""}])
+    second = encode_frame(1, [{"data_id": "x" * (8192 - len(first) - len(empty))}])
+    data = bytearray(first + second + encode_frame(2, entries))
+    assert data[8192:8196] == b"TSJB"
+    data[len(first) : 8192] = bytes(8192 - len(first))
+    data[12288:] = bytes(len(data) - 12288)
+
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        scan_journal(bytes(data))
+
+
+def test_a_lost_page_does_not_excuse_a_header_with_the_wrong_sequence():
+    entries = [{"data_id": f"sample-{index}"} for index in range(400)]
+    data = bytearray(encode_frame(0, entries[:1]) + encode_frame(5, entries))
+    data[4096:] = bytes(len(data) - 4096)
+
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        scan_journal(bytes(data))
+
+
+def test_commit_fails_when_the_journal_was_replaced(tmp_path):
+    writer = _create(tmp_path)
+    _append(writer, 0)
+    (tmp_path / "journal.log").unlink()
+    (tmp_path / "journal.log").touch()
+
+    with pytest.raises(RuntimeError, match="Another process changed"):
+        writer.close()
+
+
+def test_a_damaged_length_that_covers_a_lost_commit_is_damage():
+    entries = [{"data_id": f"sample-{index}"} for index in range(20)]
+    first, second = encode_frame(0, entries), bytearray(encode_frame(1, entries))
+    lost = 8192
+    body_len = len(second) - 24 - 44
+    second[16:24] = (body_len + lost).to_bytes(8, "big")
+
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        scan_journal(first + bytes(second) + bytes(lost))
 
 
 def test_a_capture_holds_the_lock_before_its_first_sample(tmp_path):

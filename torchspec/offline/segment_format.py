@@ -218,35 +218,59 @@ def scan_journal(data: bytes) -> tuple[list[list[dict[str, Any]]], int]:
                 f"journal is damaged at byte {offset}: a complete commit follows the damage"
             )
         probe = data.find(FRAME_MAGIC, probe + 1)
-    if _reaches_frame_end(data, offset) and not _lost_in_crash(data, offset):
+    if _reaches_frame_end(data, offset) and not _lost_in_crash(data, offset, len(commits)):
         raise SegmentFormatError(f"journal is damaged at byte {offset}, in its last commit")
     return commits, offset
 
 
-def _lost_in_crash(data: bytes, offset: int) -> bool:
-    """Whether the bytes from ``offset`` are one frame that was never synced.
+def _lost_in_crash(data: bytes, offset: int, seq: int) -> bool:
+    """Whether the bytes from ``offset`` are commit ``seq`` with pages that were never synced.
 
-    After a host crash, a file can have its new size but zeros for data that was not synced. No
-    page of a frame is all zeros. Only the last frame can be unsynced, so if more than one frame
-    follows ``offset``, the first one is damaged instead.
+    After a host crash, a file can have its new size but zeros for data that was not synced.
+    Only the last frame can be unsynced, so traces of a second frame mean damage. So does any
+    mismatch in what is left of the header or the end marker.
     """
-    header_end = offset + FRAME_HEADER.size
-    header_lost = page_lost = False
+    zero_pages = []
     start = offset
     while start < len(data):
         end = min(align_up(start + 1, _PAGE_SIZE), len(data))
         if not any(data[start:end]):
-            page_lost = True
-            header_lost = header_lost or start < header_end
+            zero_pages.append(start)
         start = end
-    if not page_lost:
+    if not zero_pages:
         return False
-    if header_lost:
-        # The frame's length is unknown, so look for traces of another frame.
-        end = _find_marker_end(data, offset)
-        return data.find(FRAME_MAGIC + b"\0", offset + 1) == -1 and end in (-1, len(data))
-    magic, _, _, _, body_len = FRAME_HEADER.unpack_from(data, offset)
-    return magic == FRAME_MAGIC and header_end + body_len + FRAME_MARKER.size == len(data)
+    first_lost = zero_pages[0]
+
+    # The length is left out: it is unknown when the header is damaged.
+    header = FRAME_HEADER.pack(FRAME_MAGIC, FRAME_VERSION, 0, seq, 0)[:-8]
+    if not header.startswith(data[offset : min(first_lost, offset + len(header))]):
+        return False
+    if data.find(FRAME_MAGIC + b"\0", offset + 1) != -1:
+        return False
+    marker_start = len(data) - FRAME_MARKER.size
+    found = data.find(MARKER_MAGIC + b"\0", offset)
+    if found != -1 and found < marker_start:
+        return False
+    if found == marker_start:
+        marker = FRAME_MARKER.pack(MARKER_MAGIC, seq, b"")[:-32]
+        marker_end = marker_start + len(marker)
+        if zero_pages[-1] > marker_start:
+            marker_end = min(marker_end, zero_pages[-1])
+        if not marker.startswith(data[marker_start:marker_end]):
+            return False
+
+    body_start = offset + FRAME_HEADER.size
+    if first_lost < body_start:
+        return True
+    body_end = body_start + FRAME_HEADER.unpack_from(data, offset)[-1]
+    if body_end + FRAME_MARKER.size != len(data):
+        return False
+    if first_lost < body_end:
+        return True
+    # The whole body is there. The last page may hold only the end of the digest, which can be
+    # zero by chance, so check the rest of the marker.
+    digest = hashlib.sha256(data[offset:body_end]).digest()
+    return FRAME_MARKER.pack(MARKER_MAGIC, seq, digest).startswith(data[body_end:first_lost])
 
 
 def _reaches_frame_end(data: bytes, offset: int) -> bool:

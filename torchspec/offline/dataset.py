@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from torchspec.offline.segment_store import SegmentStore, remove_dataset, segment_layout
+from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -45,7 +45,7 @@ class OfflineDataset:
                 "inference.offline.checksum requires inference.offline.storage_backend=segment"
             )
         if overwrite and self.root.exists():
-            remove_dataset(self.root)
+            clear_dataset(self.root)
 
         metadata_path = self.root / "dataset.json"
         if create and not metadata_path.exists():
@@ -228,8 +228,17 @@ class OfflineDataset:
 
         ``pt`` storage has no writer lock.
         """
-        if self._segments is not None:
-            self._segments.open_writer()
+        if self._segments is None:
+            return
+        self._segments.open_writer()
+        # An empty dataset can be replaced by another empty one before the lock is taken.
+        try:
+            metadata = json.loads((self.root / "dataset.json").read_text(encoding="utf-8"))
+            if metadata != self.metadata:
+                raise RuntimeError(f"{self.root} changed after it was opened; reopen it")
+        except BaseException:
+            self.close()
+            raise
 
     def flush(self) -> None:
         """Make every appended sample durable; ``pt`` storage has nothing to flush."""

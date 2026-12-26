@@ -12,6 +12,7 @@ import fcntl
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -79,27 +80,56 @@ def _lock_journal(fd: int, root: Path) -> None:
         )
 
 
-def remove_dataset(root: Path) -> None:
-    """Delete a dataset directory unless another process is writing segments to it."""
+def _is_current_file(fd: int, path: Path) -> bool:
     try:
-        fd = os.open(root / JOURNAL_FILE, os.O_RDWR)
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except FileNotFoundError:
+        return False
+
+
+def _open_locked_journal(root: Path, *, create: bool) -> int:
+    """Open the journal and take the writer lock, which lasts until the descriptor is closed."""
+    path = root / JOURNAL_FILE
+    if path.is_symlink():
+        raise RuntimeError(f"{path} is a link; refusing to write through it")
+    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
+    fd = os.open(path, flags, 0o644)
+    try:
+        info = os.fstat(fd)
+        # A hard-linked copy of a dataset shares its journal, so writing would change both.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise RuntimeError(f"{path} has another hard link or is not a regular file")
+        _lock_journal(fd, root)
+        if not _is_current_file(fd, path):
+            raise RuntimeError(f"{root} changed after it was opened; reopen it")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def clear_dataset(root: Path) -> None:
+    """Delete the contents of a dataset unless another process is writing segments to it.
+
+    The journal is emptied but stays: it carries the writer lock, and with a new file, two
+    processes could each hold a lock on the same dataset.
+    """
+    try:
+        fd = _open_locked_journal(root, create=False)
     except FileNotFoundError:
         shutil.rmtree(root)
         return
     try:
-        _lock_journal(fd, root)
-        # Empty the journal first, so an interrupted delete does not leave a dataset that
-        # lists missing samples.
+        # First, so an interrupted delete does not leave a dataset that lists missing samples.
         os.ftruncate(fd, 0)
         for path in root.iterdir():
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             elif path.name != JOURNAL_FILE:
                 path.unlink()
+        os.fsync(fd)
     finally:
         os.close(fd)
-    # NFS keeps a deleted file that is still open, so the journal goes after closing it.
-    shutil.rmtree(root)
 
 
 class SegmentStore:
@@ -167,9 +197,8 @@ class SegmentStore:
         if self._journal_fd is not None:
             return
         self.segments_dir.mkdir(exist_ok=True)
-        fd = os.open(self.journal_path, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = _open_locked_journal(self.root, create=True)
         try:
-            _lock_journal(fd, self.root)
             if os.fstat(fd).st_size != self._journal_size:
                 raise RuntimeError(f"{self.root} changed after it was opened; reopen it")
             os.ftruncate(fd, self._journal_end)
@@ -272,12 +301,11 @@ class SegmentStore:
 
     def _check_journal_unchanged(self) -> None:
         """Catch a second writer or an overwrite where the filesystem has no locks."""
-        ours = os.fstat(self._journal_fd)
-        try:
-            unchanged = os.path.samestat(ours, os.stat(self.journal_path))
-        except FileNotFoundError:
-            unchanged = False
-        if not unchanged or ours.st_size != self._journal_end:
+        if (
+            os.fstat(self._journal_fd).st_size != self._journal_end
+            or not _is_current_file(self._journal_fd, self.journal_path)
+            or not _is_current_file(self._segment_fd, self.segments_dir / self._segment_name)
+        ):
             raise RuntimeError(f"Another process changed {self.root} during this capture")
 
     def load(self, entry: dict[str, Any]) -> dict[str, Any]:
