@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import uuid
 from pathlib import Path
@@ -108,6 +109,7 @@ class OfflineDataset:
         self._rows: dict[str, list[dict[str, str]]] = {"train": [], "eval": []}
         self._by_id: dict[str, dict[str, str]] = {}
         self._segments: SegmentStore | None = None
+        self._max_file_size = 0
         if checksum and self.storage != "segment":
             raise ValueError(
                 f"Offline dataset {self.root} uses the {self.storage!r} storage backend, which has "
@@ -138,8 +140,13 @@ class OfflineDataset:
                     if data_id in self._by_id:
                         raise ValueError(f"Duplicate data_id {data_id!r} in {manifest}")
                     path = (self.root / row["file"]).resolve()
-                    if self.root not in path.parents or not path.is_file():
+                    info = None
+                    if self.root in path.parents:
+                        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                            info = path.stat()
+                    if info is None or not stat.S_ISREG(info.st_mode):
                         raise FileNotFoundError(f"Offline sample not found: {path}")
+                    self._max_file_size = max(self._max_file_size, info.st_size)
                     item = {
                         "split": split,
                         "data_id": data_id,
@@ -309,6 +316,13 @@ class OfflineDataset:
             raise ValueError(f"Offline sample has missing tensors: {path}")
         return record
 
+    def max_sample_size(self) -> int:
+        """Stored bytes of the largest sample, slightly more than its tensors take."""
+        # Measured, because the training config can differ in length, hidden size or layers.
+        if self._segments is not None:
+            return max((row["length"] for row in self._by_id.values()), default=0)
+        return self._max_file_size
+
     def direct_read_size(self, row: dict[str, Any]) -> int | None:
         """Buffer size :meth:`read_into` needs for ``row``, or None if only ``load`` works."""
         return row["length"] if self._segments is not None else None
@@ -372,6 +386,7 @@ class OfflineDataset:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+        self._max_file_size = max(self._max_file_size, path.stat().st_size)
 
         row = {
             "split": split,
@@ -421,11 +436,12 @@ class OfflineDataset:
 
 
 def configure_offline_args(dataset: OfflineDataset, args) -> None:
-    """Use the representation detail recorded with the tensors."""
+    """Use what the dataset records about its tensors."""
     value = dataset.metadata.get("last_hidden_states_prenorm")
     if value is None:
         raise ValueError("Offline dataset does not declare last_hidden_states_prenorm")
     args.last_hidden_states_prenorm = bool(value)
+    args.offline_max_sample_size = dataset.max_sample_size()
 
 
 # These engines save no layer from depth + offset up with the others. vLLM saves its final layer

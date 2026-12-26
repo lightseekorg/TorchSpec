@@ -54,10 +54,11 @@ from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
 from torchspec.models.draft.dflash2 import DFlash2Config
 from torchspec.models.draft.dspark import DSparkConfig
 from torchspec.models.ops.loss import validate_dflash_loss_weights, validate_dspark_loss_weights
-from torchspec.offline.dataset import (
-    OfflineDataset,
-    check_training_capture,
-    configure_offline_args,
+from torchspec.offline.dataset import check_training_capture, configure_offline_args
+from torchspec.offline.shards import (
+    SHARD_INDEX_FILE,
+    ShardIndex,
+    open_training_dataset,
 )
 from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
 from torchspec.utils.logging import logger
@@ -1308,7 +1309,7 @@ def validate_offline_dataset_config(
     if getattr(args, "inference_engine_type", None) != "offline":
         return {}
 
-    offline_dataset = OfflineDataset(
+    offline_dataset = open_training_dataset(
         args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
     )
     configure_offline_args(offline_dataset, args)
@@ -1317,7 +1318,9 @@ def validate_offline_dataset_config(
     )
     if warnings is not None:
         warnings.extend(capture_warnings)
-    metadata_path = offline_dataset.root / "dataset.json"
+    metadata_path = offline_dataset.root / (
+        SHARD_INDEX_FILE if isinstance(offline_dataset, ShardIndex) else "dataset.json"
+    )
     derived_sources = {
         "inference.last_hidden_states_prenorm": f"offline_dataset:{metadata_path}",
     }
@@ -1687,9 +1690,8 @@ def resolve_and_validate_config(
     ):
         flat_args.max_sample_pool_size = max(
             flat_args.global_batch_size,
-            getattr(flat_args, "inference_batch_size", 1)
-            * getattr(flat_args, "offline_num_engines", 1)
-            * 2,
+            # Not multiplied by the engines: they share the memory these samples wait in.
+            getattr(flat_args, "inference_batch_size", 1) * 2,
         )
         sources["inference.max_sample_pool_size"] = "derived"
         logger.info(

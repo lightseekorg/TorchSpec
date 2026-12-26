@@ -1,0 +1,254 @@
+"""Files that split one capture over the local disks of several nodes.
+
+Every node keeps its samples at the same path. Its directory is a complete offline dataset
+plus ``shard.json``, which names the shard. The node that starts training has ``shards.json``,
+which lists every shard and every sample, and may hold no samples itself::
+
+    shard.json   {"version": 1, "shard_id": "shard-00", "digest": "<sha256>"}
+    shards.json  {"version": 1, "last_hidden_states_prenorm": bool, "capture": {...},
+                  "shards": [{"shard_id": "shard-00", "train": n, "eval": n, "digest": "...",
+                              "max_sample_size": n}],
+                  "rows": [{"split": "train", "data_id": "...", "seq_len": n,
+                            "shard_id": "shard-00"}]}
+
+``max_sample_size`` is the stored size of the shard's largest sample in bytes. Rows are in
+dataset order, before any shuffling. They also have ``input_digest`` when the dataset records it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from torchspec.offline.dataset import OfflineDataset
+
+SHARD_VERSION = 1
+SHARD_FILE = "shard.json"
+SHARD_INDEX_FILE = "shards.json"
+# On every node from the start of a sharded capture, so an unfinished one can be told apart. It
+# lists all shards: {"shards": [[shard_id, node_address], ...], ...}.
+SHARD_PLAN_FILE = "shard_plan.json"
+_SPLITS = ("train", "eval")
+# The part of dataset.json that all shards of a capture share.
+_SETTINGS = ("last_hidden_states_prenorm", "capture")
+
+
+@dataclass(frozen=True)
+class ShardIndex:
+    """Every sample of a sharded capture. Holds no tensors.
+
+    ``metadata``, ``rows`` and ``max_sample_size`` match :class:`OfflineDataset`, so training
+    can use either one the same way.
+    """
+
+    root: Path
+    metadata: dict[str, Any]
+    shards: list[dict[str, Any]]
+    entries: list[dict[str, Any]]
+
+    def rows(self, split: str) -> list[dict[str, Any]]:
+        return [row for row in self.entries if row["split"] == split]
+
+    def shards_with_samples(self) -> list[dict[str, Any]]:
+        """The shards that replay needs; a node that captured nothing has an empty one."""
+        return [shard for shard in self.shards if shard["train"] or shard["eval"]]
+
+    def max_sample_size(self) -> int:
+        """See :meth:`OfflineDataset.max_sample_size`; this is the largest over all shards."""
+        return max(shard["max_sample_size"] for shard in self.shards)
+
+
+def shard_digest(metadata: dict[str, Any], rows: Iterable[dict[str, Any]]) -> str:
+    """Identify a shard by its samples and capture settings, whatever order the rows are in.
+
+    It does not cover tensor bytes.
+    """
+    keys = sorted(
+        (row["split"], str(row["data_id"]), int(row["seq_len"]), row.get("input_digest") or "")
+        for row in rows
+    )
+    settings = {name: metadata.get(name) for name in _SETTINGS}
+    return hashlib.sha256(json.dumps([settings, keys], sort_keys=True).encode()).hexdigest()
+
+
+def write_shard(dataset: OfflineDataset, shard_id: str) -> dict[str, Any]:
+    """Name a finished local dataset as one shard; return what :func:`write_shard_index` needs."""
+    rows = [
+        {
+            name: row[name]
+            for name in ("split", "data_id", "seq_len", "input_digest")
+            if row.get(name) is not None
+        }
+        for split in _SPLITS
+        for row in dataset.rows(split)
+    ]
+    digest = shard_digest(dataset.metadata, rows)
+    _write_json(
+        dataset.root / SHARD_FILE,
+        {"version": SHARD_VERSION, "shard_id": shard_id, "digest": digest},
+    )
+    return {
+        "shard_id": shard_id,
+        "digest": digest,
+        "max_sample_size": dataset.max_sample_size(),
+        "metadata": {name: dataset.metadata.get(name) for name in _SETTINGS},
+        "rows": rows,
+    }
+
+
+def write_shard_index(
+    root: str | os.PathLike[str], shards: list[dict[str, Any]], order: Iterable[str]
+) -> ShardIndex:
+    """Write ``shards.json`` from the results of :func:`write_shard`.
+
+    ``order`` lists data ids in dataset order. Saved samples it leaves out go last.
+    """
+    if not shards:
+        raise ValueError("A sharded capture needs at least one shard")
+    settings = shards[0]["metadata"]
+    for shard in shards:
+        if shard["metadata"] != settings:
+            raise ValueError(
+                f"{shard['shard_id']} was captured with other settings than "
+                f"{shards[0]['shard_id']}: {shard['metadata']} and {settings}"
+            )
+    position = {str(data_id): index for index, data_id in enumerate(order)}
+    rows = [{**row, "shard_id": shard["shard_id"]} for shard in shards for row in shard["rows"]]
+    unsaved = position.keys() - {row["data_id"] for row in rows}
+    if unsaved:
+        raise ValueError(f"No shard holds {len(unsaved)} samples, for example {min(unsaved)!r}")
+    rows.sort(key=lambda row: position.get(row["data_id"], len(position)))
+    payload = {
+        "version": SHARD_VERSION,
+        **settings,
+        "shards": [
+            {
+                "shard_id": shard["shard_id"],
+                **{split: sum(r["split"] == split for r in shard["rows"]) for split in _SPLITS},
+                "digest": shard["digest"],
+                "max_sample_size": shard["max_sample_size"],
+            }
+            for shard in shards
+        ],
+        "rows": rows,
+    }
+    path = Path(root).expanduser().resolve() / SHARD_INDEX_FILE
+    index = _parse_index(path, payload)  # An index that training would refuse is never written.
+    path.parent.mkdir(parents=True, exist_ok=True)  # This node may hold no samples.
+    _write_json(path, payload)
+    return index
+
+
+def load_shard_index(root: str | os.PathLike[str]) -> ShardIndex | None:
+    """Read and validate ``shards.json``, or return None when the capture has none."""
+    path = Path(root).expanduser().resolve() / SHARD_INDEX_FILE
+    payload = _read_json(path)
+    return None if payload is None else _parse_index(path, payload)
+
+
+def open_training_dataset(
+    root: str | os.PathLike[str], *, checksum: bool = False
+) -> OfflineDataset | ShardIndex:
+    """Open what training replays: the index of a sharded capture, or a single dataset."""
+    index = load_shard_index(root)
+    if index is not None:
+        return index
+    shard = read_shard(root)
+    if shard is not None:
+        raise ValueError(
+            f"{root} holds only {shard['shard_id']} of a sharded capture, and has no "
+            f"{SHARD_INDEX_FILE}. Start training on the node that has {SHARD_INDEX_FILE}."
+        )
+    if (Path(root).expanduser() / SHARD_PLAN_FILE).exists():
+        raise ValueError(
+            f"{root} holds part of a sharded capture that is not finished. Run the capture again "
+            "to complete it."
+        )
+    return OfflineDataset(root, checksum=checksum)
+
+
+def read_shard(root: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """Read this node's ``shard.json``, or return None when it holds no shard."""
+    path = Path(root).expanduser().resolve() / SHARD_FILE
+    shard = _read_json(path)
+    if shard is not None and shard.get("version") != SHARD_VERSION:
+        raise ValueError(f"Unsupported shard version {shard.get('version')!r}: {path}")
+    return shard
+
+
+def inspect_shard(
+    root: str | os.PathLike[str],
+) -> tuple[dict[str, Any] | None, list[list[str]]]:
+    """Return this node's ``shard.json``, and the id and node of every shard its plan lists."""
+    plan = _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
+    return read_shard(root), plan["shards"] if plan else []
+
+
+def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None:
+    """Refuse a local dataset that is not the shard ``expected`` from the index."""
+    shard = read_shard(dataset.root)
+    if shard is None:
+        raise ValueError(f"{dataset.root} has no {SHARD_FILE}")
+    if (shard["shard_id"], shard["digest"]) != (expected["shard_id"], expected["digest"]):
+        raise ValueError(
+            f"{dataset.root} holds {shard['shard_id']} of another capture than the one in "
+            f"{SHARD_INDEX_FILE}, which expects {expected['shard_id']} here"
+        )
+    rows = dataset.rows("train") + dataset.rows("eval")
+    if shard_digest(dataset.metadata, rows) != shard["digest"]:
+        raise ValueError(f"The samples in {dataset.root} changed after {SHARD_FILE} was written")
+
+
+def _parse_index(path: Path, payload: dict[str, Any]) -> ShardIndex:
+    if payload.get("version") != SHARD_VERSION:
+        raise ValueError(f"Unsupported shard index version {payload.get('version')!r}: {path}")
+    metadata = {name: payload[name] for name in _SETTINGS}
+    by_shard: dict[str, list[dict[str, Any]]] = {s["shard_id"]: [] for s in payload["shards"]}
+    if len(by_shard) != len(payload["shards"]):
+        raise ValueError(f"Duplicate shard_id in {path}")
+    seen = set()
+    for row in payload["rows"]:
+        if row["split"] not in _SPLITS:
+            raise ValueError(f"Invalid split {row['split']!r} in {path}")
+        if row["data_id"] in seen:
+            raise ValueError(f"Duplicate data_id {row['data_id']!r} in {path}")
+        if row["shard_id"] not in by_shard:
+            raise ValueError(f"{row['data_id']!r} is in unknown shard {row['shard_id']!r}: {path}")
+        seen.add(row["data_id"])
+        by_shard[row["shard_id"]].append(row)
+    for shard in payload["shards"]:
+        rows = by_shard[shard["shard_id"]]
+        counts = {split: sum(row["split"] == split for row in rows) for split in _SPLITS}
+        if counts != {split: shard[split] for split in _SPLITS}:
+            raise ValueError(f"Sample counts of {shard['shard_id']} do not match its rows: {path}")
+        if shard["digest"] != shard_digest(metadata, rows):
+            raise ValueError(f"Digest of {shard['shard_id']} does not match its rows: {path}")
+    return ShardIndex(path.parent, metadata, payload["shards"], payload["rows"])
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Replace ``path`` in one step, so a reader never sees half a file."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

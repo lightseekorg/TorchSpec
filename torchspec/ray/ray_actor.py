@@ -20,6 +20,8 @@
 
 import os
 import random
+from collections.abc import Callable, Iterable
+from typing import Any
 
 import ray
 import torch
@@ -51,6 +53,32 @@ def node_affinity_for_ip(ip: str, name: str = None) -> NodeAffinitySchedulingStr
 
     live_ips = [n["NodeManagerAddress"] for n in ray.nodes() if n.get("Alive", False)]
     raise RuntimeError(f"No live Ray node with IP {ip!r} found. Live nodes: {live_ips}")
+
+
+def try_on_nodes(
+    function: Callable, node_ids: Iterable[str], *args, timeout: float = 300
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Run ``function`` on every node; return the results and the errors, both by node id.
+
+    A node that fails or does not answer within ``timeout`` seconds does not affect the others.
+    """
+    task = ray.remote(function)
+    refs = {
+        node_id: task.options(
+            num_cpus=0,
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False),
+        ).remote(*args)
+        for node_id in node_ids
+    }
+    if refs:
+        ray.wait(list(refs.values()), num_returns=len(refs), timeout=timeout)
+    results, errors = {}, {}
+    for node_id, ref in refs.items():
+        try:
+            results[node_id] = ray.get(ref, timeout=0)
+        except Exception as exc:  # Whatever is wrong with that node.
+            errors[node_id] = (str(exc).strip().splitlines() or [type(exc).__name__])[-1]
+    return results, errors
 
 
 class RayActor:

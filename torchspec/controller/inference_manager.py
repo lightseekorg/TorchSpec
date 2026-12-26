@@ -39,6 +39,7 @@ Backpressure:
 """
 
 import asyncio
+import itertools
 import time
 import traceback
 from collections import deque
@@ -56,21 +57,32 @@ MOONCAKE_BACKPRESSURE_LOG_INTERVAL = 5.0  # seconds
 
 
 class EnginePool:
-    """Round-robin engine selection with semaphore-based concurrency control."""
+    """Round-robin engine selection with semaphore-based concurrency control.
 
-    def __init__(self, engines: list, max_concurrent_per_engine: int = 1):
+    ``shard_ids`` names the capture shard each engine can read. Without it, any engine can
+    serve any sample.
+    """
+
+    def __init__(
+        self,
+        engines: list,
+        max_concurrent_per_engine: int = 1,
+        shard_ids: list[str] | None = None,
+    ):
         if not engines:
             raise ValueError("engines must be non-empty")
         self._engines = engines
-        self._next_idx = 0
+        self.sharded = shard_ids is not None
+        by_shard: dict[str | None, list] = {}
+        for engine, shard_id in zip(engines, shard_ids or [None] * len(engines), strict=True):
+            by_shard.setdefault(shard_id, []).append(engine)
+        self._next = {shard_id: itertools.cycle(group) for shard_id, group in by_shard.items()}
         self._max_concurrent = max_concurrent_per_engine * len(engines)
         self._semaphore = asyncio.Semaphore(self._max_concurrent)
 
-    def pick(self):
-        """Return the next engine in round-robin order."""
-        engine = self._engines[self._next_idx]
-        self._next_idx = (self._next_idx + 1) % len(self._engines)
-        return engine
+    def pick(self, shard_id: str | None = None):
+        """Return the next engine that has ``shard_id``, in round-robin order."""
+        return next(self._next[shard_id])
 
     @property
     def semaphore(self) -> asyncio.Semaphore:
@@ -163,7 +175,11 @@ class AsyncInferenceManager:
         self.args = args
         self.controller = controller
 
-        self._engines = EnginePool(inference_engines or [], max_concurrent_batches)
+        self._engines = EnginePool(
+            inference_engines or [],
+            max_concurrent_batches,
+            shard_ids=getattr(args, "offline_engine_shards", None),
+        )
         self._metrics = MetricsCollector()
 
         self._prompt_buffer: deque[InferenceInput] = deque()
@@ -177,7 +193,9 @@ class AsyncInferenceManager:
         self._max_pool_size = getattr(args, "max_sample_pool_size", 0)
 
         self._running = True
-        self._pending_tasks: set[asyncio.Task] = set()
+        self._pending_tasks: list[asyncio.Task] = []  # in dispatch order
+        # Replaying a capture with the same seed must train in the same order.
+        self._keep_order = getattr(args, "inference_engine_type", None) == "offline"
         self._source_dry = False
 
         self._defer_tokenization = getattr(args, "defer_tokenization", False)
@@ -307,7 +325,7 @@ class AsyncInferenceManager:
             await self._await_pool_capacity()
             entries = self._take_batch(self._batch_size)
             task = asyncio.create_task(self._dispatch_batch(entries))
-            self._pending_tasks.add(task)
+            self._pending_tasks.append(task)
 
         if (
             self._source_dry
@@ -316,13 +334,17 @@ class AsyncInferenceManager:
         ):
             await self._await_pool_capacity()
             entries = self._take_batch(self._batch_size)
-            self._pending_tasks.add(asyncio.create_task(self._dispatch_batch(entries)))
+            self._pending_tasks.append(asyncio.create_task(self._dispatch_batch(entries)))
 
     async def _collect_completed(self) -> None:
         """Wait for at least one dispatch to finish and forward results."""
-        done, self._pending_tasks = await asyncio.wait(
-            self._pending_tasks, return_when=asyncio.FIRST_COMPLETED
-        )
+        if self._keep_order:
+            await asyncio.wait(self._pending_tasks[:1])
+            done = list(itertools.takewhile(asyncio.Task.done, self._pending_tasks))
+        else:
+            await asyncio.wait(self._pending_tasks, return_when=asyncio.FIRST_COMPLETED)
+            done = [task for task in self._pending_tasks if task.done()]
+        self._pending_tasks = [task for task in self._pending_tasks if task not in done]
         for task in done:
             await self._forward_results(task.result())
 
@@ -334,8 +356,8 @@ class AsyncInferenceManager:
             )
             self._prompt_buffer.clear()
         if self._pending_tasks:
-            done, _ = await asyncio.wait(self._pending_tasks, return_when=asyncio.ALL_COMPLETED)
-            for task in done:
+            await asyncio.wait(self._pending_tasks, return_when=asyncio.ALL_COMPLETED)
+            for task in self._pending_tasks:
                 await self._forward_results(task.result())
             self._pending_tasks.clear()
 
@@ -446,40 +468,54 @@ class AsyncInferenceManager:
             "multimodal_inputs": multimodal_inputs if has_multimodal else None,
         }
 
+    def _group_by_engine(self, entries: list[InferenceInput]) -> list[tuple[Any, list[int]]]:
+        """Pick engines for a batch; return each with the positions of its entries."""
+        if not self._engines.sharded:
+            return [(self._engines.pick(), list(range(len(entries))))]
+        by_shard: dict[str, list[int]] = {}
+        for position, entry in enumerate(entries):
+            by_shard.setdefault(entry.metadata["offline_shard"], []).append(position)
+        return [(self._engines.pick(shard_id), group) for shard_id, group in by_shard.items()]
+
+    async def _generate(self, engine, kwargs: dict) -> list:
+        generate_method = (
+            engine.generate_with_decode if self._train_with_decode else engine.generate
+        )
+        return await generate_method.remote(
+            data_id=kwargs["data_ids"],
+            input_ids_ref=kwargs["input_ids_ref"],
+            packed_loss_mask_list=kwargs["packed_loss_mask_list"],
+            formatted_prompts=kwargs["formatted_prompts"],
+            return_last_hidden_states=kwargs["return_last_hidden_states"],
+            return_logits=kwargs["return_logits"],
+            multimodal_inputs=kwargs["multimodal_inputs"],
+        )
+
     async def _dispatch_batch(
         self, entries: list[InferenceInput]
     ) -> list[tuple[InferenceInput, dict | Exception]]:
-        """Send a batch to the next engine and return (entry, output) pairs."""
-        async with self._engines.semaphore:
-            kwargs = self._prepare_engine_inputs(entries)
-            engine = self._engines.pick()
+        """Send a batch to the next engine and return (entry, output) pairs.
 
+        Samples of a sharded capture go to an engine on the node that has them, so one batch
+        can use several engines. The pairs keep the order of ``entries``.
+        """
+        async with self._engines.semaphore:
+            groups = self._group_by_engine(entries)
+            calls = [
+                (engine, self._prepare_engine_inputs([entries[i] for i in positions]))
+                for engine, positions in groups
+            ]
+            t0 = time.time()
+            # One shard can fail after another has put its samples in Mooncake. Those must still
+            # reach the trainers, which delete them.
+            results = await asyncio.gather(
+                *(self._generate(*call) for call in calls), return_exceptions=True
+            )
+            finished_at = time.time()
             try:
-                if self._enable_perf_metrics:
-                    t0 = time.time()
-                generate_method = (
-                    engine.generate_with_decode if self._train_with_decode else engine.generate
-                )
-                outputs = await generate_method.remote(
-                    data_id=kwargs["data_ids"],
-                    input_ids_ref=kwargs["input_ids_ref"],
-                    packed_loss_mask_list=kwargs["packed_loss_mask_list"],
-                    formatted_prompts=kwargs["formatted_prompts"],
-                    return_last_hidden_states=kwargs["return_last_hidden_states"],
-                    return_logits=kwargs["return_logits"],
-                    multimodal_inputs=kwargs["multimodal_inputs"],
-                )
-                if self._enable_perf_metrics:
-                    now = time.time()
-                    self._batch_times.append((len(entries), now - t0, now))
-                if len(outputs) != len(entries):
-                    logger.error(
-                        f"Engine returned {len(outputs)} results for "
-                        f"{len(entries)} entries (expected equal)"
-                    )
-                    err = ValueError(f"output count mismatch: {len(outputs)} vs {len(entries)}")
-                    return [(entry, err) for entry in entries]
-                return list(zip(entries, outputs, strict=True))
+                for result in results:
+                    if isinstance(result, (RayActorError, SegmentFormatError)):
+                        raise result
             except RayActorError as e:
                 logger.critical(f"Engine actor died, terminating inference manager: {e}")
                 self._running = False
@@ -491,9 +527,26 @@ class AsyncInferenceManager:
                 self._running = False
                 await self.controller.set_inference_error.remote(str(e))
                 raise
-            except Exception as e:
-                logger.error(f"Engine dispatch failed: {e}\n{traceback.format_exc()}")
-                return [(entry, e) for entry in entries]
+
+            outputs: list = [None] * len(entries)
+            for (_, positions), result in zip(groups, results, strict=True):
+                if isinstance(result, BaseException):
+                    trace = "".join(traceback.format_exception(result))
+                    logger.error(f"Engine dispatch failed: {result}\n{trace}")
+                elif len(result) != len(positions):
+                    logger.error(
+                        f"Engine returned {len(result)} results for "
+                        f"{len(positions)} entries (expected equal)"
+                    )
+                    result = ValueError(f"output count mismatch: {len(result)} vs {len(positions)}")
+                if isinstance(result, BaseException):
+                    result = [result] * len(positions)
+                for position, output in zip(positions, result, strict=True):
+                    outputs[position] = output
+            succeeded = sum(not isinstance(output, BaseException) for output in outputs)
+            if self._enable_perf_metrics and succeeded:
+                self._batch_times.append((succeeded, finished_at - t0, finished_at))
+            return list(zip(entries, outputs, strict=True))
 
     # -- Result processing ---------------------------------------------------
 
