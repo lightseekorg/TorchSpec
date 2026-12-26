@@ -44,6 +44,12 @@ class HostBuffer:
     def ptr(self) -> int:
         return self._ptr
 
+    def view(self, nbytes: int) -> torch.Tensor:
+        """Return the first ``nbytes`` of the buffer, for a caller that fills it in place."""
+        if nbytes > self.size:
+            raise ValueError(f"Buffer overflow: need {nbytes}, have {self.size}")
+        return self._tensor[:nbytes]
+
     def copy_from_tensor(self, tensor: torch.Tensor, offset: int = 0) -> int:
         """
         Copy tensor data into this host buffer at the given offset.

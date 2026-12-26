@@ -252,7 +252,7 @@ def _eval_source_fingerprint(data_source: str, *, offline: bool) -> list | None:
         root = Path(expanded)
         if offline:
             entries = []
-            for name in ("dataset.json", "manifest.jsonl"):
+            for name in ("dataset.json", "manifest.jsonl", "journal.log"):
                 file_path = root / name
                 if file_path.is_file():
                     st = file_path.stat()
@@ -378,6 +378,8 @@ def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
         payload["sp_ulysses_size"] = int(getattr(args, "sp_ulysses_size", 1))
         payload["sp_ring_size"] = int(getattr(args, "sp_ring_size", 1))
         payload["ttt_length"] = int(getattr(args, "ttt_length", 1))
+    if offline and getattr(args, "offline_checksum", False):
+        payload["offline_checksum"] = True
     if store_last_hidden_states:
         payload["last_hidden_states_prenorm"] = _resolve_eval_last_hidden_states_prenorm(
             args, data_source, offline=offline

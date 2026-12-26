@@ -190,7 +190,8 @@ jobs:
         run: |
           python -m pytest -q -p no:cacheprovider -p tests.mooncake_cpu_stubs \
             tests/test_mooncake_async_publish.py tests/test_mooncake_connector_finished.py \
-            tests/test_mooncake_gpudirect_reads.py tests/test_dflash.py \
+            tests/test_mooncake_gpudirect_reads.py tests/test_offline_replay.py \
+            tests/test_dflash.py \
             --junit-xml=junit-mooncake.xml \
             --html=report-mooncake.html --self-contained-html
 

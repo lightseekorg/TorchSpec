@@ -50,7 +50,9 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
             mooncake_config.metadata_server,
         )
         self._mooncake_config = mooncake_config
-        self._dataset = OfflineDataset(self.args.offline_data_path)
+        self._dataset = OfflineDataset(
+            self.args.offline_data_path, checksum=getattr(self.args, "offline_checksum", False)
+        )
         configure_offline_args(self._dataset, self.args)
         rows = self._dataset.rows("train") + self._dataset.rows("eval")
         self._rows_by_id = {str(row["data_id"]): row for row in rows}
@@ -72,20 +74,21 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
         row = self._rows_by_id.get(str(data_id))
         if row is None:
             raise KeyError(f"Offline dataset has no record for data_id={data_id!r}")
-        record = self._dataset.load(row)
         key = str(uuid.uuid4())
-        tensors = {
-            name: record.get(name)
-            for name in ("input_ids", "hidden_states", "target", "last_hidden_states")
-        }
-
-        store_meta = self._mooncake_store.put(
-            key=key,
-            hidden_states=tensors["hidden_states"],
-            input_ids=tensors["input_ids"],
-            last_hidden_states=tensors["last_hidden_states"],
-            target=tensors["target"],
-        )
+        size = self._dataset.direct_read_size(row)
+        if size is not None and size <= self._mooncake_config.host_buffer_size:
+            record, store_meta = self._mooncake_store.put_from_reader(
+                key, size, lambda buffer: self._dataset.read_into(row, buffer)
+            )
+        else:
+            record = self._dataset.load(row)
+            store_meta = self._mooncake_store.put(
+                key=key,
+                hidden_states=record["hidden_states"],
+                input_ids=record["input_ids"],
+                last_hidden_states=record.get("last_hidden_states"),
+                target=record.get("target"),
+            )
 
         metadata = dict(record.get("metadata") or {})
         return {

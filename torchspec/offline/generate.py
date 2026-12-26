@@ -68,30 +68,44 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
     # A one-item dispatch lets the saving actor persist every source sample,
     # including a final partial inference batch.
     args.per_dp_rank_batch_size = 1
-    OfflineDataset(
+    dataset = OfflineDataset(
         output_dir,
         create=True,
         last_hidden_states_prenorm=args.last_hidden_states_prenorm,
         overwrite=overwrite,
+        storage=args.offline_storage_backend,
+        checksum=args.offline_checksum,
     )
 
-    _ensure_ray_initialized()
-    driver_node_id = ray.get_runtime_context().get_node_id()
-    controller = AsyncTrainingController.options(
-        runtime_env={"env_vars": get_torchspec_env_vars()},
-        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=driver_node_id, soft=False),
-    ).remote(args, 1)
-    train_size, eval_size = ray.get(
-        [controller.load_dataset.remote(args), controller.load_eval_dataset.remote(args)]
-    )
-    _save_vocab_mapping(controller, output_dir, draft_config)
+    try:
+        _ensure_ray_initialized()
+        driver_node_id = ray.get_runtime_context().get_node_id()
+        controller = AsyncTrainingController.options(
+            runtime_env={"env_vars": get_torchspec_env_vars()},
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=driver_node_id, soft=False),
+        ).remote(args, 1)
+        train_size, eval_size = ray.get(
+            [controller.load_dataset.remote(args), controller.load_eval_dataset.remote(args)]
+        )
+        # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
+        _save_vocab_mapping(controller, output_dir, draft_config)
+        if dataset.storage == "segment":
+            saved = {split: dataset.ids(split) for split in ("train", "eval")}
+            train_size, eval_size = ray.get(controller.skip_saved.remote(saved))
+            if not train_size and not eval_size:
+                ray.get(controller.shutdown.remote())
+                counts = {split: len(ids) for split, ids in saved.items()}
+                logger.info("Offline dataset at %s is already complete: %s", output_dir, counts)
+                return counts
 
-    inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
-    launch_mooncake_master(args)
-    mooncake_config = build_mooncake_config(args)
-    engines = create_inference_engines(args, inference_pg, mooncake_config)
+        inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
+        launch_mooncake_master(args)
+        mooncake_config = build_mooncake_config(args)
+        engines = create_inference_engines(args, inference_pg, mooncake_config)
+    finally:
+        dataset.close()  # the saver takes the writer lock next
 
-    saver = OfflineSavingActor.remote(output_dir, mooncake_config)
+    saver = OfflineSavingActor.remote(output_dir, mooncake_config, dataset.metadata)
     train_queues, eval_queues = ray.get(
         [controller.get_train_queues.remote(), controller.get_eval_queues.remote()]
     )
@@ -152,6 +166,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
 
         if eval_size:
             ray.get(controller.finalize_eval_dispatch.remote())
+        ray.get(saver.flush.remote())
         counts = ray.get(saver.counts.remote())
     finally:
         try:

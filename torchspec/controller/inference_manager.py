@@ -46,6 +46,7 @@ from typing import Any
 import ray
 from ray.exceptions import RayActorError
 
+from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.utils.logging import logger
 from torchspec.utils.types import InferenceInput, InferenceOutput
 
@@ -480,6 +481,12 @@ class AsyncInferenceManager:
                 return list(zip(entries, outputs, strict=True))
             except RayActorError as e:
                 logger.critical(f"Engine actor died, terminating inference manager: {e}")
+                self._running = False
+                await self.controller.set_inference_error.remote(str(e))
+                raise
+            except SegmentFormatError as e:
+                # Skipping a damaged sample would train on less data than was captured.
+                logger.critical(f"Offline replay failed, terminating inference manager: {e}")
                 self._running = False
                 await self.controller.set_inference_error.remote(str(e))
                 raise
