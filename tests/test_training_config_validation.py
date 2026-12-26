@@ -124,6 +124,12 @@ def test_load_config_rejects_zero_max_grad_norm():
         load_config(base_config=base)
 
 
+def test_load_config_rejects_nan_max_grad_norm():
+    """A NaN clipping bound corrupts finite gradients after their norm is measured."""
+    with pytest.raises(ValueError, match="max_grad_norm"):
+        load_config(cli_args=["training.max_grad_norm=.nan"])
+
+
 def test_load_config_rejects_negative_max_grad_norm():
     """Negative max_grad_norm sign-flips grads (silent gradient ascent); reject at load."""
     base = _resolved_training_config(max_grad_norm=-0.5)

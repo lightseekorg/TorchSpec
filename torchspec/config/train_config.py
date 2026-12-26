@@ -335,7 +335,8 @@ def _validate_training_numeric_config(config: DictConfig) -> None:
             f"learning_rate must be > 0 (got {config.training.learning_rate}); "
             f"0 yields silent flat loss (untrained checkpoint), <0 hits a late assert"
         )
-    if config.training.max_grad_norm <= 0:
+    # NaN slips past <= 0 and corrupts finite gradients during clipping.
+    if not (config.training.max_grad_norm > 0):
         raise ValueError(
             f"max_grad_norm must be > 0 (got {config.training.max_grad_norm}); "
             f"0 zeroes all grads (silent flat loss), <0 sign-flips grads (silent gradient ascent)"
