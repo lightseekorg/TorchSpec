@@ -11,6 +11,7 @@ import errno
 import fcntl
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,34 @@ def _sync_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _lock_journal(fd: int, root: Path) -> None:
+    """Take the writer lock of the dataset, which lasts until ``fd`` is closed."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise RuntimeError(f"Another process is writing to {root}") from exc
+    except OSError as exc:
+        if exc.errno not in (errno.ENOLCK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        logger.warning(
+            "The filesystem of %s has no file locks; make sure only one process writes to it", root
+        )
+
+
+def remove_dataset(root: Path) -> None:
+    """Delete a dataset directory unless another process is writing segments to it."""
+    try:
+        fd = os.open(root / JOURNAL_FILE, os.O_RDWR)
+    except FileNotFoundError:
+        shutil.rmtree(root)
+        return
+    try:
+        _lock_journal(fd, root)
+        shutil.rmtree(root)
     finally:
         os.close(fd)
 
@@ -130,14 +159,7 @@ class SegmentStore:
         self.segments_dir.mkdir(exist_ok=True)
         fd = os.open(self.journal_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError(f"Another process is writing to {self.root}") from exc
-            except OSError as exc:
-                # Some network filesystems have no locks; write without one there.
-                if exc.errno not in (errno.ENOLCK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
-                    raise
+            _lock_journal(fd, self.root)
             if os.fstat(fd).st_size != self._journal_size:
                 raise RuntimeError(f"{self.root} changed after it was opened; reopen it")
             os.ftruncate(fd, self._journal_end)
@@ -225,6 +247,7 @@ class SegmentStore:
         frame = encode_frame(self._next_seq, self._pending)
         try:
             os.fsync(self._segment_fd)
+            self._check_journal_unchanged()
             _write_all(self._journal_fd, frame, self._journal_end)
             os.fsync(self._journal_fd)
         except BaseException:
@@ -236,6 +259,16 @@ class SegmentStore:
         self.entries += self._pending
         self._pending = []
         self._pending_bytes = 0
+
+    def _check_journal_unchanged(self) -> None:
+        """Catch a second writer or an overwrite where the filesystem has no locks."""
+        ours = os.fstat(self._journal_fd)
+        try:
+            unchanged = os.path.samestat(ours, os.stat(self.journal_path))
+        except FileNotFoundError:
+            unchanged = False
+        if not unchanged or ours.st_size != self._journal_end:
+            raise RuntimeError(f"Another process changed {self.root} during this capture")
 
     def load(self, entry: dict[str, Any]) -> dict[str, Any]:
         return self.read_into(entry, torch.empty(entry["length"], dtype=torch.uint8))

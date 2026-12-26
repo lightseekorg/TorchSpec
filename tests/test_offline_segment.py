@@ -1,5 +1,6 @@
 """Tests for the segment storage backend of offline datasets."""
 
+import errno
 import json
 import os
 import subprocess
@@ -16,7 +17,7 @@ from omegaconf import OmegaConf
 from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.offline import segment_store
 from torchspec.offline.dataset import OfflineDataset
-from torchspec.offline.segment_format import SegmentFormatError, scan_journal
+from torchspec.offline.segment_format import SegmentFormatError, encode_frame, scan_journal
 
 
 def _tensors(index, seq_len=5):
@@ -386,6 +387,68 @@ def test_only_one_writer_at_a_time(tmp_path):
     first.close()
     with pytest.raises(RuntimeError, match="changed after it was opened"):
         _append(second, 1)
+
+
+def test_without_file_locks_a_second_writer_fails_instead_of_losing_samples(tmp_path, monkeypatch):
+    def no_locks(*_args):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(segment_store.fcntl, "flock", no_locks)
+    first, second = _create(tmp_path), _create(tmp_path)
+    _append(first, 0)
+    _append(second, 1)
+    second.close()
+
+    with pytest.raises(RuntimeError, match="Another process changed"):
+        first.close()
+    _assert_samples(tmp_path, [1])
+
+
+def test_overwrite_refuses_a_dataset_that_is_being_written(tmp_path):
+    writer = _create(tmp_path)
+    _append(writer, 0)
+
+    with pytest.raises(RuntimeError, match="Another process is writing"):
+        _create(tmp_path, overwrite=True)
+    _append(writer, 1)
+    writer.close()
+    _assert_samples(tmp_path, range(2))
+
+    _create(tmp_path, overwrite=True)
+    _assert_samples(tmp_path, [])
+
+
+def test_without_file_locks_an_overwritten_writer_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        segment_store.fcntl, "flock", MagicMock(side_effect=OSError(errno.ENOSYS, "no locks"))
+    )
+    writer = _create(tmp_path)
+    _append(writer, 0)
+    _create(tmp_path, overwrite=True)
+
+    with pytest.raises(RuntimeError, match="Another process changed"):
+        writer.close()
+
+
+@pytest.mark.parametrize("lost", ["all", "first page", "last page"])
+def test_a_commit_whose_data_a_host_crash_lost_is_unfinished(lost):
+    """Some filesystems keep a file's new size after a crash but leave zeros for its data."""
+    entries = [{"data_id": f"sample-{index}"} for index in range(200)]
+    journal = encode_frame(0, entries[:1])
+    frame = encode_frame(1, entries)
+    data = bytearray(journal + frame)
+    assert len(data) > 4096
+    start, end = {
+        "all": (len(journal), len(data)),
+        "first page": (len(journal), 4096),
+        "last page": (4096, len(data)),
+    }[lost]
+    data[start:end] = bytes(end - start)
+
+    commits, committed = scan_journal(bytes(data))
+
+    assert commits == [entries[:1]]
+    assert committed == len(journal)
 
 
 def test_storage_backend_must_match_an_existing_dataset(tmp_path):

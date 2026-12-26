@@ -42,6 +42,7 @@ MARKER_MAGIC = b"TSJC"
 FRAME_VERSION = 1
 # magic, version, reserved, sequence number, body length
 FRAME_HEADER = struct.Struct(">4sHHQQ")
+_PAGE_SIZE = 4096
 # magic, sequence number, sha256
 FRAME_MARKER = struct.Struct(">4sQ32s")
 
@@ -217,9 +218,22 @@ def scan_journal(data: bytes) -> tuple[list[list[dict[str, Any]]], int]:
                 f"journal is damaged at byte {offset}: a complete commit follows the damage"
             )
         probe = data.find(FRAME_MAGIC, probe + 1)
-    if _reaches_frame_end(data, offset):
+    if _reaches_frame_end(data, offset) and not _has_unwritten_page(data, offset):
         raise SegmentFormatError(f"journal is damaged at byte {offset}, in its last commit")
     return commits, offset
+
+
+def _has_unwritten_page(data: bytes, offset: int) -> bool:
+    """Whether a page of ``data`` from ``offset`` is all zeros, which no page of a frame is.
+
+    After a host crash, a file can have its new size but zeros for data that was not synced.
+    """
+    while offset < len(data):
+        end = min(align_up(offset + 1, _PAGE_SIZE), len(data))
+        if not any(data[offset:end]):
+            return True
+        offset = end
+    return False
 
 
 def _reaches_frame_end(data: bytes, offset: int) -> bool:

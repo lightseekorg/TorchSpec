@@ -5,14 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from torchspec.offline.segment_store import SegmentStore, segment_layout
+from torchspec.offline.segment_store import SegmentStore, remove_dataset, segment_layout
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -46,7 +45,7 @@ class OfflineDataset:
                 "inference.offline.checksum requires inference.offline.storage_backend=segment"
             )
         if overwrite and self.root.exists():
-            shutil.rmtree(self.root)
+            remove_dataset(self.root)
 
         metadata_path = self.root / "dataset.json"
         if create and not metadata_path.exists():
