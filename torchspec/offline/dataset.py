@@ -478,7 +478,10 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     # A config that names no layers trains on whichever ones were captured.
     expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
     captured = _saved_layers(recorded)
-    expected = _saved_layers({**recorded, "aux_hidden_states_layers": expected})
+    if not hasattr(getattr(args, "draft_model_config_obj", None), "target_layer_ids"):
+        # These drafts train on what the engine saved for the list. DFlash-family ones need all of
+        # it, because their input size follows target_layer_ids.
+        expected = _saved_layers({**recorded, "aux_hidden_states_layers": expected})
     if expected and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "

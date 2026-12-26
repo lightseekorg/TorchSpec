@@ -11,6 +11,7 @@ from omegaconf import OmegaConf
 from PIL import Image
 
 from torchspec.controller.training_controller import AsyncTrainingController
+from torchspec.models.draft.dflash import DFlashConfig
 from torchspec.offline.dataset import (
     OfflineDataset,
     capture_settings,
@@ -255,6 +256,20 @@ def test_resume_refuses_an_engine_that_saves_other_layers(tmp_path, storage, bef
     _open(tmp_path / "same", storage, args(before, layers[:-1])).close()
     _open(tmp_path / "same", storage, args(now, layers[:-1])).close()
     assert "engine" in warnings.pop()
+
+
+def test_a_dflash_draft_needs_every_layer_it_names(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    layers = [1, 17, 32, 35]  # vLLM saves 35, the final layer, apart.
+    settings = dict(target_model_path=str(tmp_path), draft_model_config_obj=DFlashConfig())
+    capture = _args(**settings, aux_hidden_states_layers=layers, inference_engine_type="vllm")
+    dataset = _open(tmp_path / "data", "pt", capture)
+
+    training = _args(**settings, aux_hidden_states_layers=layers)
+    with pytest.raises(ValueError, match=r"layers \[1, 17, 32\], but training expects"):
+        check_training_capture(dataset, training)
+    training.aux_hidden_states_layers = layers[:-1]
+    assert check_training_capture(dataset, training) == []
 
 
 def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):
