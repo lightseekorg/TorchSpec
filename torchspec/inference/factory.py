@@ -31,6 +31,7 @@ from ray.util.scheduling_strategies import (
 )
 
 from torchspec.offline.shards import SHARD_INDEX_FILE, ShardIndex, load_shard_index, read_shard
+from torchspec.ray.ray_actor import try_on_nodes
 from torchspec.transfer.mooncake.helpers import calculate_eagle3_buffer_size
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
@@ -154,28 +155,20 @@ def _warn_if_step_may_not_fit(args, mooncake_config, sample_size: int) -> None:
 
 def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     """Return the id of the one live node that holds each shard with samples, in index order."""
-    nodes = [node for node in ray.nodes() if node["Alive"]]
-    probe = ray.remote(read_shard)
-    found = ray.get(
-        [
-            probe.options(
-                num_cpus=0,
-                scheduling_strategy=NodeAffinitySchedulingStrategy(
-                    node_id=node["NodeID"], soft=False
-                ),
-            ).remote(data_path)
-            for node in nodes
-        ],
-        timeout=300,
-    )
-    digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
-    holders: dict[str, list[dict]] = {
-        shard["shard_id"]: [] for shard in index.shards_with_samples()
+    addresses = {
+        node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes() if node["Alive"]
     }
-    for node, shard in zip(nodes, found, strict=True):
+    found, errors = try_on_nodes(read_shard, addresses, data_path)
+    # A node that has nothing to do with training may be unable to answer.
+    unknown = [f"{addresses[node]} ({error})" for node, error in errors.items()]
+    if unknown:
+        logger.warning("Could not look for a shard of %s on: %s", data_path, "; ".join(unknown))
+    digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
+    holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
+    for node, shard in found.items():
         if shard is None:
             continue
-        shard_id, address = shard["shard_id"], node["NodeManagerAddress"]
+        shard_id, address = shard["shard_id"], addresses[node]
         if digests.get(shard_id) != shard["digest"]:
             raise ValueError(
                 f"Node {address} holds {shard_id} of another capture than the one that "
@@ -187,12 +180,15 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     missing = [shard_id for shard_id, held_by in holders.items() if not held_by]
     if missing:
         lost = sum(row["shard_id"] in missing for row in index.entries)
-        raise ValueError(
+        message = (
             f"No live node holds {', '.join(missing)} at {data_path}, so {lost} of "
             f"{len(index.entries)} samples are missing"
         )
+        if unknown:
+            message += f". These nodes did not answer and may hold them: {'; '.join(unknown)}"
+        raise ValueError(message)
     repeated = {
-        shard_id: [node["NodeManagerAddress"] for node in held_by]
+        shard_id: [addresses[node] for node in held_by]
         for shard_id, held_by in holders.items()
         if len(held_by) > 1
     }
@@ -201,7 +197,7 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             f"Several nodes hold the same shard at {data_path}: {repeated}. Each shard must be on "
             "the local disk of one node, not on storage that the nodes share."
         )
-    return [held_by[0]["NodeID"] for held_by in holders.values()]
+    return [held_by[0] for held_by in holders.values()]
 
 
 def _prepare_offline_replay_engines(

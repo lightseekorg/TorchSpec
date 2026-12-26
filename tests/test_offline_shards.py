@@ -5,7 +5,7 @@ import json
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
@@ -26,6 +26,7 @@ from torchspec.offline.shards import (
     write_shard,
     write_shard_index,
 )
+from torchspec.ray import ray_actor
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPTURE = {
@@ -371,25 +372,40 @@ def test_a_damaged_sample_in_any_shard_stops_training(tmp_path, monkeypatch):
 
 
 def _locate(monkeypatch, index, directories):
-    """Find the shards on fake Ray nodes that each see their own directory."""
+    """Find the shards on fake Ray nodes that each see their own directory.
+
+    An exception in place of a directory is what that node raises.
+    """
 
     class Probe:
         def options(self, *, scheduling_strategy, **kwargs):
             assert "runtime_env" not in kwargs  # it has HF_TOKEN, and this runs on every node
-            node = directories[scheduling_strategy.node_id]
-            return SimpleNamespace(remote=lambda _path: read_shard(node))
+            return SimpleNamespace(remote=lambda _path: directories[scheduling_strategy.node_id])
+
+    def get(refs, timeout):
+        if isinstance(refs, list):
+            return [get(ref, timeout) for ref in refs]
+        if isinstance(refs, Exception):
+            raise refs
+        return read_shard(refs)
 
     nodes = [
         {"NodeID": name, "NodeManagerAddress": f"ip-{name}", "Alive": True} for name in directories
     ]
     nodes.append({"NodeID": "dead", "NodeManagerAddress": "ip-dead", "Alive": False})
     fake_ray = SimpleNamespace(
-        nodes=lambda: nodes, remote=lambda _function: Probe(), get=lambda refs, timeout: refs
+        nodes=lambda: nodes,
+        remote=lambda _function: Probe(),
+        wait=lambda refs, **_kwargs: (refs, []),
+        get=get,
     )
-    monkeypatch.setattr(factory, "ray", fake_ray)
-    monkeypatch.setattr(
-        factory, "NodeAffinitySchedulingStrategy", lambda node_id, soft: Namespace(node_id=node_id)
-    )
+    for module in (factory, ray_actor):
+        monkeypatch.setattr(module, "ray", fake_ray)
+        monkeypatch.setattr(
+            module,
+            "NodeAffinitySchedulingStrategy",
+            lambda node_id, soft: Namespace(node_id=node_id),
+        )
     return factory._locate_shards("/data/capture", index)
 
 
@@ -424,3 +440,18 @@ def test_missing_repeated_and_mixed_shards_are_refused(tmp_path, monkeypatch):
         _locate(monkeypatch, index, {"x": nodes[0], "y": nodes[1], "z": nodes[1]})
     with pytest.raises(ValueError, match="Node ip-y holds shard-01 of another capture"):
         _locate(monkeypatch, index, {"x": nodes[0], "y": other})
+
+
+def test_a_node_that_cannot_answer_matters_only_if_a_shard_is_missing(tmp_path, monkeypatch):
+    nodes = _sharded(tmp_path)
+    index = load_shard_index(nodes[0])
+    broken = RuntimeError("Traceback\nModuleNotFoundError: No module named 'torchspec'")
+    warning = MagicMock()
+    monkeypatch.setattr(factory.logger, "warning", warning)
+
+    found = _locate(monkeypatch, index, {"other": broken, "x": nodes[1], "y": nodes[0]})
+    assert found == ["y", "x"]
+    assert "ip-other (ModuleNotFoundError" in str(warning.call_args)
+
+    with pytest.raises(ValueError, match="No live node holds shard-01 .*may hold them: ip-x "):
+        _locate(monkeypatch, index, {"x": broken, "y": nodes[0]})
