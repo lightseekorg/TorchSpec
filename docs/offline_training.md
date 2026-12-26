@@ -37,13 +37,25 @@ python -m torchspec.train_entry \
   --config configs/sglang_qwen3_8b_dflash.yaml \
   inference.inference_engine_type=offline \
   inference.offline.data_path=outputs/qwen3-8b-dflash-offline-1000 \
-  inference.offline.num_engines=1 \
   training.training_num_gpus_per_node=1 \
   output_dir=outputs/qwen3-8b-dflash-offline-dev
 ```
 
 This uses one GPU for training and does not start an inference engine. The
 saved dataset can be reused for as many training runs as needed.
+
+Two replay workers load the saved samples and send them to the trainers through
+Mooncake. Set `inference.offline.num_engines` to change the number.
+
+- **They run on the node that starts training,** so the dataset only has to be there.
+  Trainers can be on any node.
+- **They share `mooncake.global_segment_size`.** Each worker gets an equal part, or more
+  if its part would not hold a full `inference.inference_batch_size` of the largest samples.
+- **The training order does not depend on the number of workers.** Samples reach the
+  trainers in the order they were requested.
+
+If training waits for data, raise `inference.inference_batch_size` first when it is 1. A
+worker then reads the next sample while the last one is being copied into Mooncake.
 
 ## Choose a storage backend
 

@@ -9,6 +9,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from torchspec.config.mooncake_config import MooncakeConfig
+from torchspec.config.train_config import config_to_flat_args, load_config
+from torchspec.inference.factory import _prepare_offline_replay_engines, _replay_segment_size
 from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
     OfflineDataset,
@@ -636,30 +639,61 @@ def test_training_rejects_missing_checksums_before_starting_ray(tmp_path):
         train_async_no_generation(args)
 
 
-def test_factory_creates_cpu_replay_actors(tmp_path):
+def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_path):
     args, _writer = _write_dataset(tmp_path)
     args.offline_num_engines = 2
+    args.inference_batch_size = 1
+    node_id = "a" * 56
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock(), MagicMock()]
 
     with (
         patch("torchspec.inference.factory.ray.remote", return_value=actor_class),
+        patch("torchspec.inference.factory.ray.get_runtime_context") as context,
         patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
     ):
-        from torchspec.inference.factory import _prepare_offline_replay_engines
-
-        engines, refs = _prepare_offline_replay_engines(args, MagicMock())
+        context.return_value.get_node_id.return_value = node_id
+        config = MooncakeConfig(global_segment_size="8GB", host_buffer_size="1GB")
+        engines, refs = _prepare_offline_replay_engines(args, config)
 
     assert len(engines) == 2
     assert len(refs) == 2
     for call in actor_class.options.call_args_list:
         assert call.kwargs["num_gpus"] == 0
         assert call.kwargs["num_cpus"] == 1
+        assert call.kwargs["scheduling_strategy"].node_id == node_id
+        assert not call.kwargs["scheduling_strategy"].soft
+    for engine in engines:
+        used = engine.init.remote.call_args.kwargs["mooncake_config"]
+        assert used.global_segment_size == 4 * 1024**3
+    assert config.global_segment_size == 8 * 1024**3
+
+
+@pytest.mark.parametrize(
+    ("total", "engines", "batch_size", "expected"),
+    [
+        (64, 2, 4, 32),
+        (64, 1, 4, 64),
+        (10, 2, 4, 8),  # half would not hold a batch of 4 samples of 2
+        (6, 2, 4, 6),  # never more than configured for one engine
+    ],
+)
+def test_replay_engines_share_the_configured_memory(total, engines, batch_size, expected):
+    config = SimpleNamespace(global_segment_size=total, host_buffer_size=2)
+    assert _replay_segment_size(config, engines, batch_size) == expected
+
+
+def test_offline_training_uses_two_replay_engines_by_default(tmp_path):
+    config = load_config(
+        cli_args=[
+            "inference.inference_engine_type=offline",
+            f"inference.offline.data_path={tmp_path}",
+        ]
+    )
+    assert config_to_flat_args(config).offline_num_engines == 2
 
 
 def test_offline_training_is_selected_by_engine_type(tmp_path):
-    from torchspec.config.train_config import config_to_flat_args, load_config
-
     config = load_config(
         cli_args=[
             "inference.inference_engine_type=offline",

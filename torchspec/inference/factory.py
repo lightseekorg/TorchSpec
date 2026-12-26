@@ -20,8 +20,13 @@
 
 """Inference engine creation and initialization with Ray placement groups."""
 
+import dataclasses
+
 import ray
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+from ray.util.scheduling_strategies import (
+    NodeAffinitySchedulingStrategy,
+    PlacementGroupSchedulingStrategy,
+)
 
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
@@ -105,22 +110,41 @@ def prepare_inference_engines(args, inference_pg, mooncake_config, engine_group:
     return engines, init_refs
 
 
+def _replay_segment_size(mooncake_config, num_engines: int, batch_size: int) -> int:
+    """Split the configured Mooncake memory between replay engines."""
+    total = mooncake_config.global_segment_size
+    # An engine that cannot hold a whole batch waits for space that is never freed.
+    batch = batch_size * mooncake_config.host_buffer_size
+    return min(total, max(total // num_engines, batch))
+
+
 def _prepare_offline_replay_engines(
     args, mooncake_config, engine_group: int = 0
 ) -> tuple[list, list]:
     """Create CPU replay actors; they do not consume inference placement GPUs."""
     from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
 
-    num_engines = getattr(args, "offline_num_engines", 1)
+    num_engines = args.offline_num_engines
     if num_engines <= 0:
         raise ValueError("inference.offline.num_engines must be positive")
     ReplayRayActor = ray.remote(OfflineReplayEngine)
     env_vars = get_torchspec_env_vars()
+    mooncake_config = dataclasses.replace(
+        mooncake_config,
+        global_segment_size=_replay_segment_size(
+            mooncake_config, num_engines, args.inference_batch_size
+        ),
+    )
+    # The capture may be on a local disk, and this node has already read it for validation.
+    scheduling = NodeAffinitySchedulingStrategy(
+        node_id=ray.get_runtime_context().get_node_id(), soft=False
+    )
     engines = [
         ReplayRayActor.options(
             num_cpus=1,
             num_gpus=0,
             runtime_env={"env_vars": env_vars},
+            scheduling_strategy=scheduling,
         ).remote(args=args, rank=rank, engine_group=engine_group)
         for rank in range(num_engines)
     ]
