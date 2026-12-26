@@ -960,6 +960,30 @@ def test_max_sample_size_is_measured_from_the_largest_saved_sample(tmp_path, sto
     assert writer.max_sample_size() == args.offline_max_sample_size
 
 
+def _pt_capture(root):
+    writer = OfflineDataset(root, create=True, last_hidden_states_prenorm=True, storage="pt")
+    writer.append("train", data_id="a", tensors=_tensors(), packed_loss_mask=None)
+    writer.close()
+    return root / writer.rows("train")[0]["file"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "directory", "parent is a file", "outside"])
+def test_opening_a_pt_capture_rejects_a_sample_that_is_not_its_file(tmp_path, problem):
+    root = tmp_path / "capture"
+    sample = _pt_capture(root)
+    sample.rename(tmp_path / "moved.pt")
+    if problem == "directory":
+        sample.mkdir()
+    elif problem == "parent is a file":
+        sample.parent.rmdir()
+        sample.parent.touch()
+    elif problem == "outside":
+        sample.symlink_to(tmp_path / "moved.pt")
+
+    with pytest.raises(FileNotFoundError, match="Offline sample not found"):
+        OfflineDataset(root)
+
+
 @pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])
 def test_warns_when_a_training_step_may_not_fit_in_mooncake(accumulation_steps, warns):
     config = MooncakeConfig(global_segment_size="1GB")
