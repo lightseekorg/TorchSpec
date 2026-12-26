@@ -19,6 +19,7 @@ from torchspec.offline import segment_store
 from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.segment_format import (
     FRAME_HEADER,
+    FRAME_MARKER,
     SegmentFormatError,
     encode_frame,
     scan_journal,
@@ -632,6 +633,31 @@ def test_without_file_locks_a_stale_writer_cannot_add_to_the_replacement(tmp_pat
     _append(stale, 0)
     with pytest.raises(RuntimeError, match="Another process changed"):
         stale.close()
+    _assert_samples(tmp_path, [])
+
+
+def test_an_end_marker_before_a_lost_page_still_ends_a_frame():
+    """Only the end of the first commit's body and the magic of its end marker are left."""
+    empty = encode_frame(0, [{"data_id": ""}])
+    padding = 8192 - (len(empty) - FRAME_MARKER.size + 4)
+    data = bytearray(encode_frame(0, [{"data_id": "x" * padding}]))
+    assert data[8188:8192] == b"TSJC"
+    data += encode_frame(1, [{"data_id": "y" * 5000}])
+    data[:4096] = bytes(4096)
+    data[8192:] = bytes(len(data) - 8192)
+
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        scan_journal(bytes(data))
+
+
+def test_commit_fails_when_its_segment_file_was_deleted(tmp_path):
+    writer = _create(tmp_path)
+    _append(writer, 0)
+    (segment,) = (tmp_path / "segments").iterdir()
+    segment.unlink()
+
+    with pytest.raises(RuntimeError, match="Another process changed"):
+        writer.close()
     _assert_samples(tmp_path, [])
 
 

@@ -308,6 +308,7 @@ class SegmentStore:
             or not _is_current_file(self._journal_fd, self.journal_path)
             # An overwrite keeps the journal but replaces this directory.
             or not _is_current_file(self._segments_dir_fd, self.segments_dir)
+            or not _is_current_file(self._segment_fd, self.segments_dir / self._segment_name)
         ):
             raise RuntimeError(f"Another process changed {self.root} during this capture")
 

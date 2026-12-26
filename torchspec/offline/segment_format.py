@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import struct
 import zlib
 from dataclasses import dataclass
@@ -42,6 +43,8 @@ MARKER_MAGIC = b"TSJC"
 FRAME_VERSION = 1
 # magic, version, reserved, sequence number, body length
 FRAME_HEADER = struct.Struct(">4sHHQQ")
+# How ``encode_frame`` ends every body.
+_FRAME_BODY_END = re.compile(rb'\],"seq":\d+\}$')
 _PAGE_SIZE = 4096
 # magic, sequence number, sha256
 FRAME_MARKER = struct.Struct(">4sQ32s")
@@ -242,12 +245,14 @@ def _find_magic(data: bytes, magic: bytes, offset: int, lost_pages: list[int]) -
     """Return where a frame header or end marker starts at or after ``offset``, or -1.
 
     A sample's name can contain the magic, but JSON never has the zero byte that follows it in
-    a frame. A zero from a lost page proves nothing, so such a match does not count.
+    a frame. A zero from a lost page proves nothing, so such a match counts only after the end of
+    a frame body, whose unescaped quotes cannot be part of a name.
     """
     found = data.find(magic + b"\0", offset)
     while found != -1:
         zero = found + len(magic)
-        if max(offset, zero // _PAGE_SIZE * _PAGE_SIZE) not in lost_pages:
+        is_lost = max(offset, zero // _PAGE_SIZE * _PAGE_SIZE) in lost_pages
+        if not is_lost or _FRAME_BODY_END.search(data[max(offset, found - 40) : found]):
             return found
         found = data.find(magic + b"\0", found + 1)
     return -1
