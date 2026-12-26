@@ -189,9 +189,11 @@ jobs:
           done
           docker buildx imagetools create \
             --tag "${IMAGE}:${IMMUTABLE_TAG}" \
-            --tag "${IMAGE}:${MOVING_TAG}" \
             --tag "${IMAGE}:${ALIAS_TAG}" \
             "${refs[@]}"
+          # Tags are pushed one by one. The next scheduled run reads this one to decide
+          # whether to build, so move it only after the others succeed.
+          docker buildx imagetools create --tag "${IMAGE}:${MOVING_TAG}" "${refs[@]}"
 
       - name: Publish job summary
         env:
