@@ -415,9 +415,9 @@ def test_short_wsd_runs_with_positive_default_ratio_clamp_to_one_decay_step(
 
 @pytest.mark.parametrize(
     ("ratio", "total_steps"),
-    [(0.0, 4), (0.0, 100), (-0.05, 4), (-0.2, 100), (1.5, 10)],
+    [(0.0, 4), (0.0, 100), (-0.05, 4), (-0.2, 100)],
 )
-def test_wsd_zero_negative_or_oversized_ratio_still_rejected(ratio: float, total_steps: int):
+def test_wsd_zero_or_negative_ratio_still_rejected(ratio: float, total_steps: int):
     cfg = TrainingConfig(
         lr_decay_style="WSD",
         wsd_decay_ratio=ratio,
@@ -438,6 +438,19 @@ def test_wsd_zero_negative_or_oversized_ratio_still_rejected(ratio: float, total
                 wsd_decay_steps=wsd_steps,
                 wsd_decay_style=wsd_style,
             )
+
+
+def test_wsd_can_decay_for_the_entire_run():
+    cfg = TrainingConfig(lr_decay_style="WSD", lr_wsd_decay_ratio=1.0)
+    assert lr_mod.resolve_wsd_decay_params(cfg, total_steps=4) == (4, "cosine")
+
+
+@pytest.mark.parametrize("prefer_dflash_keys", [True, False])
+@pytest.mark.parametrize("ratio", [math.nextafter(1.0, math.inf), 1.1, 1.5])
+def test_wsd_rejects_oversized_ratio_before_truncation(prefer_dflash_keys: bool, ratio: float):
+    cfg = TrainingConfig(lr_decay_style="WSD", wsd_decay_ratio=ratio, lr_wsd_decay_ratio=ratio)
+    with pytest.raises(ValueError, match="wsd_decay_ratio"):
+        lr_mod.resolve_wsd_decay_params(cfg, total_steps=4, prefer_dflash_keys=prefer_dflash_keys)
 
 
 @pytest.mark.parametrize("bad_ratio", [float("nan"), float("inf"), -float("inf"), True])

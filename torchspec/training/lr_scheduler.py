@@ -318,12 +318,15 @@ def resolve_wsd_decay_params(
     if isinstance(wsd_ratio, bool) or not math.isfinite(float(wsd_ratio)):
         raise ValueError(f"wsd_decay_ratio must be a finite number, got {wsd_ratio!r}")
     wsd_ratio_f = float(wsd_ratio)
+    # Truncating first can hide an oversized ratio (e.g. int(4 * 1.1) == 4).
+    if wsd_ratio_f > 1.0:
+        raise ValueError(f"wsd_decay_ratio must be <= 1, got {wsd_ratio!r}")
     if wsd_style is None:
         wsd_style = "cosine"
     wsd_decay_steps = int(wsd_ratio_f * total_steps)
     if wsd_ratio_f > 0.0:
         # Short runs (e.g. 1-4 steps with default 0.2 ratio) floor to 0; keep positive ratios valid
-        # while still letting zero, negative, or oversized ratios fail validation.
+        # while still letting zero or negative steps fail scheduler validation.
         wsd_decay_steps = max(1, wsd_decay_steps)
     return wsd_decay_steps, wsd_style
 
