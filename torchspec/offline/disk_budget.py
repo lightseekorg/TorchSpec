@@ -77,8 +77,10 @@ class DiskBudget:
     def check_overwrite(self, root: Path, new_bytes: int) -> None:
         """Like :meth:`check`, for the state after everything in ``root`` is deleted."""
         # A larger file holds one sample, and the new samples may be as large as the old ones.
-        old_files = [path.lstat().st_size for path in root.glob("*/*")]
-        new_bytes = max([new_bytes, *old_files])
+        for pattern in ("segments/*.dat", "samples/*.pt"):
+            # A linked sample counts with the size of its target.
+            sizes = [path.stat().st_size for path in root.glob(pattern) if path.is_file()]
+            new_bytes = max([new_bytes, *sizes])
         free = free_disk_bytes(root)
         try:
             if not free:

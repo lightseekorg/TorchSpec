@@ -105,7 +105,7 @@ again without `--overwrite` to capture the rest. If there is still no room for a
 checked when it is saved.
 
 `--overwrite` deletes nothing if there would be no room for a file of 1 GiB, or of the old
-dataset's largest file, even without the old dataset. It cannot tell in advance that the new
+dataset's largest sample file, even without the old dataset. It cannot tell in advance that the new
 samples are larger than that, or that a filesystem snapshot or a reflinked copy still holds the
 old files' space. It also deletes nothing when the disk has no free space at all.
 

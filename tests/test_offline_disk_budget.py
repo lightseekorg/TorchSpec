@@ -190,15 +190,23 @@ def test_an_overwrite_does_not_count_the_files_of_a_linked_directory(tmp_path, m
     assert _saved(root) == COUNT
 
 
-def test_an_overwrite_needs_room_for_samples_as_large_as_the_old_ones(tmp_path):
+@pytest.mark.parametrize("linked", [False, True])
+def test_an_overwrite_needs_room_for_samples_as_large_as_the_old_ones(tmp_path, linked):
     dataset = _open(tmp_path)
     _append(dataset, 0, seq_len=2000)
     dataset.close()
     size = _used(tmp_path)
     assert size > 2 * SEGMENT
+    if linked:
+        path = next((tmp_path / "segments").iterdir())
+        path.rename(tmp_path / "target")
+        path.symlink_to(tmp_path / "target")
     with pytest.raises(DiskFullError, match="Not overwriting"):
         _open(tmp_path, DiskBudget(limit_gb=2 * SEGMENT / GIB), overwrite=True)
     assert OfflineDataset(tmp_path).count("train") == 1
+    # A large file that is no sample does not matter.
+    (tmp_path / "checkpoints").mkdir()
+    (tmp_path / "checkpoints" / "model.pt").write_bytes(bytes(2 * size))
     _open(tmp_path, DiskBudget(limit_gb=size / GIB), overwrite=True).close()
     assert OfflineDataset(tmp_path).count("train") == 0
 
