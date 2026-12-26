@@ -201,7 +201,7 @@ def test_an_overwrite_needs_room_for_samples_as_large_as_the_old_ones(tmp_path, 
         path = next((tmp_path / "segments").iterdir())
         path.rename(tmp_path / "target")
         path.symlink_to(tmp_path / "target")
-    with pytest.raises(DiskFullError, match="Not overwriting"):
+    with pytest.raises(DiskFullError, match="files deleted: .* the largest old sample's"):
         _open(tmp_path, DiskBudget(limit_gb=2 * SEGMENT / GIB), overwrite=True)
     assert OfflineDataset(tmp_path).count("train") == 1
     # A large file that is no sample does not matter.
@@ -209,6 +209,15 @@ def test_an_overwrite_needs_room_for_samples_as_large_as_the_old_ones(tmp_path, 
     (tmp_path / "checkpoints" / "model.pt").write_bytes(bytes(2 * size))
     _open(tmp_path, DiskBudget(limit_gb=size / GIB), overwrite=True).close()
     assert OfflineDataset(tmp_path).count("train") == 0
+
+
+def test_an_overwrite_of_pt_samples_allows_for_the_padding_of_a_segment(tmp_path):
+    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+    _append(dataset, 0, seq_len=2000)
+    size = next((tmp_path / "samples").iterdir()).stat().st_size
+    with pytest.raises(DiskFullError, match="Not overwriting"):
+        _open(tmp_path, DiskBudget(limit_gb=size / GIB), overwrite=True)
+    assert OfflineDataset(tmp_path).count("train") == 1
 
 
 def test_an_overwrite_on_a_disk_without_free_space_is_refused(tmp_path, monkeypatch):

@@ -77,24 +77,32 @@ class DiskBudget:
     def check_overwrite(self, root: Path, new_bytes: int) -> None:
         """Like :meth:`check`, for the state after everything in ``root`` is deleted."""
         # A larger file holds one sample, and the new samples may be as large as the old ones.
-        for pattern in ("segments/*.dat", "samples/*.pt"):
+        # The margin covers the padding that the same sample gets in a segment file.
+        largest = 0
+        for pattern, margin in (("segments/*.dat", 0), ("samples/*.pt", 1 << 20)):
             # A linked sample counts with the size of its target.
             sizes = [path.stat().st_size for path in root.glob(pattern) if path.is_file()]
-            new_bytes = max([new_bytes, *sizes])
+            largest = max([largest, *(size + margin for size in sizes)])
         free = free_disk_bytes(root)
-        try:
-            if not free:
-                # Space reserved for root also reads as 0, and deleted files would refill it first.
-                raise DiskFullError(
-                    "The disk has no free space, so there is no telling how much deleting the "
-                    "dataset would free. Free some space first."
-                )
-            self._check(free + _reclaimable_bytes(root), 0, new_bytes)
-        except DiskFullError as exc:
+        if not free:
+            # Space reserved for root also reads as 0, and deleted files would refill it first.
             raise DiskFullError(
-                f"Not overwriting {root}, because a new capture may not fit even without the old "
-                f"files. {exc}"
-            ) from None
+                f"Not overwriting {root}. The disk has no free space, so there is no telling how "
+                "much deleting the dataset would free. Free some space first."
+            )
+        try:
+            self._check(free + _reclaimable_bytes(root), 0, max(new_bytes, largest))
+        except DiskFullError as exc:
+            message = (
+                f"Not overwriting {root}, because a new capture may not fit. With the old files "
+                f"deleted: {exc}"
+            )
+            if largest > new_bytes:
+                message += (
+                    " That size is the largest old sample's. If the new samples are smaller, "
+                    "delete the dataset yourself or capture to a new path."
+                )
+            raise DiskFullError(message) from None
 
     def _check(self, free: int, used: int, new_bytes: int) -> None:
         if free < new_bytes + self.reserve_gb * GIB:
