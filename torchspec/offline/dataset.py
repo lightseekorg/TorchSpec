@@ -91,6 +91,8 @@ class OfflineDataset:
             self._segments = SegmentStore(self.root, self.metadata["segment"], verify_data=checksum)
             for row in self._segments.entries:
                 self._add_row(row)
+            if create:
+                self.open_writer()
             return
         manifest = self.root / "manifest.jsonl"
         if manifest.exists():
@@ -220,6 +222,14 @@ class OfflineDataset:
             os.fsync(stream.fileno())
         self._add_row(row)
         return True
+
+    def open_writer(self) -> None:
+        """Keep other processes from writing or overwriting until :meth:`close`.
+
+        ``pt`` storage has no writer lock.
+        """
+        if self._segments is not None:
+            self._segments.open_writer()
 
     def flush(self) -> None:
         """Make every appended sample durable; ``pt`` storage has nothing to flush."""

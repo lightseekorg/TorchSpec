@@ -93,6 +93,7 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
         train_size, eval_size = ray.get(controller.skip_saved.remote(saved))
         if not train_size and not eval_size:
             ray.get(controller.shutdown.remote())
+            dataset.close()
             counts = {split: len(ids) for split, ids in saved.items()}
             logger.info("Offline dataset at %s is already complete: %s", output_dir, counts)
             return counts
@@ -102,7 +103,8 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
     mooncake_config = build_mooncake_config(args)
     engines = create_inference_engines(args, inference_pg, mooncake_config)
 
-    saver = OfflineSavingActor.remote(output_dir, mooncake_config)
+    dataset.close()  # hands the writer lock to the saver
+    saver = OfflineSavingActor.remote(output_dir, mooncake_config, dataset.metadata)
     train_queues, eval_queues = ray.get(
         [controller.get_train_queues.remote(), controller.get_eval_queues.remote()]
     )

@@ -218,32 +218,53 @@ def scan_journal(data: bytes) -> tuple[list[list[dict[str, Any]]], int]:
                 f"journal is damaged at byte {offset}: a complete commit follows the damage"
             )
         probe = data.find(FRAME_MAGIC, probe + 1)
-    if _reaches_frame_end(data, offset) and not _has_unwritten_page(data, offset):
+    if _reaches_frame_end(data, offset) and not _lost_in_crash(data, offset):
         raise SegmentFormatError(f"journal is damaged at byte {offset}, in its last commit")
     return commits, offset
 
 
-def _has_unwritten_page(data: bytes, offset: int) -> bool:
-    """Whether a page of ``data`` from ``offset`` is all zeros, which no page of a frame is.
+def _lost_in_crash(data: bytes, offset: int) -> bool:
+    """Whether the bytes from ``offset`` are one frame that was never synced.
 
-    After a host crash, a file can have its new size but zeros for data that was not synced.
+    After a host crash, a file can have its new size but zeros for data that was not synced. No
+    page of a frame is all zeros. Only the last frame can be unsynced, so if more than one frame
+    follows ``offset``, the first one is damaged instead.
     """
-    while offset < len(data):
-        end = min(align_up(offset + 1, _PAGE_SIZE), len(data))
-        if not any(data[offset:end]):
-            return True
-        offset = end
-    return False
+    header_end = offset + FRAME_HEADER.size
+    header_lost = page_lost = False
+    start = offset
+    while start < len(data):
+        end = min(align_up(start + 1, _PAGE_SIZE), len(data))
+        if not any(data[start:end]):
+            page_lost = True
+            header_lost = header_lost or start < header_end
+        start = end
+    if not page_lost:
+        return False
+    if header_lost:
+        # The frame's length is unknown, so look for traces of another frame.
+        end = _find_marker_end(data, offset)
+        return data.find(FRAME_MAGIC + b"\0", offset + 1) == -1 and end in (-1, len(data))
+    magic, _, _, _, body_len = FRAME_HEADER.unpack_from(data, offset)
+    return magic == FRAME_MAGIC and header_end + body_len + FRAME_MARKER.size == len(data)
 
 
 def _reaches_frame_end(data: bytes, offset: int) -> bool:
     """Whether the invalid bytes from ``offset`` are a whole frame, not the start of one.
 
-    An interrupted append is shorter than its header says and has no end marker. Checking
-    both still detects damage when it hit the header or the marker itself.
+    An interrupted append is shorter than its header says and has no complete end marker.
+    Checking both still detects damage when it hit the header or the marker itself.
     """
     if len(data) - offset < FRAME_HEADER.size + FRAME_MARKER.size:
         return False
     body_len = FRAME_HEADER.unpack_from(data, offset)[-1]
     has_full_length = offset + FRAME_HEADER.size + body_len + FRAME_MARKER.size <= len(data)
-    return has_full_length or data.startswith(MARKER_MAGIC, len(data) - FRAME_MARKER.size)
+    return has_full_length or _find_marker_end(data, offset) != -1
+
+
+def _find_marker_end(data: bytes, offset: int) -> int:
+    """Return where the first complete end marker after ``offset`` ends, or -1."""
+    # The sequence number after the magic starts with a zero byte, which JSON never contains.
+    marker = data.find(MARKER_MAGIC + b"\0", offset)
+    end = marker + FRAME_MARKER.size
+    return end if marker != -1 and end <= len(data) else -1

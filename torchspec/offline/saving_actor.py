@@ -16,8 +16,12 @@ from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 class OfflineSavingActor:
     """Consume the normal training queues and persist their tensors."""
 
-    def __init__(self, output_dir, mooncake_config) -> None:
+    def __init__(self, output_dir, mooncake_config, dataset_metadata) -> None:
         self.dataset = OfflineDataset(output_dir)
+        self.dataset.open_writer()
+        # The driver released the lock for this actor, so another capture may have come between.
+        if self.dataset.metadata != dataset_metadata:
+            raise RuntimeError(f"Another process replaced the offline dataset {output_dir}")
         config = dataclasses.replace(
             mooncake_config,
             local_hostname=RayActor.get_node_ip(),

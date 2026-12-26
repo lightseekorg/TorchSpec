@@ -88,9 +88,18 @@ def remove_dataset(root: Path) -> None:
         return
     try:
         _lock_journal(fd, root)
-        shutil.rmtree(root)
+        # Empty the journal first, so an interrupted delete does not leave a dataset that
+        # lists missing samples.
+        os.ftruncate(fd, 0)
+        for path in root.iterdir():
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            elif path.name != JOURNAL_FILE:
+                path.unlink()
     finally:
         os.close(fd)
+    # NFS keeps a deleted file that is still open, so the journal goes after closing it.
+    shutil.rmtree(root)
 
 
 class SegmentStore:
@@ -151,7 +160,8 @@ class SegmentStore:
             if path.stat().st_size < end:
                 raise SegmentFormatError(f"Offline segment is truncated: {path}")
 
-    def _open_writer(self) -> None:
+    def open_writer(self) -> None:
+        """Take the writer lock, which :meth:`close` releases."""
         if self._failed:
             raise RuntimeError(f"An earlier write to {self.root} failed; reopen it to continue")
         if self._journal_fd is not None:
@@ -200,7 +210,7 @@ class SegmentStore:
         metadata: dict[str, Any],
     ) -> dict[str, Any]:
         """Write one record and return its entry; it is durable after the next commit."""
-        self._open_writer()
+        self.open_writer()
         record = encode_record(
             data_id=data_id,
             split=split,
@@ -243,7 +253,7 @@ class SegmentStore:
         """Make every appended record durable."""
         if not self._pending:
             return
-        self._open_writer()
+        self.open_writer()
         frame = encode_frame(self._next_seq, self._pending)
         try:
             os.fsync(self._segment_fd)

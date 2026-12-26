@@ -225,6 +225,34 @@ def test_saving_actor_consumes_normal_train_sample(tmp_path):
     actor.store.remove_eagle3_tensors.assert_called_once()
 
 
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_saving_actor_rejects_a_dataset_replaced_since_the_driver_opened_it(tmp_path, storage):
+    from torchspec.offline import saving_actor
+
+    metadata = {}
+    for prenorm in (True, False):
+        dataset = OfflineDataset(
+            tmp_path,
+            create=True,
+            last_hidden_states_prenorm=prenorm,
+            overwrite=True,
+            storage=storage,
+        )
+        metadata[prenorm] = dataset.metadata
+        dataset.close()
+    actor_class = saving_actor.OfflineSavingActor.__ray_metadata__.modified_class
+    with (
+        patch.object(saving_actor.dataclasses, "replace"),
+        patch.object(saving_actor, "RayActor"),
+        patch.object(saving_actor, "EagleMooncakeStore"),
+    ):
+        with pytest.raises(RuntimeError, match="replaced"):
+            actor_class(tmp_path, MagicMock(), metadata[True])
+        if storage == "segment":
+            with pytest.raises(RuntimeError, match="Another process is writing"):
+                actor_class(tmp_path, MagicMock(), metadata[False])
+
+
 def test_saving_actor_rejects_vllm_pp_sample():
     """PP writes per-layer fragments, never the base key the actor reads."""
     from torchspec.offline.saving_actor import OfflineSavingActor

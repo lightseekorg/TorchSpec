@@ -379,7 +379,7 @@ def test_a_failed_write_stops_the_writer_and_keeps_earlier_commits(tmp_path):
 
 
 def test_only_one_writer_at_a_time(tmp_path):
-    first, second = _create(tmp_path), _create(tmp_path)
+    first, second = _create(tmp_path), OfflineDataset(tmp_path)
     _append(first, 0)
     with pytest.raises(RuntimeError, match="Another process is writing"):
         _append(second, 1)
@@ -449,6 +449,67 @@ def test_a_commit_whose_data_a_host_crash_lost_is_unfinished(lost):
 
     assert commits == [entries[:1]]
     assert committed == len(journal)
+
+
+@pytest.mark.parametrize("first_size", range(1, 60, 7))
+@pytest.mark.parametrize("damage", ["flip", "length", "zeros", "lost commit"])
+def test_lost_data_in_the_last_commit_does_not_hide_damage_before_it(first_size, damage):
+    entries = [{"data_id": f"sample-{index}"} for index in range(200)]
+    frames = [encode_frame(0, entries[:first_size]), *(encode_frame(i, entries) for i in (1, 2))]
+    data = bytearray(b"".join(frames))
+    start, last = len(frames[0]), len(frames[0]) + len(frames[1])
+    if damage in ("flip", "length"):
+        data[start + (100 if damage == "flip" else 16)] ^= 1
+        data[last:] = bytes(len(data) - last)
+    elif damage == "lost commit":
+        data[start:last] = bytes(last - start)
+        data[last + 100] ^= 1
+    else:
+        data[4096:] = bytes(len(data) - 4096)
+
+    with pytest.raises(SegmentFormatError, match="damaged"):
+        scan_journal(bytes(data))
+
+
+def test_overwrite_deletes_the_journal_only_after_closing_it(tmp_path, monkeypatch):
+    """NFS keeps a deleted file that is still open, so the directory could not be removed."""
+    _write(tmp_path, range(1))
+    journal = tmp_path / "journal.log"
+    opened, closed_first = {}, []
+    real_open, real_close, real_unlink = os.open, os.close, os.unlink
+
+    def track_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if Path(path).name == journal.name:
+            opened[fd] = True
+        return fd
+
+    def track_close(fd):
+        opened.pop(fd, None)
+        real_close(fd)
+
+    def track_unlink(path, *args, **kwargs):
+        if Path(path).name == journal.name:
+            closed_first.append(not opened)
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, "unlink", track_unlink)
+
+    segment_store.remove_dataset(tmp_path)
+
+    assert closed_first == [True]
+    assert not tmp_path.exists()
+
+
+def test_a_capture_holds_the_lock_before_its_first_sample(tmp_path):
+    capture = _create(tmp_path)
+
+    with pytest.raises(RuntimeError, match="Another process is writing"):
+        _create(tmp_path, overwrite=True)
+    capture.close()
+    _create(tmp_path, overwrite=True).close()
 
 
 def test_storage_backend_must_match_an_existing_dataset(tmp_path):
