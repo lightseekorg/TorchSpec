@@ -31,7 +31,8 @@ from torchspec.offline.dataset import OfflineDataset
 SHARD_VERSION = 1
 SHARD_FILE = "shard.json"
 SHARD_INDEX_FILE = "shards.json"
-# On every node from the start of a sharded capture, so an unfinished one can be told apart.
+# On every node from the start of a sharded capture, so an unfinished one can be told apart. It
+# lists all shards: {"shards": [[shard_id, node_address], ...], ...}.
 SHARD_PLAN_FILE = "shard_plan.json"
 _SPLITS = ("train", "eval")
 # The part of dataset.json that all shards of a capture share.
@@ -179,6 +180,14 @@ def read_shard(root: str | os.PathLike[str]) -> dict[str, Any] | None:
     if shard is not None and shard.get("version") != SHARD_VERSION:
         raise ValueError(f"Unsupported shard version {shard.get('version')!r}: {path}")
     return shard
+
+
+def inspect_shard(
+    root: str | os.PathLike[str],
+) -> tuple[dict[str, Any] | None, list[list[str]]]:
+    """Return this node's ``shard.json``, and the id and node of every shard its plan lists."""
+    plan = _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
+    return read_shard(root), plan["shards"] if plan else []
 
 
 def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None:

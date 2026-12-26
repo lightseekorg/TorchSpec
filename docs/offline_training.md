@@ -214,6 +214,8 @@ Training stops before the first step, and names the shard, if:
 - the node that starts training has a `shard.json` but no `shards.json`. Its directory is then
   only one piece of the capture.
 - the capture is not finished. Run it again to complete it.
+- the capture was extended from another node, so this node's `shards.json` is out of date. Start
+  training on the node where the capture last ran.
 
 A shard's digest covers the split, id, length and input digest of each sample, and the
 capture settings. **It does not cover the tensor data.** Two captures of the same samples with

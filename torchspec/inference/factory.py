@@ -30,7 +30,12 @@ from ray.util.scheduling_strategies import (
     PlacementGroupSchedulingStrategy,
 )
 
-from torchspec.offline.shards import SHARD_INDEX_FILE, ShardIndex, load_shard_index, read_shard
+from torchspec.offline.shards import (
+    SHARD_INDEX_FILE,
+    ShardIndex,
+    inspect_shard,
+    load_shard_index,
+)
 from torchspec.ray.ray_actor import try_on_nodes
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
@@ -144,14 +149,15 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     addresses = {
         node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes() if node["Alive"]
     }
-    found, errors = try_on_nodes(read_shard, addresses, data_path)
+    found, errors = try_on_nodes(inspect_shard, addresses, data_path)
     # A node that has nothing to do with training may be unable to answer.
     unknown = [f"{addresses[node]} ({error})" for node, error in errors.items()]
     if unknown:
         logger.warning("Could not look for a shard of %s on: %s", data_path, "; ".join(unknown))
     digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
     holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
-    for node, shard in found.items():
+    unlisted = {}
+    for node, (shard, planned) in found.items():
         if shard is None:
             continue
         shard_id, address = shard["shard_id"], addresses[node]
@@ -162,6 +168,14 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             )
         if shard_id in holders:
             holders[shard_id].append(node)
+        unlisted.update({other: home for other, home in planned if other not in digests})
+    if unlisted:
+        # Shards that got no new samples still match the old index, so only the plan shows it.
+        raise ValueError(
+            f"{data_path}/{SHARD_INDEX_FILE} on this node is out of date. The capture also has "
+            f"{', '.join(f'{other} on node {home}' for other, home in unlisted.items())}. Start "
+            "training on the node where the capture last ran."
+        )
 
     missing = [shard_id for shard_id, held_by in holders.items() if not held_by]
     if missing:

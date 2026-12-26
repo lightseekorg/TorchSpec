@@ -21,7 +21,6 @@ from torchspec.offline.shards import (
     check_local_shard,
     load_shard_index,
     open_training_dataset,
-    read_shard,
     shard_digest,
     write_shard,
     write_shard_index,
@@ -387,16 +386,21 @@ def _locate(monkeypatch, index, directories):
     """
 
     class Probe:
+        def __init__(self, function):
+            self.function = function
+
         def options(self, *, scheduling_strategy, **kwargs):
             assert "runtime_env" not in kwargs  # it has HF_TOKEN, and this runs on every node
-            return SimpleNamespace(remote=lambda _path: directories[scheduling_strategy.node_id])
+            directory = directories[scheduling_strategy.node_id]
+            return SimpleNamespace(remote=lambda _path: (self.function, directory))
 
     def get(refs, timeout):
         if isinstance(refs, list):
             return [get(ref, timeout) for ref in refs]
-        if isinstance(refs, Exception):
-            raise refs
-        return read_shard(refs)
+        function, directory = refs
+        if isinstance(directory, Exception):
+            raise directory
+        return function(directory)
 
     nodes = [
         {"NodeID": name, "NodeManagerAddress": f"ip-{name}", "Alive": True} for name in directories
@@ -404,7 +408,7 @@ def _locate(monkeypatch, index, directories):
     nodes.append({"NodeID": "dead", "NodeManagerAddress": "ip-dead", "Alive": False})
     fake_ray = SimpleNamespace(
         nodes=lambda: nodes,
-        remote=lambda _function: Probe(),
+        remote=Probe,
         wait=lambda refs, **_kwargs: (refs, []),
         get=get,
     )
@@ -464,3 +468,26 @@ def test_a_node_that_cannot_answer_matters_only_if_a_shard_is_missing(tmp_path, 
 
     with pytest.raises(ValueError, match="No live node holds shard-01 .*may hold them: ip-x "):
         _locate(monkeypatch, index, {"x": broken, "y": nodes[0]})
+
+
+def _write_plan(node, shard_id, shards):
+    plan = {"capture_id": "c", "shard_id": shard_id, "shards": [[s, f"ip-{s}"] for s in shards]}
+    (node / "shard_plan.json").write_text(json.dumps(plan))
+
+
+def test_an_index_from_before_the_capture_grew_is_refused(tmp_path, monkeypatch):
+    """The old shards did not change, so their digests still match the old index."""
+    nodes = _sharded(tmp_path)
+    index = load_shard_index(nodes[0])
+    left_over = tmp_path / "left_over"
+    left_over.mkdir()
+    directories = {"x": nodes[0], "y": nodes[1], "z": left_over}
+
+    for node, shard_id in zip(nodes, ("shard-00", "shard-01"), strict=True):
+        _write_plan(node, shard_id, ["shard-00", "shard-01"])
+    _write_plan(left_over, None, ["shard-of-another-capture"])
+    assert _locate(monkeypatch, index, directories) == ["x", "y"]
+
+    _write_plan(nodes[1], "shard-01", ["shard-00", "shard-01", "shard-02"])
+    with pytest.raises(ValueError, match="out of date.* shard-02 on node ip-shard-02"):
+        _locate(monkeypatch, index, directories)
