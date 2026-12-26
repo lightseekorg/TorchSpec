@@ -79,10 +79,10 @@ The format is chosen when the output directory is created. To switch an existing
 directory, capture again with `--overwrite` or to a new path. Resuming does not check
 that the model or dataset is the same as before, so keep the config unchanged.
 
-Only one process can write to a dataset at a time. A file lock enforces this. Some
-network mounts have no locks, or apply them only within one node, such as Lustre with
-`localflock` or NFS with `nolock`. A second writer there is caught only when it saves,
-so do not start two captures on the same directory.
+Do not start two captures on the same directory. With `segment`, a file lock refuses the
+second one. Some network mounts have no locks, or apply them only within one node, such
+as Lustre with `localflock` or NFS with `nolock`; a second writer there is caught only
+when it saves. `pt` has no such protection.
 
 ### Optional checksums
 
