@@ -487,6 +487,17 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
             f"training expects layers {expected}"
         )
+    # An EAGLE3 draft may also state how many layers it takes.
+    draft = getattr(args, "draft_model_config_obj", None)
+    inputs = getattr(draft, "num_aux_hidden_states", None)
+    if inputs is None:
+        eagle_config = getattr(draft, "eagle_config", None) or {}
+        inputs = len(eagle_config.get("eagle_aux_hidden_state_layer_ids") or []) or None
+    if inputs is not None and inputs != len(captured):
+        raise ValueError(
+            f"Offline dataset {dataset.root} holds hidden states of {len(captured)} layers "
+            f"({captured}), but the draft model takes {inputs}"
+        )
     if recorded["target_model_path"] != str(args.target_model_path):
         # The same model often has another path on the training machine.
         return [

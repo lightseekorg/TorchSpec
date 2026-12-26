@@ -272,6 +272,27 @@ def test_a_dflash_draft_needs_every_layer_it_names(tmp_path):
     assert check_training_capture(dataset, training) == []
 
 
+@pytest.mark.parametrize(
+    "draft",
+    [
+        {"num_aux_hidden_states": 4},
+        {"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 17, 32, 35]}},
+    ],
+)
+def test_an_eagle3_draft_needs_as_many_layers_as_it_states(tmp_path, draft):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
+
+    # vLLM saves 35, the final layer, apart.
+    with pytest.raises(ValueError, match="holds hidden states of 3 layers .* takes 4"):
+        check_training_capture(
+            dataset, _args(**settings, draft_model_config_obj=Namespace(**draft))
+        )
+    three = Namespace(num_aux_hidden_states=3)
+    assert check_training_capture(dataset, _args(**settings, draft_model_config_obj=three)) == []
+
+
 def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):
     settings = dict(aux_hidden_states_layers=[1, 35], inference_engine_type="vllm")
     args = _args(target_model_path=str(tmp_path), **settings)
