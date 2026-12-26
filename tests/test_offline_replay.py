@@ -21,6 +21,7 @@ from torchspec.inference.factory import (
 from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
     OfflineDataset,
+    configure_offline_args,
 )
 
 
@@ -651,6 +652,7 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     args.inference_batch_size = 1
     args.max_concurrent_batches = 1
     args.global_batch_size = 1
+    args.offline_max_seq_len = 8192
     args.draft_model_config_obj = SimpleNamespace(hidden_size=4096)
     node_id = "a" * 56
     actor_class = MagicMock()
@@ -703,10 +705,25 @@ def test_memory_enough_for_one_replay_engine_is_enough_for_several(
         SimpleNamespace(hidden_size=1024, target_hidden_size=5120),
     ],
 )
-def test_largest_sample_uses_the_target_hidden_size(draft):
-    config = MooncakeConfig(max_seq_len=16384, num_aux_layers=5)  # hidden_dim left at 4096
-    size = _largest_sample_size(Namespace(draft_model_config_obj=draft), config)
-    assert size == 16384 * (5120 * 6 * 2 + 8)
+def test_largest_sample_uses_the_saved_length_and_target_hidden_size(draft):
+    """Not the Mooncake settings, which can be smaller than the samples of a capture."""
+    config = MooncakeConfig(max_seq_len=2048, hidden_dim=4096, num_aux_layers=5)
+    args = Namespace(draft_model_config_obj=draft, offline_max_seq_len=16384)
+    assert _largest_sample_size(args, config) == 16384 * (5120 * 6 * 2 + 8)
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_offline_args_record_the_longest_saved_sample(tmp_path, storage):
+    writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage)
+    for split, seq_len in (("train", 4), ("eval", 9), ("train", 6)):
+        writer.append(
+            split, data_id=f"{split}-{seq_len}", tensors=_tensors(seq_len), packed_loss_mask=None
+        )
+    writer.flush()
+    writer.close()
+    args = Namespace()
+    configure_offline_args(OfflineDataset(tmp_path), args)
+    assert args.offline_max_seq_len == 9
 
 
 @pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])

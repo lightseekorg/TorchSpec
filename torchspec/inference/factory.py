@@ -113,10 +113,11 @@ def prepare_inference_engines(args, inference_pg, mooncake_config, engine_group:
 
 
 def _largest_sample_size(args, mooncake_config) -> int:
-    """Bytes the longest possible sample takes in Mooncake."""
+    """Bytes the longest saved sample takes in Mooncake."""
     draft = args.draft_model_config_obj
     return calculate_eagle3_buffer_size(
-        max_seq_len=mooncake_config.max_seq_len,
+        # Not mooncake.max_seq_len: a capture can hold longer samples, and replay sends them whole.
+        max_seq_len=args.offline_max_seq_len,
         batch_size=1,
         # mooncake.hidden_dim is often left at its default, whatever the target model.
         hidden_dim=getattr(draft, "target_hidden_size", None) or draft.hidden_size,
@@ -142,7 +143,7 @@ def _warn_if_step_may_not_fit(args, mooncake_config, sample_size: int) -> None:
     step = args.global_batch_size * sample_size
     if step > mooncake_config.global_segment_size:
         logger.warning(
-            "One training step of the longest samples needs %.1f GiB in Mooncake, but "
+            "One training step of the longest saved samples needs %.1f GiB in Mooncake, but "
             "mooncake.global_segment_size is %.1f GiB. When Mooncake is full, samples are "
             "dropped and training can stall; raise mooncake.global_segment_size if that happens.",
             step / 1024**3,

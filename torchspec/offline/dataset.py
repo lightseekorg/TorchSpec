@@ -399,11 +399,13 @@ class OfflineDataset:
 
 
 def configure_offline_args(dataset: OfflineDataset, args) -> None:
-    """Use the representation detail recorded with the tensors."""
+    """Use what the dataset records about its tensors."""
     value = dataset.metadata.get("last_hidden_states_prenorm")
     if value is None:
         raise ValueError("Offline dataset does not declare last_hidden_states_prenorm")
     args.last_hidden_states_prenorm = bool(value)
+    rows = dataset.rows("train") + dataset.rows("eval")
+    args.offline_max_seq_len = max((row["seq_len"] for row in rows), default=0)
 
 
 # These engines save no layer from depth + offset up with the others. vLLM saves its final layer
