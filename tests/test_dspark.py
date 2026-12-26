@@ -278,7 +278,7 @@ class TestDSparkForward(unittest.TestCase):
         out = m(**_batch())
         self.assertEqual(len(out), 7)
         loss, acc, lpp, app, cpp, comps, loss_terms = out
-        self.assertEqual(set(comps), {"ce_loss", "l1_loss", "confidence_loss"})
+        self.assertEqual(set(comps), {"ce_loss", "l1_loss", "confidence_loss", "accept_counts"})
         for pair in comps.values():
             for v in pair:  # (numerator, denominator), pooled by the trainer
                 self.assertTrue(torch.isfinite(v).all())
@@ -309,9 +309,9 @@ class TestDSparkForward(unittest.TestCase):
         loss, _, _, _, _, comps, _ = m(**_batch(all_masked=True))
         self.assertAlmostEqual(loss.item(), 0.0, places=5)
         for numerator, denominator in comps.values():
-            self.assertAlmostEqual(numerator.item(), 0.0, places=5)
+            self.assertEqual(numerator.abs().max().item(), 0.0)
             # Zero denominator too, so the trainer's pooling must guard it.
-            self.assertAlmostEqual(denominator.item(), 0.0, places=5)
+            self.assertEqual(denominator.abs().max().item(), 0.0)
 
     def test_next_token_convention_all_slots_supervised(self):
         # Fix 1: every within-block slot predicts a real token (B predictions),
@@ -325,6 +325,19 @@ class TestDSparkForward(unittest.TestCase):
         self.assertTrue(
             (count_per_position > 0).all(), f"some slot unsupervised: {count_per_position.tolist()}"
         )
+
+    def test_accept_counts_start_at_slot_zero(self):
+        # DSpark has no anchor slot: every supervised block reaches slot 0.
+        m = _make_dspark_model(block_size=4, num_anchors=8)
+        b = _batch(B=2, S=40)
+        with torch.no_grad():
+            _, _, _, acc_pp, count_pp, comps, _ = m(**b)
+        passed, reached = comps["accept_counts"]
+        self.assertEqual(reached[0].item(), count_pp[0].item())
+        self.assertAlmostEqual(passed[0].item(), (acc_pp[0] * count_pp[0]).item(), places=4)
+        for j in range(3):
+            self.assertLessEqual(passed[j].item(), reached[j].item())
+            self.assertLessEqual(reached[j + 1].item(), passed[j].item())
 
     def test_grad_flow_and_frozen_embedding(self):
         m = _make_dspark_model()
@@ -578,7 +591,7 @@ class TestK3DSparkModel(unittest.TestCase):
         m = _make_k3_model()
         loss, acc, lpp, app, cpp, comps, loss_terms = m(**_batch())
         self.assertTrue(torch.isfinite(loss))
-        self.assertEqual(set(comps), {"ce_loss", "l1_loss", "confidence_loss"})
+        self.assertEqual(set(comps), {"ce_loss", "l1_loss", "confidence_loss", "accept_counts"})
         numerator, denominator = loss_terms
         torch.testing.assert_close(loss, numerator / denominator)
 

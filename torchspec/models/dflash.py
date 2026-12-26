@@ -53,6 +53,32 @@ def _dpace_position_weights(confidences: torch.Tensor, alpha: float) -> torch.Te
         return weights.to(dtype=confidences.dtype)
 
 
+def block_accept_counts(
+    correct: torch.Tensor, valid: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Count, per slot, the blocks a greedy verifier reaches and the ones it accepts there.
+
+    A slot is reached only when every earlier slot of its block was accepted, so
+    ``passed[j] / reached[j]`` is the acceptance rate of slot ``j`` given the prefix was
+    accepted, and ``passed.sum() / reached[0]`` is the mean accepted run. A block whose
+    slot is unsupervised (``valid`` false) drops out of that slot and every later one
+    instead of counting as a rejection there.
+
+    Args:
+        correct: ``[..., S]`` bool, the draft's argmax equals the label.
+        valid: ``[..., S]`` bool, the slot is supervised.
+
+    Returns:
+        ``(passed, reached)``, float ``[S]`` counts summed over the leading dimensions.
+    """
+    slots = correct.shape[-1]
+    correct, valid = correct.reshape(-1, slots), valid.reshape(-1, slots)
+    accepted = (correct & valid).to(torch.int32).cumprod(dim=-1)
+    alive = torch.cat([torch.ones_like(accepted[:, :1]), accepted[:, :-1]], dim=-1)
+    reached = alive.bool() & valid
+    return accepted.sum(dim=0).float(), reached.sum(dim=0).float()
+
+
 def _create_dflash_mask_mod(
     anchor_positions: torch.Tensor,
     block_keep_mask: torch.Tensor,
@@ -421,7 +447,9 @@ class DFlashModel(nn.Module):
                 position before loss decay is applied
             loss_components: dict of extra per-component ``(numerator, denominator)``
                 pairs for logging, pooled by the trainer just like ``loss_terms``
-                (empty for the base DFlash objective; populated by subclasses).
+                (empty for the base DFlash objective; populated by subclasses), plus
+                ``accept_counts``: the ``[block_size]`` ``(passed, reached)`` counts of
+                :func:`block_accept_counts`.
             loss_terms: additive objective numerator and denominator. The trainer
                 pools these over the full accumulation window and data-parallel group.
         """
@@ -550,6 +578,20 @@ class DFlashModel(nn.Module):
             acc_per_position = (correct.view(bsz, n_blocks, self.block_size).float()).sum(
                 dim=(0, 1)
             ) / count_per_pos
+
+            # Slot 0 is the anchor, not a draft token: count the run from slot 1 and
+            # keep the [block_size] layout the per-position metrics use.
+            # A subclass whose drafted token is not the argmax (DFlash2's selector)
+            # reports which draft slots serving would accept as ``_drafted_correct``.
+            drafted_correct = loss_components.pop("_drafted_correct", None)
+            if drafted_correct is None:
+                drafted_correct = correct.view(bsz, n_blocks, self.block_size)[..., 1:]
+            passed, reached = block_accept_counts(drafted_correct, binary_weights[..., 1:] > 0.5)
+            zero = passed.new_zeros(1)
+            loss_components = {
+                **loss_components,
+                "accept_counts": (torch.cat([zero, passed]), torch.cat([zero, reached])),
+            }
 
         return (
             loss,

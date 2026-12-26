@@ -69,11 +69,12 @@ class DFlash2Model(DFlashModel):
         predecessor_ids = target_ids[..., :-1]
         successor_ids = target_ids[..., 1:]
 
-        scores, candidate_ids = self.draft_model.candidate_selector.score_candidates(
+        scores, candidate_ids, in_top_k = self.draft_model.candidate_selector.score_candidates(
             hidden,
             unary_logits,
             predecessor_ids,
             training_successor_ids=successor_ids,
+            return_in_top_k=True,
         )
         matches = candidate_ids == successor_ids.unsqueeze(-1)
         eligible_weights = objective_weights[..., 1:]
@@ -86,6 +87,13 @@ class DFlash2Model(DFlashModel):
         ).reshape_as(eligible_weights)
         selector_num = (selector_ce * eligible_weights).sum()
         selector_den = eligible_weights.sum().detach()
+        # Serving drafts the selector's pick. Inside an accepted prefix its predecessor
+        # is the label, so this lattice is serving's whenever the label was already a
+        # candidate (up to bf16 rounding of near ties); when it was not, serving cannot
+        # draft it.
+        with torch.no_grad():
+            drafted_correct = in_top_k & (scores.argmax(dim=-1) == target_indices)
         return self.selector_loss_alpha * selector_num, {
             "selector_loss": (selector_num.detach(), selector_den),
+            "_drafted_correct": drafted_correct,
         }

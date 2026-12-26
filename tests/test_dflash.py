@@ -473,7 +473,10 @@ class TestDFlashModelForward(unittest.TestCase):
         self.assertEqual(loss_pp.shape, (self.model.block_size,))
         self.assertEqual(acc_pp.shape, (self.model.block_size,))
         self.assertEqual(count_pp.shape, (self.model.block_size,))
-        self.assertEqual(loss_components, {})
+        self.assertEqual(set(loss_components), {"accept_counts"})
+        passed, reached = loss_components["accept_counts"]
+        self.assertEqual(passed.shape, (self.model.block_size,))
+        self.assertEqual(reached.shape, (self.model.block_size,))
         numerator, denominator = loss_terms
         torch.testing.assert_close(loss, numerator / denominator)
 
@@ -661,6 +664,81 @@ class TestDFlashModelForward(unittest.TestCase):
             self.assertEqual(anchor_weight[0, 0, i].item(), 1.0)
 
 
+class TestBlockAcceptCounts(unittest.TestCase):
+    """``block_accept_counts`` counts only the blocks a greedy verifier reaches."""
+
+    @staticmethod
+    def _counts(rows, valid=None):
+        from torchspec.models.dflash import block_accept_counts
+
+        correct = torch.tensor(rows, dtype=torch.bool)
+        valid = torch.ones_like(correct) if valid is None else torch.tensor(valid, dtype=torch.bool)
+        return [t.tolist() for t in block_accept_counts(correct, valid)]
+
+    def test_single_block_keeps_per_slot_counts(self):
+        self.assertEqual(self._counts([True, False, True]), [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]])
+
+    def test_rejected_block_leaves_later_slots(self):
+        # Blocks A, B pass both slots, C fails slot 1, D fails slot 0. D's slot 1 is
+        # never verified, so slot 1's rate is 2 of the 3 blocks that reach it, not 2/4.
+        passed, reached = self._counts([[1, 1], [1, 1], [1, 0], [0, 0]])
+        self.assertEqual(reached, [4.0, 3.0])
+        self.assertEqual(passed, [3.0, 2.0])
+
+    def test_correct_slot_after_a_rejection_is_not_counted(self):
+        passed, reached = self._counts([[0, 1, 1]])
+        self.assertEqual(reached, [1.0, 0.0, 0.0])
+        self.assertEqual(passed, [0.0, 0.0, 0.0])
+
+    def test_unsupervised_slot_drops_the_block_without_rejecting_it(self):
+        passed, reached = self._counts([[1, 1, 1]], valid=[[1, 0, 1]])
+        self.assertEqual(reached, [1.0, 0.0, 0.0])
+        self.assertEqual(passed, [1.0, 0.0, 0.0])
+
+    def test_rate_products_equal_the_mean_accepted_run(self):
+        from torchspec.models.dflash import block_accept_counts
+
+        g = torch.Generator().manual_seed(0)
+        # Correlated slots: an easy block passes most slots, a hard one few.
+        easy = torch.rand(64, 1, generator=g) < 0.5
+        p = torch.where(easy, 0.9, 0.3).expand(64, 5)
+        correct = torch.rand(64, 5, generator=g) < p
+        passed, reached = block_accept_counts(correct, torch.ones_like(correct))
+        rates = passed / reached.clamp(min=1.0)
+        runs = correct.int().cumprod(dim=-1).sum(dim=-1).float()
+        torch.testing.assert_close(torch.cumprod(rates, dim=0).sum(), runs.mean())
+        marginal = correct.float().mean(dim=0)
+        self.assertGreater(
+            (runs.mean() - torch.cumprod(marginal, dim=0).sum()).item(),
+            0.05,
+            "correlated slots should make the independence product undercount",
+        )
+
+    def test_dflash_forward_counts_match_slot_metrics(self):
+        torch.manual_seed(3)
+        V, H = 2, 64  # two tokens, so a random draft is right about half the time
+        model = _make_dflash_model(H=H, V=V, block_size=4, num_anchors=8)
+        model.eval()
+        B, seq_len = 2, 48
+        with torch.no_grad():
+            _, _, _, acc_pp, count_pp, components, _ = model(
+                input_ids=torch.randint(0, V, (B, seq_len)),
+                hidden_states_list=[torch.randn(B, seq_len, H) for _ in range(2)],
+                loss_mask=torch.ones(B, seq_len),
+                lm_head_weight=torch.randn(V, H),
+            )
+        passed, reached = components["accept_counts"]
+        self.assertEqual(passed[0].item(), 0.0)  # the anchor slot is not a draft token
+        self.assertEqual(reached[0].item(), 0.0)
+        # Slot 1 is the first draft token: every supervised block reaches it.
+        self.assertEqual(reached[1].item(), count_pp[1].item())
+        self.assertAlmostEqual(passed[1].item(), (acc_pp[1] * count_pp[1]).item(), places=4)
+        self.assertGreater(passed[1].item(), 0.0)
+        for j in range(1, 3):
+            self.assertLessEqual(reached[j + 1].item(), passed[j].item())
+            self.assertLessEqual(passed[j].item(), reached[j].item())
+
+
 class TestDFlashTrainerAggregation(unittest.TestCase):
     class _DummyOptimizer:
         def get_learning_rate(self):
@@ -676,6 +754,12 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
         trainer.optimizer = TestDFlashTrainerAggregation._DummyOptimizer()
         return trainer
 
+    # accept_counts are (passed, reached) per slot, slot 0 the anchor. Pooled over
+    # both micro-batches they are passed [4, 2, 1] of reached [8, 4, 2]: every rate is
+    # 0.5 and accept_len is 1 + 0.5 + 0.25 + 0.125. Averaging each micro-batch's rates
+    # instead would give [0.5, 1/3, 0.25].
+    _POOLED_ACCEPT_LEN = 1.875
+
     @staticmethod
     def _step_metrics(loss_key: str, acc_key: str, count_key: str) -> list[dict]:
         return [
@@ -683,13 +767,27 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
                 loss_key: torch.tensor([0.0, 1.0, 5.0, 0.0]),
                 acc_key: torch.tensor([0.0, 0.5, 1.0, 0.0]),
                 count_key: torch.tensor([0.0, 10.0, 2.0, 0.0]),
+                "accept_counts": (
+                    torch.tensor([0.0, 3.0, 2.0, 1.0]),
+                    torch.tensor([0.0, 4.0, 3.0, 2.0]),
+                ),
             },
             {
                 loss_key: torch.tensor([0.0, 0.0, 2.0, 4.0]),
                 acc_key: torch.tensor([0.0, 0.0, 0.25, 0.5]),
                 count_key: torch.tensor([0.0, 0.0, 8.0, 4.0]),
+                "accept_counts": (
+                    torch.tensor([0.0, 1.0, 0.0, 0.0]),
+                    torch.tensor([0.0, 4.0, 1.0, 0.0]),
+                ),
             },
         ]
+
+    def _assert_accept_metrics(self, metrics: dict, prefix: str) -> None:
+        self.assertAlmostEqual(metrics[f"{prefix}accept_len"], self._POOLED_ACCEPT_LEN, places=6)
+        for i in range(3):
+            self.assertAlmostEqual(metrics[f"{prefix}accept_rate_{i}"], 0.5, places=6)
+        self.assertNotIn(f"{prefix}accept_rate_3", metrics)
 
     @staticmethod
     def _expected_avg_loss() -> float:
@@ -722,6 +820,7 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
         self.assertAlmostEqual(metrics["train/avg_acc"], 11.0 / 24.0, places=6)
         self.assertAlmostEqual(metrics["train/avg_loss"], self._expected_avg_loss(), places=6)
         self.assertAlmostEqual(metrics["train/simulated_acc_len"], 0.8, places=6)
+        self._assert_accept_metrics(metrics, "train/")
 
     @mock.patch("torchspec.training.dflash_trainer.dist.get_rank", return_value=0)
     @mock.patch(
@@ -745,6 +844,49 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
         self.assertAlmostEqual(metrics["eval/avg_acc"], 11.0 / 24.0, places=6)
         self.assertAlmostEqual(metrics["eval/avg_loss"], self._expected_avg_loss(), places=6)
         self.assertAlmostEqual(metrics["eval/simulated_acc_len"], 0.8, places=6)
+        self._assert_accept_metrics(metrics, "eval/")
+
+    def test_accept_counts_pooled_across_ranks(self):
+        from torchspec.training import dflash_trainer as trainer_module
+
+        trainer = self._make_trainer()
+
+        def add_rank_that_rejects_everything(tensor, *, op):
+            self.assertEqual(op, torch.distributed.ReduceOp.SUM)
+            tensor[1, 1].add_(8.0)  # eight more blocks reach slot 1 and all fail it
+
+        with (
+            mock.patch.object(trainer_module.dist, "is_initialized", return_value=True),
+            mock.patch.object(trainer_module.dist, "get_world_size", return_value=2),
+            mock.patch.object(
+                trainer_module.dist, "all_reduce", side_effect=add_rank_that_rejects_everything
+            ),
+        ):
+            out = trainer._accept_metrics(
+                self._step_metrics("loss_pp", "acc_pp", "count_pp"), "eval/"
+            )
+
+        # Slot 1 becomes 4 of 16; 7 accepted tokens over 16 blocks.
+        self.assertAlmostEqual(out["eval/accept_rate_0"], 0.25, places=6)
+        self.assertAlmostEqual(out["eval/accept_len"], 1 + 7 / 16, places=6)
+
+    def test_accept_len_is_the_observed_mean_when_supervision_ends_mid_block(self):
+        # Block 1 passes both slots; block 2 passes slot 1, then its response ends.
+        # Both rates are 1, but the observed runs are 2 and 1 draft tokens.
+        trainer = self._make_trainer()
+        counts = (torch.tensor([0.0, 2.0, 1.0]), torch.tensor([0.0, 2.0, 1.0]))
+        out = trainer._accept_metrics([{"accept_counts": counts}], "eval/")
+        self.assertAlmostEqual(out["eval/accept_len"], 2.5, places=6)
+        self.assertEqual((out["eval/accept_rate_0"], out["eval/accept_rate_1"]), (1.0, 1.0))
+
+    def test_no_block_reaching_a_draft_slot_reports_no_accept_metrics(self):
+        trainer = self._make_trainer()
+        counts = (torch.zeros(3), torch.zeros(3))
+        self.assertEqual(trainer._accept_metrics([{"accept_counts": counts}], "eval/"), {})
+
+    def test_no_accept_counts_reports_no_accept_metrics(self):
+        trainer = self._make_trainer()
+        self.assertEqual(trainer._accept_metrics([{"acc_pp": torch.zeros(4)}], "eval/"), {})
 
     def test_global_loss_normalization_scales_accumulated_gradients(self):
         from torchspec.training import dflash_trainer as trainer_module
