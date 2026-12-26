@@ -3,6 +3,8 @@ import sys
 
 import pytest
 
+import torchspec.config
+
 _SCRIPT = """
 import importlib, sys
 from tests import mooncake_cpu_stubs
@@ -19,3 +21,12 @@ def test_engines_do_not_load_the_draft_model(engine):
     command = [sys.executable, "-c", _SCRIPT, f"torchspec.inference.engine.{engine}"]
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.stdout.strip().splitlines()[-1:] == ["False"], result.stderr
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["CheckpointPlan", "PreflightEntry", "PreflightReport", "resolve_and_validate_config"],
+)
+def test_config_still_exports_the_preflight_names(name):
+    assert name in torchspec.config.__all__
+    assert getattr(torchspec.config, name).__name__ == name
