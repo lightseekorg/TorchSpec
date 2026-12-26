@@ -7,7 +7,6 @@ reopens to its last commit.
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import fcntl
 import os
@@ -318,8 +317,7 @@ class SegmentStore:
                     os.fsync(self._journal_fd)
                 except BaseException:
                     # Else a complete frame that never reached the disk counts as a commit.
-                    with contextlib.suppress(OSError):
-                        os.ftruncate(self._journal_fd, self._journal_end)
+                    self._drop_unsynced_frame()
                     raise
         except BaseException:
             self._failed = True
@@ -330,6 +328,16 @@ class SegmentStore:
         self.entries += self._pending
         self._pending = []
         self._pending_bytes = 0
+
+    def _drop_unsynced_frame(self) -> None:
+        try:
+            os.ftruncate(self._journal_fd, self._journal_end)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Saving samples to {self.root} failed, and so did removing them from "
+                f"{JOURNAL_FILE}. The last {len(self._pending)} samples may be listed as saved "
+                "without being on the disk."
+            ) from exc
 
     def _check_journal_unchanged(self) -> None:
         """Catch a second writer or an overwrite where the filesystem has no locks."""

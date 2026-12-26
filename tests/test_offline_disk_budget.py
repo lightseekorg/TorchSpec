@@ -118,6 +118,14 @@ def test_another_process_filling_the_disk_stops_the_capture(tmp_path, monkeypatc
     assert _saved(tmp_path) == 3
 
 
+def test_the_limit_ignores_other_files(tmp_path):
+    dataset = _open(tmp_path, DiskBudget(limit_gb=SEGMENT / GIB))
+    (tmp_path / "segments" / ".DS_Store").write_bytes(b"other")
+    _append(dataset, 0)
+    dataset.close()
+    assert _saved(tmp_path) == 1
+
+
 def test_the_limit_counts_the_files_of_earlier_runs(tmp_path):
     limit = DiskBudget(limit_gb=2 * SEGMENT / GIB)
     for _ in range(2):
@@ -129,7 +137,7 @@ def test_the_limit_counts_the_files_of_earlier_runs(tmp_path):
 
 
 def test_without_a_limit_the_segment_files_are_not_read(tmp_path):
-    with patch.object(type(tmp_path), "iterdir", side_effect=AssertionError("listed the files")):
+    with patch.object(type(tmp_path), "glob", side_effect=AssertionError("listed the files")):
         assert _capture(_open(tmp_path)) is None
 
 
@@ -273,6 +281,20 @@ def test_a_disk_that_fills_during_a_write_keeps_the_commits(
     assert _saved(tmp_path) == 2
     assert _capture(_open(tmp_path)) is None
     assert _saved(tmp_path) == COUNT
+
+
+def test_a_journal_that_can_not_be_cut_back_is_not_reported_as_a_full_disk(tmp_path):
+    dataset = _open(tmp_path)
+    _append(dataset, 0)
+    full = OSError(errno.ENOSPC, "No space left")
+    with (
+        patch.object(segment_store, "_write_all", side_effect=full),
+        patch.object(segment_store.os, "ftruncate", side_effect=full),
+        pytest.raises(RuntimeError, match="last 1 samples may be listed") as error,
+    ):
+        dataset.flush()
+    assert not isinstance(error.value, DiskFullError)
+    dataset.close()
 
 
 def test_other_write_errors_are_not_reported_as_a_full_disk(tmp_path):

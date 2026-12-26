@@ -71,7 +71,7 @@ class DiskBudget:
         """Raise :class:`DiskFullError` unless ``directory`` may take a file of ``new_bytes``."""
         used = 0
         if self.limit_gb is not None:  # else skip reading the size of every file
-            used = sum(path.stat().st_size for path in directory.iterdir())
+            used = sum(path.stat().st_size for path in directory.glob("seg-*.dat"))
         self._check(free_disk_bytes(directory), used, new_bytes)
 
     def check_overwrite(self, root: Path, new_bytes: int) -> None:
