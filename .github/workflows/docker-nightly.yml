@@ -171,9 +171,11 @@ jobs:
               exit 1
             fi
           done
-          echo "immutable=${immutable_tag}" >> "$GITHUB_OUTPUT"
-          echo "moving=${moving_tag}" >> "$GITHUB_OUTPUT"
-          echo "alias=${alias_tag}" >> "$GITHUB_OUTPUT"
+          {
+            echo "immutable=${immutable_tag}"
+            echo "moving=${moving_tag}"
+            echo "alias=${alias_tag}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Create multi-platform manifest
         env:
