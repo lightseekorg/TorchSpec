@@ -62,7 +62,8 @@ from ray.util.queue import Queue
 from torchspec.data.dataset import load_conversation_dataset
 from torchspec.data.preprocessing import generate_vocab_mapping
 from torchspec.data.utils import length_grouped_order
-from torchspec.offline.dataset import OfflineDataset, input_digest
+from torchspec.offline.dataset import input_digest
+from torchspec.offline.shards import open_training_dataset
 from torchspec.training.data_fetcher import TrainSample
 from torchspec.utils.logging import logger
 from torchspec.utils.memory import estimate_tensor_bytes
@@ -221,15 +222,19 @@ class AsyncTrainingController:
             raise ValueError(f"Unknown dataset split: {split!r}")
 
         if getattr(args, "inference_engine_type", None) == "offline":
-            dataset = OfflineDataset(args.offline_data_path)
-            return [
-                {
-                    "data_id": str(row["data_id"]),
-                    "metadata": {"offline_replay": True},
-                    "seq_len": row["seq_len"],
-                }
-                for row in dataset.rows(split)
-            ]
+            samples = []
+            for row in open_training_dataset(args.offline_data_path).rows(split):
+                metadata = {"offline_replay": True}
+                if "shard_id" in row:
+                    metadata["offline_shard"] = row["shard_id"]
+                samples.append(
+                    {
+                        "data_id": str(row["data_id"]),
+                        "metadata": metadata,
+                        "seq_len": row["seq_len"],
+                    }
+                )
+            return samples
 
         data_path = (
             args.train_data_path if split == "train" else getattr(args, "eval_data_path", None)

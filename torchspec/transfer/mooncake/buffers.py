@@ -29,15 +29,16 @@ from torchspec.utils.logging import logger
 
 class HostBuffer:
     """
-    RDMA-registered host buffer using pinned CPU memory.
+    RDMA-registered host buffer, in pinned CPU memory when the node has a GPU.
 
     Provides a reusable buffer for zero-copy transfers to Mooncake Store.
     """
 
     def __init__(self, size: int):
         self.size = size
-        # Allocate pinned CPU memory for RDMA compatibility
-        self._tensor = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+        # Pinned memory makes copies from the GPU fast. PyTorch cannot pin on a node without one,
+        # and offline replay does not need it to.
+        self._tensor = torch.empty(size, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
         self._ptr = self._tensor.data_ptr()
 
     @property

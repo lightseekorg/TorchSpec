@@ -315,6 +315,28 @@ def test_null_draft_num_target_layers_without_explicit_ids_derives_from_training
     assert report.get("draft.target_layer_ids").value == expected_8
 
 
+def test_offline_pool_limit_does_not_grow_with_replay_engines(tmp_path, monkeypatch):
+    """The engines share the memory that pooled samples wait in."""
+    monkeypatch.chdir(ROOT)
+    (tmp_path / "dataset.json").write_text(
+        json.dumps({"version": 1, "last_hidden_states_prenorm": False}), encoding="utf-8"
+    )
+    limits = set()
+    for engines in (1, 4):
+        _, flat_args, _ = resolve_and_validate_config(
+            config_path="configs/ci/vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml",
+            cli_args=[
+                "inference.inference_engine_type=offline",
+                f"inference.offline.data_path={tmp_path}",
+                f"inference.offline.num_engines={engines}",
+                "inference.max_sample_pool_size=0",
+                "inference.inference_batch_size=8",
+            ],
+        )
+        limits.add(flat_args.max_sample_pool_size)
+    assert limits == {16}
+
+
 def test_offline_replay_prenorm_source_attribution_and_cli_override(tmp_path, monkeypatch):
     """Offline replay dataset.json governs last_hidden_states_prenorm and its provenance."""
     monkeypatch.chdir(ROOT)

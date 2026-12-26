@@ -9,6 +9,7 @@ from pathlib import Path
 
 import ray
 import torch
+from ray.util.placement_group import placement_group_table
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from torchspec.config.train_config import config_to_flat_args, load_config
@@ -20,7 +21,17 @@ from torchspec.inference.factory import create_inference_engines
 from torchspec.offline.dataset import OfflineDataset, capture_settings, check_draft_layers
 from torchspec.offline.disk_budget import DiskBudget, DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
-from torchspec.ray.placement_group import _ensure_ray_initialized, create_placement_groups
+from torchspec.offline.sharded_capture import (
+    MissingShardError,
+    ShardedCapture,
+    ShardSavers,
+)
+from torchspec.offline.shards import SHARD_PLAN_FILE
+from torchspec.ray.placement_group import (
+    _ensure_ray_initialized,
+    _normalize_node_constraints,
+    create_placement_groups,
+)
 from torchspec.train_entry import (
     _get_draft_model_config,
     _resolve_batch_size,
@@ -58,7 +69,7 @@ def _has_reduced_vocab(draft_config) -> bool:
 def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
     if not _has_reduced_vocab(draft_config):
         return
-    path = Path(output_dir) / "vocab_mapping.pt"
+    path = Path(output_dir).expanduser() / "vocab_mapping.pt"
     d2t, t2d = ray.get(
         controller.compute_vocab_mapping.remote(
             draft_config.vocab_size, draft_config.draft_vocab_size
@@ -81,6 +92,120 @@ def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullErr
     )
 
 
+def _dataset_options(args) -> dict:
+    return {
+        "last_hidden_states_prenorm": args.last_hidden_states_prenorm,
+        "storage": args.offline_storage_backend,
+        "checksum": args.offline_checksum,
+        "capture": capture_settings(args),
+        "disk": DiskBudget(args.offline_disk_limit_gb, args.offline_disk_reserve_gb),
+    }
+
+
+def _open_dataset(output_dir: str, options: dict, *, overwrite: bool) -> OfflineDataset:
+    if not overwrite and (Path(output_dir).expanduser() / SHARD_PLAN_FILE).exists():
+        raise ValueError(
+            f"{output_dir} holds part of a sharded capture. Set "
+            "inference.offline.shard_across_nodes=true to continue it, or replace this node's "
+            "part with --overwrite."
+        )
+    return OfflineDataset(output_dir, create=True, overwrite=overwrite, **options)
+
+
+def _open_shards(
+    args, output_dir: str, options: dict, input_digests, listed: list, *, overwrite: bool
+):
+    """Open a sharded capture; return it with the placement group, or None if all is saved.
+
+    ``listed`` are the storage nodes from the config. Without any, the nodes that run inference
+    store the samples.
+
+    Nodes can join until the placement group is ready. So unless there is nothing left to
+    infer, get it first: every node that runs an engine is then part of what is checked, cleared
+    and written. The shards are read again after that wait, because another run may have added
+    samples in the meantime.
+    """
+    if not overwrite:
+        try:
+            capture = ShardedCapture(output_dir, **options)
+            if capture.shard_ids and capture.holds_all(input_digests):
+                return capture, None
+        except MissingShardError as exc:
+            logger.warning("%s Waiting for the inference nodes in case it still joins.", exc)
+    inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
+    if listed:
+        storage_nodes = _find_storage_nodes(listed)
+    else:
+        storage_nodes = set(_bundle_nodes(inference_pg))
+    capture = ShardedCapture(
+        output_dir, storage_nodes=storage_nodes, overwrite=overwrite, **options
+    )
+    return capture, inference_pg
+
+
+def _bundle_nodes(inference_pg) -> list[str]:
+    """Id of the node of each GPU, in the order in which the engines take them."""
+    group, bundles, _gpu_ids = inference_pg
+    nodes = placement_group_table(group)["bundles_to_node_id"]
+    return [nodes[bundle] for bundle in bundles]
+
+
+def _engine_nodes(args, engines, inference_pg, addresses: dict[str, str]) -> list[list[str]]:
+    """Addresses of the nodes that each engine runs on."""
+    prefix = "sglang" if args.inference_engine_type == "sgl" else args.inference_engine_type
+    nnodes = getattr(args, f"{prefix}_nnodes", 1)
+    if nnodes == 1:
+        return [[address] for address in ray.get([e.get_node_ip.remote() for e in engines])]
+    nodes, size = _bundle_nodes(inference_pg), nnodes * args.inference_num_gpus_per_node
+    return [
+        sorted({addresses[node] for node in nodes[i * size : (i + 1) * size]})
+        for i in range(len(engines))
+    ]
+
+
+def _listed_storage_nodes(args) -> list:
+    """The storage nodes from the config, checked as far as possible without Ray."""
+    listed = _normalize_node_constraints(args, "offline_storage")
+    if listed and not getattr(args, "offline_shard_across_nodes", False):
+        raise ValueError(
+            "inference.offline.storage_node_ips and storage_node_selectors require "
+            "inference.offline.shard_across_nodes=true"
+        )
+    for entry in listed:
+        if listed.count(entry) > 1:
+            raise ValueError(f"Storage node {entry.selector_for_log} is listed more than once")
+    return listed
+
+
+def _find_storage_nodes(listed: list) -> list[str]:
+    """Ids of the listed nodes. An IP stands for one node, a selector for all that match it."""
+    alive = [node for node in ray.nodes() if node["Alive"]]
+    chosen: dict[str, str] = {}
+    for entry in listed:
+        labels, name = entry.to_label_selector(), entry.selector_for_log
+        matches = [
+            node
+            for node in alive
+            if (
+                node["NodeManagerAddress"] == entry.ip
+                if entry.ip
+                else labels.items() <= (node.get("Labels") or {}).items()
+            )
+        ]
+        if not matches:
+            raise ValueError(f"No alive Ray node matches storage node {name}")
+        if entry.ip and len(matches) > 1:
+            raise ValueError(f"Several alive Ray nodes have the address {name}")
+        for node in matches:
+            if node["NodeID"] in chosen:
+                raise ValueError(
+                    f"Node {node['NodeManagerAddress']} matches two storage node selectors: "
+                    f"{chosen[node['NodeID']]} and {name}"
+                )
+            chosen[node["NodeID"]] = name
+    return list(chosen)
+
+
 def materialize(
     args, output_dir: str, *, overwrite: bool = False, allow_changed_input: bool = False
 ) -> dict[str, int]:
@@ -93,19 +218,14 @@ def materialize(
     # A one-item dispatch lets the saving actor persist every source sample,
     # including a final partial inference batch.
     args.per_dp_rank_batch_size = 1
-    capture = capture_settings(args)
-    check_draft_layers(capture, draft_config)  # Before the whole capture, or an overwrite.
-    disk = DiskBudget(args.offline_disk_limit_gb, args.offline_disk_reserve_gb)
-    dataset = OfflineDataset(
-        output_dir,
-        create=True,
-        last_hidden_states_prenorm=args.last_hidden_states_prenorm,
-        overwrite=overwrite,
-        storage=args.offline_storage_backend,
-        checksum=args.offline_checksum,
-        capture=capture,
-        disk=disk,
-    )
+    listed = _listed_storage_nodes(args)
+    options = _dataset_options(args)
+    # Before the whole capture, or an overwrite.
+    check_draft_layers(options["capture"], draft_config)
+    sharded = getattr(args, "offline_shard_across_nodes", False)
+    inference_pg = None
+    if not sharded:
+        dataset = _open_dataset(output_dir, options, overwrite=overwrite)
 
     try:
         _ensure_ray_initialized()
@@ -118,6 +238,10 @@ def materialize(
             [controller.load_dataset.remote(args), controller.load_eval_dataset.remote(args)]
         )
         input_digests = ray.get(controller.input_digests.remote())
+        if sharded:
+            dataset, inference_pg = _open_shards(
+                args, output_dir, options, input_digests, listed, overwrite=overwrite
+            )
         # Before anything is written, so a refused resume leaves the dataset as it was.
         changed = dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
         if changed and _has_reduced_vocab(draft_config):
@@ -130,64 +254,94 @@ def materialize(
             try:
                 dataset.check_disk()  # before writing anything or loading the target model
             except DiskFullError as exc:
+                if sharded and overwrite:  # The old samples are still there.
+                    raise
                 raise _disk_full_report(dataset, input_digests, exc) from exc
+        if sharded:
+            dataset.begin(input_digests)
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         _save_vocab_mapping(controller, output_dir, draft_config)
-        if dataset.storage == "segment":
+        # A shard can only drop samples it holds itself, so a sharded resume always skips them.
+        if sharded or dataset.storage == "segment":
             saved = {split: dataset.ids(split) for split in ("train", "eval")}
             train_size, eval_size = ray.get(controller.skip_saved.remote(saved))
             if not train_size and not eval_size:
                 ray.get(controller.shutdown.remote())
                 counts = {split: len(ids) for split, ids in saved.items()}
+                if sharded:  # The run that saved the last sample may have stopped before this.
+                    counts = dataset.publish(input_digests)
                 logger.info("Offline dataset at %s is already complete: %s", output_dir, counts)
                 return counts
 
-        inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
+        if inference_pg is None:
+            inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
         launch_mooncake_master(args)
         mooncake_config = build_mooncake_config(args)
         engines = create_inference_engines(args, inference_pg, mooncake_config)
     finally:
-        dataset.close()  # the saver takes the writer lock next
+        if not sharded:
+            dataset.close()  # the saver takes the writer lock next
 
-    saver = OfflineSavingActor.remote(
-        output_dir, mooncake_config, dataset.metadata, input_digests, disk
-    )
-    train_queues, eval_queues = ray.get(
-        [controller.get_train_queues.remote(), controller.get_eval_queues.remote()]
-    )
-    ray.get(saver.set_queues.remote(train_queues[0], eval_queues[0]))
-
-    if getattr(args, "max_sample_pool_size", 0) <= 0:
-        args.max_sample_pool_size = max(
-            8,
-            getattr(args, "inference_batch_size", 1)
-            * getattr(args, "max_concurrent_batches", 1)
-            * 4,
-        )
-    manager = AsyncInferenceManager.remote(
-        args,
-        controller,
-        inference_engines=engines,
-        max_concurrent_batches=getattr(args, "max_concurrent_batches", 1),
-    )
-    if eval_size:
-        ray.get(controller.submit_eval_chunk.remote(0, eval_size))
-    ray.get(controller.submit_training_dataset.remote())
-
-    manager_future = manager.run.remote()
-    expected = {"train": train_size, "eval": eval_size}
-    processed = {"train": 0, "eval": 0}
-    counts = None
-    disk_full = None
+    savers = saver = manager = manager_future = counts = disk_full = None
     try:
+        if getattr(args, "max_sample_pool_size", 0) <= 0:
+            args.max_sample_pool_size = max(
+                8,
+                getattr(args, "inference_batch_size", 1)
+                * getattr(args, "max_concurrent_batches", 1)
+                * 4,
+            )
+        train_queues, eval_queues = ray.get(
+            [controller.get_train_queues.remote(), controller.get_eval_queues.remote()]
+        )
+        if sharded:
+            queues = {"train": train_queues[0], "eval": eval_queues[0]}
+            # Samples waiting for a saver also occupy Mooncake, so they share the limit of the pool.
+            max_pending = max(1, args.max_sample_pool_size // 2)
+            args.max_sample_pool_size = max(1, args.max_sample_pool_size - max_pending)
+            savers = ShardSavers(
+                dataset, mooncake_config, input_digests, queues, max_pending=max_pending
+            )
+        else:
+            saver = OfflineSavingActor.remote(
+                output_dir, mooncake_config, dataset.metadata, input_digests, options["disk"]
+            )
+            ray.get(saver.set_queues.remote(train_queues[0], eval_queues[0]))
+
+        manager = AsyncInferenceManager.remote(
+            args,
+            controller,
+            inference_engines=engines,
+            max_concurrent_batches=getattr(args, "max_concurrent_batches", 1),
+            # Listed storage nodes share the samples evenly, wherever the engines run.
+            engine_nodes=_engine_nodes(args, engines, inference_pg, dataset.addresses)
+            if sharded and not listed
+            else None,
+        )
+        if eval_size:
+            ray.get(controller.submit_eval_chunk.remote(0, eval_size))
+        ray.get(controller.submit_training_dataset.remote())
+
+        manager_future = manager.run.remote()
+        expected = {"train": train_size, "eval": eval_size}
+        processed = {"train": 0, "eval": 0}
         while processed != expected:
             made_progress = False
             for split, method in (
                 ("eval", controller.try_dispatch_eval_batch),
                 ("train", controller.try_dispatch_batch),
             ):
-                if processed[split] < expected[split] and ray.get(method.remote()):
-                    ray.get(saver.save_from_queue.remote(split))
+                if processed[split] == expected[split]:
+                    continue
+                if sharded:
+                    # A dispatched sample leaves the pool, so it needs a place among the
+                    # pending ones first.
+                    savers.wait_for_slot()
+                if ray.get(method.remote()):
+                    if sharded:
+                        savers.save_from_queue(split)
+                    else:
+                        ray.get(saver.save_from_queue.remote(split))
                     processed[split] += 1
                     made_progress = True
 
@@ -213,13 +367,20 @@ def materialize(
 
         if eval_size:
             ray.get(controller.finalize_eval_dispatch.remote())
-        ray.get(saver.flush.remote())
-        counts = ray.get(saver.counts.remote())
+        if sharded:
+            savers.flush()
+            counts = dataset.publish(input_digests)
+        else:
+            ray.get(saver.flush.remote())
+            counts = ray.get(saver.counts.remote())
     except DiskFullError as exc:
         disk_full = exc
     finally:
         try:
-            ray.get(saver.close.remote())
+            if savers is not None:
+                savers.close()
+            if saver is not None:
+                ray.get(saver.close.remote())
         except Exception as exc:
             logger.warning("Failed to close offline saver: %s", exc)
         _safe_training_cleanup(args, manager, manager_future, engines)
@@ -229,8 +390,16 @@ def materialize(
             logger.warning("Failed to stop materialization controller: %s", exc)
 
     if disk_full is not None:
-        # Reopened after the saver closed it, so this counts what is really on disk.
-        raise _disk_full_report(OfflineDataset(output_dir), input_digests, disk_full)
+        # Reopened after the savers closed it, so this counts what is really on disk.
+        if sharded:
+            dataset = ShardedCapture(output_dir, storage_nodes=dataset.storage_nodes, **options)
+            try:
+                dataset.check_disk()
+            except DiskFullError as exc:
+                disk_full = exc  # This one names the nodes.
+        else:
+            dataset = OfflineDataset(output_dir)
+        raise _disk_full_report(dataset, input_digests, disk_full)
     logger.info("Offline dataset ready at %s: %s", output_dir, counts)
     return counts
 
@@ -240,7 +409,8 @@ def main() -> None:
     try:
         materialize(
             args,
-            cli.output,
+            # Training looks for the same path on every node, whatever the home directory is there.
+            str(Path(cli.output).expanduser()),
             overwrite=cli.overwrite,
             allow_changed_input=cli.allow_changed_input,
         )

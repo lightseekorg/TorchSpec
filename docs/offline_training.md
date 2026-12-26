@@ -6,6 +6,9 @@ because training no longer needs a target inference GPU, thus you can test your
 workflows on only 1 GPU. **Warning:** This workflow is not optimized for
 throughput yet.
 
+This page is the reference. For the steps from start to end, on one node or several, see the
+[offline training example](../examples/offline-training/README.md).
+
 ## One GPU, 1,000 samples
 
 Run these commands from the TorchSpec repository root.
@@ -37,13 +40,39 @@ python -m torchspec.train_entry \
   --config configs/sglang_qwen3_8b_dflash.yaml \
   inference.inference_engine_type=offline \
   inference.offline.data_path=outputs/qwen3-8b-dflash-offline-1000 \
-  inference.offline.num_engines=1 \
   training.training_num_gpus_per_node=1 \
   output_dir=outputs/qwen3-8b-dflash-offline-dev
 ```
 
 This uses one GPU for training and does not start an inference engine. The
 saved dataset can be reused for as many training runs as needed.
+
+Two replay workers load the saved samples and send them to the trainers through
+Mooncake. Set `inference.offline.num_engines` to change the number.
+
+- **They run on the node that starts training,** so the dataset only has to be there.
+  Trainers can be on any node. The starting node needs the memory described below and, with
+  RDMA, the device in `mooncake.device_name`. If a CPU-only head node lacks these, start
+  training from another node.
+- **A capture that is [split across nodes](#train-from-a-capture-split-across-nodes) has this
+  many workers on each node with data.** Each of these nodes then needs the memory and the
+  RDMA device, and the starting node does not unless it has data too.
+- **They share `mooncake.global_segment_size`.** Each worker after the first adds
+  `inference.inference_batch_size` × `training.max_concurrent_batches` × 2.25 times the
+  largest saved sample to the total, for the samples it has in progress. With many workers or
+  large batches this can exceed the setting itself. For a split capture, count the workers on
+  all nodes; each worker holds an equal part of the total on its own node.
+- **Each worker also allocates its own buffers:** `mooncake.local_buffer_size`, and
+  `mooncake.async_put_pool_size` staging buffers of `mooncake.host_buffer_size`. Check that
+  each node with workers has enough memory for these and the shared part together.
+- **`mooncake.global_segment_size` must hold the samples of one training step,** including
+  gradient accumulation. When Mooncake is full, samples are dropped and training can stall.
+- **The training order does not depend on the number of workers.** Samples reach the
+  trainers in the order they were requested.
+
+If training waits for data, raise `inference.inference_batch_size` first when it is 1. A
+worker then reads the next sample while the last one is being copied into Mooncake. Larger
+batches need more memory, as above.
 
 ## Choose a storage backend
 
@@ -154,6 +183,120 @@ which stores a CRC32 for each sample. Set it again for training to verify every 
 on each load. A dataset captured without checksums cannot be verified later, but one
 captured with them can still be trained without verifying. CRC32 detects accidental
 damage, not deliberate changes.
+
+## Capture to the disks of several nodes
+
+By default, one node writes the whole capture, so its disk limits the size and the speed. On a
+multi-node Ray cluster, `inference.offline.shard_across_nodes=true` makes every node that runs
+inference write one shard to its own disk:
+
+```bash
+python -m torchspec.offline.generate \
+  --config configs/sglang_qwen3_8b_dflash.yaml \
+  --output /local_disk/qwen3-8b-dflash-offline \
+  inference.offline.shard_across_nodes=true \
+  inference.offline.storage_backend=segment \
+  inference.inference_num_gpus=16 \
+  inference.inference_num_gpus_per_node=8
+```
+
+- **The output must be an absolute path on local disk**, and it is the same on every node. The
+  capture stops if two nodes see the same files there.
+- **Each sample is saved once**, on the node whose engine produced it. If that engine spans
+  several nodes, the sample goes to the one of them that has stored the least.
+- **Every node with a shard holds a normal offline dataset** plus `shard.json`. The node that ran
+  the command gets `shards.json`, which lists every shard and sample, even if it has no shard.
+- **Every storage node must be able to run Mooncake**, because it runs a saver. Otherwise the
+  capture fails before any inference, but `--overwrite` may already have deleted the old samples
+  by then. Other nodes are only asked whether they hold a shard of an earlier run. One that cannot
+  answer gives a warning.
+- **`inference.max_sample_pool_size` also covers samples that wait to be saved.** If saving is
+  slower than inference, raise it as far as the memory for Mooncake allows, so that more nodes
+  save at the same time.
+- **`shards.json` is written last**, after checking that every sample is saved. A capture that
+  stopped early does not have it.
+
+### Choose the storage nodes
+
+To store the samples elsewhere, list the nodes. They need no GPU, and may also run inference. Set
+one of these, not both:
+
+| `inference.offline` setting | Stands for |
+|---|---|
+| `storage_node_ips` | One node for each address, as Ray reports it |
+| `storage_node_selectors` | For each entry, **every** node that has all of its [Ray labels](ray.md). Values must match exactly |
+
+```bash
+  'inference.offline.storage_node_ips=[10.0.0.5,10.0.0.6]'
+```
+
+Each sample then goes to the listed node that has stored the least, wherever it was produced. All
+listed nodes must be in the Ray cluster when the inference GPUs are ready, and one without a GPU
+needs a Mooncake build that loads without CUDA, such as `mooncake-transfer-engine-non-cuda`. The capture stops before
+it writes or deletes anything if an entry matches no node, or if two entries match the same one.
+
+### Resume a sharded capture
+
+Run the same command again. Only the missing samples go through the target model, with either
+storage backend, and the checks described above cover the samples on all nodes.
+
+- **Every node that already holds a shard must be there.** If one is gone or lost its data, the
+  capture stops and names it.
+- **The storage nodes can change.** Old shards stay part of the capture, but only the current
+  storage nodes get new samples. The capture still writes its plan and `shard.json` on every node
+  with a shard. If one of those disks has no free space at all, which `pt` storage does not
+  prevent, first free a few megabytes there outside the capture directory.
+- **The [disk limits](#disk-space) apply to each storage node on its own.** If a `segment` capture
+  has no room on one of them, it stops and names that node. Free space there, or continue with
+  other storage nodes.
+- **`--overwrite` also deletes the shards on nodes that no longer store samples.** It gives a
+  warning for a shard that it cannot reach.
+- A single-node capture cannot be continued as a sharded one, or the other way around.
+
+## Train from a capture split across nodes
+
+A capture can be larger than one node's disk. Its samples are then split into shards, each
+on the local disk of one node, at the same path on every node:
+
+| File | Where | Content |
+|---|---|---|
+| `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
+| `shard.json` | Every node with a shard | The shard's name and digest |
+| `shard_plan.json` | Every node with a shard, and the node that ran the capture | The names and nodes of all shards |
+| `shards.json` | The node that starts training | All shards, and all samples in dataset order |
+| `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
+
+Start training on the node that has `shards.json`, and set `inference.offline.data_path` to
+the shared path, as for any other capture. That node does not need a shard of its own. Every
+node with a shard must be in the Ray cluster before training starts. Each one runs
+`inference.offline.num_engines` workers, and each sample is read on the node that has it.
+
+Which node a sample is on does not affect the training order. It starts from the order in
+`shards.json`, and then `dataset.shuffle_dataset` and `dataset.length_group_size` apply as for
+any other capture. To train in exactly the order of `shards.json`, set them to `false` and 1.
+
+A node with a shard does not need a GPU, but it does need TorchSpec and a Mooncake build that
+loads without CUDA, such as `mooncake-transfer-engine-non-cuda`.
+
+Training stops before the first step, and names the shard, if:
+
+- no live node has one of the shards.
+- several nodes have the same shard. This also happens when the path is on storage that the
+  nodes share.
+- a node has a shard of another capture, or its samples changed after the capture finished.
+- the node that starts training has a `shard.json` but no `shards.json`. Its directory is then
+  only one piece of the capture.
+- the capture is not finished. Run it again to complete it.
+- the capture was extended from another node, so this node's `shards.json` is out of date. Start
+  training on the node where the capture last ran. If the node with the new shard is offline,
+  only the `shard_plan.json` of the other nodes shows this. If you copy a capture, copy these
+  files too, and use the latest `shards.json`: without a current plan, training leaves out the
+  new samples and does not warn.
+
+A shard's digest covers the split, id, length and input digest of each sample, and the
+capture settings. **It does not cover the tensor data.** Two captures of the same samples with
+the same settings have the same digest, even if the weights at the model path changed in
+between. To detect damaged tensors, use [checksums](#optional-checksums).
 
 ## Use your own data
 

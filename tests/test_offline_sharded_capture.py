@@ -1,0 +1,1160 @@
+"""Tests for a capture that writes one shard to the local disk of every node."""
+
+import asyncio
+import os
+import re
+from argparse import Namespace
+from collections import Counter
+from contextlib import contextmanager
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+
+# Skips where Mooncake cannot be imported. CI runs this file with -p tests.mooncake_cpu_stubs.
+pytest.importorskip("mooncake.store", exc_type=ImportError)
+
+from torchspec.controller import inference_manager, training_controller
+from torchspec.inference import factory
+from torchspec.offline import generate, saving_actor, sharded_capture
+from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.disk_budget import DiskFullError
+from torchspec.offline.shards import (
+    check_local_shard,
+    load_shard_index,
+    open_training_dataset,
+    read_shard,
+)
+from torchspec.utils.types import ENGINE_NODES, InferenceInput, InferenceOutput
+
+STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
+OUTPUT = "~/capture"  # Every fake node has its own home directory, and so its own disk.
+
+
+def _sample(data_id, seq_len=4, fill=1):
+    return {
+        "data_id": data_id,
+        "input_ids": torch.full((seq_len,), fill),
+        "packed_loss_mask": f"1,{seq_len - 1}",
+    }
+
+
+def _local_class(actor):
+    # Another test module may have replaced ray.remote before the class was imported.
+    metadata = getattr(actor, "__ray_metadata__", None)
+    return metadata.modified_class if metadata else actor
+
+
+class _Remote:
+    """Runs the methods of a local object as Ray would run an actor's on ``node``."""
+
+    def __init__(self, cluster, node, target):
+        self._cluster, self._node, self._target = cluster, node, target
+
+    def __getattr__(self, name):
+        method = getattr(self._target, name)
+
+        def remote(*args, **kwargs):
+            with self._cluster.on(self._node):
+                return method(*args, **kwargs)
+
+        return SimpleNamespace(remote=remote)
+
+
+class _Cluster:
+    """Ray nodes and engines that live in this process. ``nodes`` maps node ids to addresses."""
+
+    def __init__(self, root, nodes):
+        self.root, self.nodes, self.driver = root, nodes, next(iter(nodes))
+        self.engines = list(nodes)  # The node of each GPU, one per engine by default.
+        self.labels = {}  # node -> its Ray labels
+        self.dead = set()  # Nodes that Ray still lists.
+        self.unusable = set()  # Alive nodes where nothing of TorchSpec runs.
+        self.train = [_sample(f"t{i}", 4 + i) for i in range(6)]
+        self.eval = [_sample("e0"), _sample("e1")]
+        self.inferred = []
+        self.draft_vocab_size = 10
+        self.lost = None  # A sample that its saver never writes.
+        self.stop_after = None  # Fail once this many samples are saved.
+        self.saves = 0
+        self.has_gpus = True
+        self.during_placement = self.during_engine_start = lambda: None
+        self.broken_saver = None
+        self.full = set()  # Nodes with less free disk space than the reserve.
+        self.joining = {}  # Nodes that join while the placement group waits for GPUs.
+        self.disks = {}  # Overrides the disk of a node.
+
+    @contextmanager
+    def on(self, node):
+        with (
+            patch.dict(os.environ, HOME=str(self.disk(node))),
+            patch.object(sharded_capture, "get_current_node_ip", lambda: self.nodes[node]),
+        ):
+            yield
+
+    def disk(self, node):
+        return self.root / self.disks.get(node, node)
+
+    def capture_dir(self, node):
+        return self.disk(node) / "capture"
+
+    def files(self):
+        return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+
+    def holders(self):
+        """Nodes that hold a shard, which can be empty."""
+        return {n for n in self.nodes if (self.capture_dir(n) / "shard.json").exists()}
+
+    def ids(self, node):
+        dataset = OfflineDataset(self.capture_dir(node))
+        return dataset.ids("train") | dataset.ids("eval")
+
+    def _free_disk_bytes(self, path):
+        assert path.exists()
+        full = any(path.is_relative_to(self.disk(node).resolve()) for node in self.full)
+        return 5 << 30 if full else 1 << 40
+
+    def _run_on_nodes(self, function, calls):
+        assert not self.unusable & calls.keys()
+        results = {}
+        for node, args in calls.items():
+            with self.on(node):
+                results[node] = function(*args)
+        return results
+
+    def _try_on_nodes(self, function, nodes, *args):
+        usable = [node for node in nodes if node not in self.unusable]
+        results = self._run_on_nodes(function, dict.fromkeys(usable, args))
+        return results, {node: "no Mooncake" for node in nodes if node in self.unusable}
+
+    def _saver(self, node, *args):
+        if node == self.broken_saver:
+            # As in Ray, a failed constructor only shows up at the first call.
+            error = MagicMock(side_effect=RuntimeError("no Mooncake here"))
+            failed = SimpleNamespace(remote=error)
+            return SimpleNamespace(set_queues=failed, counts=failed, close=failed)
+        with self.on(node):
+            actor = _local_class(saving_actor.OfflineSavingActor)(*args)
+        save = actor.save
+
+        def counted_save(split, sample):
+            if self.saves == self.stop_after:
+                raise RuntimeError("capture stopped")
+            self.saves += 1
+            if sample.data_id == self.lost:
+                return False
+            assert ENGINE_NODES not in sample.metadata
+            return save(split, sample)
+
+        actor.save = counted_save
+        return _Remote(self, node, actor)
+
+    def _manager(self, args, controller, engine_nodes=None, **_kwargs):
+        self.pool_size = args.max_sample_pool_size
+
+        def run():
+            samples = {f"eval_{s['data_id']}": s for s in self.eval}
+            samples.update({s["data_id"]: s for s in self.train})
+            entries = controller.get_prompts.remote(100)
+            self.inferred = [entry.data_id for entry in entries]
+            for index, entry in enumerate(entries):
+                seq_len = samples[entry.data_id]["input_ids"].numel()
+                metadata = {"source": "test"}
+                if engine_nodes:
+                    metadata[ENGINE_NODES] = engine_nodes[index % len(engine_nodes)]
+                output = InferenceOutput(
+                    data_id=entry.data_id,
+                    mooncake_key=entry.data_id,
+                    tensor_shapes={"input_ids": (1, seq_len), "hidden_states": (1, seq_len, 6)},
+                    metadata=metadata,
+                )
+                controller.push_inference_results.remote([output])
+
+        status = {"prompt_buffer_size": 0, "pending_tasks": 0}
+        target = SimpleNamespace(run=run, get_status=lambda: status)
+        return _Remote(self, self.driver, target)
+
+    def capture(self, *, storage="pt", sharded=True, args=None, output=OUTPUT, **kwargs):
+        values = {
+            "target_model_path": "org/model",
+            "inference_engine_type": "sgl",
+            "last_hidden_states_prenorm": False,
+            "aux_hidden_states_layers": [1, 2, 3],
+            "offline_storage_backend": storage,
+            "offline_checksum": False,
+            "offline_disk_limit_gb": None,
+            "offline_disk_reserve_gb": 10.0,
+            "offline_shard_across_nodes": sharded,
+            "train_data_path": "train",
+            "eval_data_path": "eval",
+            "inference_num_gpus_per_node": 1,
+        }
+        self.saves, self.inferred = 0, []
+        controller_class = training_controller.AsyncTrainingController
+        engines = [
+            _Remote(self, n, SimpleNamespace(get_node_ip=lambda n=n: self.nodes[n]))
+            for n in self.engines[:: (args or {}).get("sglang_nnodes", 1)]
+        ]
+
+        def create_controller(*controller_args):
+            with patch.object(training_controller, "Queue", Queue):
+                local = _local_class(controller_class)(*controller_args)
+            return _Remote(self, self.driver, local)
+
+        def create_placement_groups(*_args, **_kwargs):
+            if not self.has_gpus:
+                raise RuntimeError("Timed out waiting for GPUs")
+            self.nodes.update(self.joining)
+            self.during_placement()
+            gpus = list(range(len(self.engines)))
+            return {"inference": (None, gpus, gpus)}
+
+        def create_inference_engines(*_args):
+            self.during_engine_start()
+            return engines
+
+        def get_tensors(key, shapes, **_kwargs):
+            tensors = {name: torch.zeros(shape) for name, shape in shapes.items()}
+            return MagicMock(to_tensor_dict=lambda: tensors)
+
+        ray = MagicMock(get=lambda value: value, put=lambda value: value)
+        # A save only counts as finished once the capture waits for it.
+        ray.wait = lambda refs, timeout=None, **_: (
+            ([], refs) if timeout == 0 else (refs[:1], refs[1:])
+        )
+        ray.nodes = lambda: [
+            {"NodeID": node, "NodeManagerAddress": address, "Alive": node not in self.dead}
+            | {"Labels": self.labels.get(node, {})}
+            for node, address in self.nodes.items()
+        ]
+        ray.get_runtime_context.return_value.get_node_id.return_value = self.driver
+        saver_class = MagicMock()
+        saver_class.options.side_effect = lambda node: SimpleNamespace(
+            remote=lambda *a: self._saver(node, *a)
+        )
+        saver_class.remote.side_effect = lambda *a: self._saver(self.driver, *a)
+        draft = Namespace(vocab_size=10, draft_vocab_size=self.draft_vocab_size)
+        patches = {
+            "ray": ray,
+            "OfflineSavingActor": saver_class,
+            "AsyncTrainingController": MagicMock(),
+            "AsyncInferenceManager": MagicMock(),
+            "NodeAffinitySchedulingStrategy": MagicMock(),
+            "_get_draft_model_config": lambda _args: draft,
+            "_validate_and_configure_dflash": MagicMock(),
+            "_ensure_ray_initialized": MagicMock(),
+            "create_placement_groups": create_placement_groups,
+            "placement_group_table": lambda _group: {
+                "bundles_to_node_id": dict(enumerate(self.engines))
+            },
+            "launch_mooncake_master": MagicMock(),
+            "build_mooncake_config": MagicMock(),
+            "create_inference_engines": create_inference_engines,
+            "_safe_training_cleanup": MagicMock(),
+        }
+        self.cleanup = patches["_safe_training_cleanup"]
+        patches["AsyncTrainingController"].options.return_value.remote = create_controller
+        patches["AsyncInferenceManager"].remote = self._manager
+        with (
+            self.on(self.driver),
+            patch.multiple(generate, **patches),
+            patch.multiple(
+                sharded_capture,
+                ray=ray,
+                OfflineSavingActor=saver_class,
+                _on_node=lambda node: {"node": node},
+                _run_on_nodes=self._run_on_nodes,
+                try_on_nodes=self._try_on_nodes,
+            ),
+            patch.object(_local_class(saving_actor.OfflineSavingActor), "_connect") as connect,
+            patch(
+                "torchspec.controller.training_controller.load_conversation_dataset",
+                lambda a: list(self.train if a.train_data_path == "train" else self.eval),
+            ),
+            patch("torchspec.offline.dataset.get_target_num_hidden_layers", lambda _args: 8),
+            patch("torchspec.offline.disk_budget.free_disk_bytes", self._free_disk_bytes),
+        ):
+            connect.return_value.get.side_effect = get_tensors
+            return generate.materialize(Namespace(**{**values, **(args or {})}), output, **kwargs)
+
+
+@pytest.fixture
+def cluster(tmp_path):
+    # The driver has neither the lowest address nor the lowest node id.
+    return _Cluster(tmp_path, {"n2": "10.0.0.2", "n3": "10.0.0.3", "n1": "10.0.0.1"})
+
+
+ALL_IDS = {"t0", "t1", "t2", "t3", "t4", "t5", "eval_e0", "eval_e1"}
+
+
+@STORAGES
+def test_every_sample_is_saved_on_the_node_that_produced_it(cluster, storage):
+    cluster.engines = ["n1", "n1", "n3"]  # Uneven, so balancing the nodes would not match.
+    assert cluster.capture(storage=storage) == {"train": 6, "eval": 2}
+
+    index = load_shard_index(cluster.capture_dir("n2"))
+    # The driver runs no engine, so it only gets the index.
+    assert cluster.holders() == {"n1", "n3"}
+    for node, shard in zip(("n1", "n3"), index.shards, strict=True):
+        assert shard["shard_id"].startswith({"n1": "shard-00-", "n3": "shard-01-"}[node])
+        check_local_shard(OfflineDataset(cluster.capture_dir(node)), shard)
+        assert not (cluster.capture_dir(node) / "shards.json").exists()
+    saved = Counter(data_id for node in ("n1", "n3") for data_id in cluster.ids(node))
+    assert saved == Counter(ALL_IDS)
+    for position, data_id in enumerate(cluster.inferred):
+        assert data_id in cluster.ids(cluster.engines[position % 3])
+    # Rows are in dataset order, although training data is shuffled for the capture.
+    assert [row["data_id"] for row in index.rows("train")] == [f"t{i}" for i in range(6)]
+    assert [row["data_id"] for row in index.rows("eval")] == ["eval_e0", "eval_e1"]
+    assert all(row["input_digest"] for row in index.entries)
+    record = OfflineDataset(cluster.capture_dir("n1")).load(min(cluster.ids("n1")))
+    assert record["metadata"] == {"source": "test"}
+
+
+def test_an_engine_that_spans_nodes_fills_its_own_nodes_evenly(cluster):
+    cluster.nodes["n4"] = "10.0.0.4"
+    cluster.train, cluster.eval = [_sample(f"t{i}", 10) for i in range(16)], []
+    cluster.engines = ["n1", "n2", "n3", "n4"]  # Two engines on two nodes each.
+    cluster.capture(args={"sglang_nnodes": 2})
+    assert [len(cluster.ids(node)) for node in cluster.engines] == [4, 4, 4, 4]
+    first = {cluster.inferred[i] for i in range(0, 16, 2)}
+    assert cluster.ids("n1") | cluster.ids("n2") == first
+
+
+def test_samples_that_share_an_id_are_saved_once(cluster):
+    cluster.train = [_sample("same"), _sample("same", fill=2), _sample("other")]
+    assert cluster.capture() == {"train": 2, "eval": 2}
+    assert sum("same" in cluster.ids(node) for node in cluster.nodes) == 1
+
+
+@STORAGES
+def test_a_stopped_capture_has_no_index_and_resumes_across_nodes(cluster, storage):
+    cluster.stop_after = 5
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture(storage=storage)
+    saved = {node: cluster.ids(node) for node in cluster.nodes}
+    assert sum(map(len, saved.values())) == 5
+    assert not list(cluster.root.rglob("shard.json")) + list(cluster.root.rglob("shards.json"))
+
+    # The driver is another node now, and one node came back with another address.
+    cluster.stop_after, cluster.driver, cluster.nodes["n3"] = None, "n1", "10.0.0.9"
+    assert cluster.capture(storage=storage) == {"train": 6, "eval": 2}
+    assert set(cluster.inferred) == ALL_IDS - set().union(*saved.values())
+    assert len(cluster.inferred) == 3
+    assert all(saved[node] <= cluster.ids(node) for node in cluster.nodes)
+    index = load_shard_index(cluster.capture_dir("n1"))
+    assert {row["data_id"] for row in index.entries} == ALL_IDS
+    assert read_shard(cluster.capture_dir("n2"))["shard_id"].startswith("shard-00-")
+
+
+def test_a_capture_stopped_before_publishing_needs_no_inference(cluster):
+    with patch.object(sharded_capture, "write_shard_index", side_effect=OSError("stopped")):
+        with pytest.raises(OSError, match="stopped"):
+            cluster.capture()
+    assert load_shard_index(cluster.capture_dir("n2")) is None
+    cluster.has_gpus = False
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert cluster.inferred == []
+    assert len(load_shard_index(cluster.capture_dir("n2")).entries) == 8
+
+
+def test_a_capture_that_lost_a_sample_gets_no_index(cluster):
+    cluster.lost = "t3"
+    with pytest.raises(ValueError, match="No shard holds 1 samples, for example 't3'"):
+        cluster.capture()
+    assert not list(cluster.root.rglob("shards.json"))
+    cluster.lost = None
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert cluster.inferred == ["t3"]
+
+
+def test_samples_another_run_saves_during_the_wait_for_gpus_are_kept(cluster):
+    cluster.stop_after = 3
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture()
+    cluster.stop_after = None
+    other = _Cluster(cluster.root, cluster.nodes)
+    cluster.during_placement = other.capture
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert len(other.inferred) == 5 and cluster.inferred == []
+    assert len(load_shard_index(cluster.capture_dir("n2")).entries) == 8
+
+
+def test_input_saved_by_another_run_during_the_wait_for_gpus_is_checked(cluster):
+    other = _Cluster(cluster.root, cluster.nodes)
+    other.train[0]["input_ids"] += 1
+    cluster.during_placement = other.capture
+    with pytest.raises(ValueError, match="have different input in this run"):
+        cluster.capture()
+
+
+@STORAGES
+def test_a_shard_that_changes_while_the_engines_start_stops_the_capture(cluster, storage):
+    other = _Cluster(cluster.root, cluster.nodes)
+    cluster.during_engine_start = lambda: other.capture(storage=storage)
+    with pytest.raises(RuntimeError, match="changed while the engines started"):
+        cluster.capture(storage=storage)
+    assert cluster.inferred == []
+    cluster.during_engine_start = lambda: None
+    assert cluster.capture(storage=storage) == {"train": 6, "eval": 2}
+    assert cluster.inferred == []
+
+
+def test_a_saver_that_cannot_start_stops_the_capture_before_inference(cluster):
+    cluster.broken_saver = "n3"
+    with pytest.raises(RuntimeError, match="no Mooncake here"):
+        cluster.capture()
+    assert cluster.inferred == []
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_the_engines_are_shut_down_if_a_saver_cannot_start(cluster, sharded):
+    cluster.broken_saver = "n2"
+    controller = _local_class(training_controller.AsyncTrainingController)
+    with patch.object(controller, "shutdown") as shutdown:
+        with pytest.raises(RuntimeError, match="no Mooncake here"):
+            cluster.capture(sharded=sharded)
+    _args, manager, manager_future, engines = cluster.cleanup.call_args.args
+    assert (manager, manager_future, len(engines)) == (None, None, 3)
+    shutdown.assert_called_once()
+
+
+def test_a_sample_leaves_the_pool_only_if_it_fits_the_pending_limit(cluster):
+    created, pending = [], []
+
+    def create(*args, **kwargs):
+        created.append(savers(*args, **kwargs))
+        return created[-1]
+
+    def record(dispatch):
+        def dispatch_and_record(self):
+            dispatched = dispatch(self)
+            if dispatched:
+                pending.append(len(created[0].pending))
+            return dispatched
+
+        return dispatch_and_record
+
+    savers = sharded_capture.ShardSavers
+    controller = _local_class(training_controller.AsyncTrainingController)
+    with (
+        patch.object(generate, "ShardSavers", side_effect=create),
+        patch.multiple(
+            controller,
+            try_dispatch_batch=record(controller.try_dispatch_batch),
+            try_dispatch_eval_batch=record(controller.try_dispatch_eval_batch),
+        ),
+    ):
+        cluster.capture(args={"max_sample_pool_size": 4})
+    assert len(pending) == 8
+    assert max(pending) + 1 == created[0].max_pending == 2
+
+
+def test_a_failed_save_is_reported_before_the_limit_is_reached():
+    def get(refs):
+        if refs == ["failed"]:
+            raise OSError("disk full")
+        return refs
+
+    def wait(refs, num_returns=1, timeout=None):
+        assert (num_returns, timeout) == (2, 0)  # Waiting longer would hold up the inference.
+        return ["failed"], ["running"]
+
+    savers = object.__new__(sharded_capture.ShardSavers)
+    savers.max_pending, savers.pending = 32, ["running", "failed"]
+    with patch.object(sharded_capture, "ray", MagicMock(get=get, wait=wait)):
+        with pytest.raises(OSError, match="disk full"):
+            savers.wait_for_slot()
+    assert savers.pending == ["running"]
+
+
+def test_a_busy_saver_does_not_hold_up_the_others():
+    submitted, waits = [], []
+
+    def start_saver(node):
+        def save(_split, sample):
+            submitted.append((node, sample.data_id))
+            return sample.data_id
+
+        counts = SimpleNamespace(remote=lambda: {"train": 0, "eval": 0})
+        return SimpleNamespace(counts=counts, save=SimpleNamespace(remote=save))
+
+    def wait(refs, timeout=None, **_kwargs):
+        if timeout == 0:
+            return [], refs
+        waits.append(len(submitted))
+        return refs[-1:], refs[:-1]  # The newest finishes first; the first saver is stuck.
+
+    ray = MagicMock(get=lambda value: value, wait=wait)
+    actor = MagicMock()
+    actor.options.side_effect = lambda node: SimpleNamespace(remote=lambda *_: start_saver(node))
+    capture = SimpleNamespace(
+        storage_nodes=["a", "b"],
+        addresses={"a": "a", "b": "b"},
+        owners={},
+        metadata={"a": {}, "b": {}},
+        options={"disk": None},
+        tokens={"a": 0, "b": 0},
+        output_dir="/data",
+    )
+    queue = Queue()
+    for index, node in enumerate("aaabbb"):
+        shapes = {"input_ids": (1, 4)}
+        metadata = {ENGINE_NODES: [node]}
+        queue.put(SimpleNamespace(data_id=index, metadata=metadata, tensor_shapes=shapes))
+    with patch.multiple(
+        sharded_capture, ray=ray, OfflineSavingActor=actor, _on_node=lambda node: {"node": node}
+    ):
+        savers = sharded_capture.ShardSavers(capture, None, {}, {"train": queue}, max_pending=4)
+        for _ in range(6):
+            savers.wait_for_slot()
+            savers.save_from_queue("train")
+    assert submitted == [("a", 0), ("a", 1), ("a", 2), ("b", 3), ("b", 4), ("b", 5)]
+    assert waits == [4, 5]
+
+
+@pytest.mark.parametrize(("configured", "limits"), [(0, (16, 16)), (10, (5, 5)), (1, (1, 1))])
+def test_waiting_samples_share_the_configured_pool_limit(cluster, configured, limits):
+    savers = sharded_capture.ShardSavers
+    args = {"max_sample_pool_size": configured, "inference_batch_size": 8}
+    with patch.object(generate, "ShardSavers", side_effect=savers) as create:
+        cluster.capture(args=args)
+    assert (cluster.pool_size, create.call_args.kwargs["max_pending"]) == limits
+
+
+def test_a_node_that_returns_during_the_wait_for_gpus_can_resume(cluster):
+    cluster.capture()
+    cluster.train.append(_sample("new"))
+    cluster.joining = {"n3": cluster.nodes.pop("n3")}
+    assert cluster.capture() == {"train": 7, "eval": 2}
+
+
+def test_a_missing_node_is_named_even_if_the_wait_for_gpus_times_out(cluster):
+    cluster.capture()
+    cluster.nodes.pop("n3")
+    cluster.has_gpus = False
+    with patch.object(generate, "logger") as logger:
+        with pytest.raises(RuntimeError, match="Timed out waiting for GPUs"):
+            cluster.capture()
+    assert re.search(r"shard-02-\w+ on node 10\.0\.0\.3", str(logger.warning.call_args.args[1]))
+
+
+def test_a_missing_node_is_refused_by_name(cluster):
+    cluster.capture()
+    cluster.train.append(_sample("new"))
+    del cluster.nodes["n3"]
+    cluster.engines.remove("n3")
+    files = cluster.files()
+    with pytest.raises(ValueError, match=r"without shard-02-\w+ on node 10\.0\.0\.3\."):
+        cluster.capture()
+    assert cluster.files() == files
+
+    # A node that lost its disk is as bad as one that is gone.
+    cluster.nodes["n3"], cluster.disks["n3"] = "10.0.0.3", "empty"
+    with pytest.raises(ValueError, match=r"without shard-02-\w+ on node 10\.0\.0\.3\."):
+        cluster.capture()
+    assert cluster.files() == files
+    assert cluster.capture(overwrite=True) == {"train": 7, "eval": 2}
+
+
+def test_more_data_and_another_node_extend_a_capture(cluster):
+    cluster.capture()
+    cluster.train.append(_sample("new"))
+    cluster.nodes["n0"] = "10.0.0.0"
+    cluster.engines = ["n0"]
+    cluster.stop_after = 0
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture()
+    assert not list(cluster.root.rglob("shards.json"))  # The old index no longer fits.
+
+    cluster.stop_after = None
+    assert cluster.capture() == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["new"]
+    assert cluster.ids("n0") == {"new"}
+    assert read_shard(cluster.capture_dir("n0"))["shard_id"].startswith("shard-03-")
+    assert load_shard_index(cluster.capture_dir("n2")).rows("train")[-1]["data_id"] == "new"
+
+
+def test_a_resume_with_other_input_or_settings_is_refused_before_writing(cluster):
+    cluster.capture()
+    files = cluster.files()
+    (changed,) = [i for i, s in enumerate(cluster.train) if s["data_id"] in cluster.ids("n3")][:1]
+    cluster.train[changed]["input_ids"] += 1
+    cluster.train.append(_sample("new"))
+    with pytest.raises(ValueError, match="have different input in this run"):
+        cluster.capture()
+    with pytest.raises(ValueError, match="target_model_path was 'org/model'"):
+        cluster.capture(args={"target_model_path": "org/other"})
+    cluster.draft_vocab_size = 5
+    with pytest.raises(ValueError, match="does not work with a reduced draft vocabulary"):
+        cluster.capture(allow_changed_input=True)
+    assert cluster.files() == files
+    cluster.draft_vocab_size = 10
+    assert cluster.capture(allow_changed_input=True) == {"train": 7, "eval": 2}
+
+
+def test_nodes_that_share_the_output_path_are_refused(cluster):
+    cluster.disks = {"n3": "shared", "n1": "shared"}
+    with pytest.raises(ValueError, match="Several nodes see the same files"):
+        cluster.capture()
+    assert cluster.files() == {}
+
+
+def test_sharded_and_single_captures_do_not_mix(cluster):
+    cluster.capture()
+    files = cluster.files()
+    with pytest.raises(ValueError, match="holds part of a sharded capture"):
+        cluster.capture(sharded=False)
+    assert cluster.files() == files
+
+    assert cluster.capture(sharded=False, overwrite=True) == {"train": 6, "eval": 2}
+    with pytest.raises(ValueError, match="10.0.0.2 holds a dataset that is not part"):
+        cluster.capture()
+
+
+def test_shards_of_different_captures_are_refused(cluster):
+    cluster.capture()
+    away = cluster.nodes.pop("n3")
+    cluster.engines.remove("n3")
+    cluster.capture(overwrite=True)
+    cluster.nodes["n3"] = away
+    with pytest.raises(ValueError, match="shards of different captures"):
+        cluster.capture()
+
+
+@STORAGES
+def test_the_default_still_writes_one_dataset_on_the_driver(cluster, storage):
+    assert cluster.capture(storage=storage, sharded=False) == {"train": 6, "eval": 2}
+    assert cluster.ids("n2") == ALL_IDS
+    assert [path.name for path in cluster.root.iterdir()] == ["n2"]
+    names = {path.name for path in cluster.capture_dir("n2").iterdir()}
+    expected = {"pt": {"manifest.jsonl", "samples"}, "segment": {"journal.log", "segments"}}
+    assert names == {"dataset.json"} | expected[storage]
+
+
+def test_the_inference_manager_names_the_node_of_each_engine():
+    async def outputs(**kwargs):
+        return [{"mooncake_key": data_id} for data_id in kwargs["data_id"]]
+
+    engines = [MagicMock(), MagicMock()]
+    for engine in engines:
+        engine.generate.remote = outputs
+    manager_class = _local_class(inference_manager.AsyncInferenceManager)
+
+    async def nodes(**kwargs):
+        manager = manager_class(Namespace(), MagicMock(), engines, **kwargs)
+        found = []
+        for data_id in ("a", "b", "c"):
+            ((entry, output),) = await manager._dispatch_batch([InferenceInput(data_id, "text")])
+            result = manager._parse_engine_output(entry, output)
+            found.append(result.metadata.get(ENGINE_NODES))
+        return found
+
+    with patch.object(inference_manager.ray, "put", lambda value: value):
+        assert asyncio.run(nodes(engine_nodes=["x", "y"])) == ["x", "y", "x"]
+        assert asyncio.run(nodes()) == [None] * 3
+
+
+def test_a_batch_for_several_engines_names_the_node_of_each_sample():
+    async def outputs(**kwargs):
+        return [{"mooncake_key": data_id} for data_id in kwargs["data_id"]]
+
+    async def fail(**_kwargs):
+        raise RuntimeError("engine failed")
+
+    engines = [MagicMock(), MagicMock(), MagicMock()]
+    for engine, generate_batch in zip(engines, (outputs, fail, outputs), strict=True):
+        engine.generate.remote = generate_batch
+    entries = [
+        InferenceInput(data_id, "text", metadata={"offline_shard": shard})
+        for data_id, shard in (("a", "s0"), ("b", "s1"), ("c", "s2"), ("d", "s0"))
+    ]
+    args = Namespace(offline_engine_shards=["s0", "s1", "s2"])
+
+    async def nodes():
+        manager = _local_class(inference_manager.AsyncInferenceManager)(
+            args, MagicMock(), engines, engine_nodes=[["x"], ["y"], ["z"]]
+        )
+        return [
+            output and output.metadata[ENGINE_NODES]
+            for pair in await manager._dispatch_batch(entries)
+            for output in [manager._parse_engine_output(*pair)]
+        ]
+
+    with patch.object(inference_manager.ray, "put", lambda value: value):
+        assert asyncio.run(nodes()) == [["x"], None, ["z"], ["x"]]
+
+
+@STORAGES
+def test_training_opens_only_a_finished_capture_on_the_node_with_the_index(cluster, storage):
+    cluster.stop_after = 5
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture(storage=storage)
+    for node in cluster.nodes:
+        with pytest.raises(ValueError, match="not finished"):
+            open_training_dataset(cluster.capture_dir(node))
+    cluster.stop_after = None
+    cluster.capture(storage=storage)
+    index = open_training_dataset(cluster.capture_dir("n2"))
+    assert [row["data_id"] for row in index.rows("train")] == [f"t{i}" for i in range(6)]
+    for node in ("n1", "n3"):
+        with pytest.raises(ValueError, match="Start training on the node that has shards.json"):
+            open_training_dataset(cluster.capture_dir(node))
+
+
+@pytest.mark.parametrize("step", ["_write_plan", "_open_shard"])
+@pytest.mark.parametrize("finished", range(3))
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_crash_while_shards_are_created_can_resume(cluster, step, finished, overwrite):
+    if overwrite:
+        cluster.capture()
+    function, calls = getattr(sharded_capture, step), []
+
+    def crash(*args):
+        if len(calls) == finished:
+            raise OSError("crash")
+        calls.append(args)
+        return function(*args)
+
+    with patch.object(sharded_capture, step, crash), pytest.raises(OSError, match="crash"):
+        cluster.capture(overwrite=overwrite)
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert set(cluster.inferred) == ALL_IDS
+
+
+def test_nodes_that_join_during_the_wait_for_gpus_are_part_of_an_overwrite(cluster):
+    cluster.capture()
+    cluster.joining = {"n3": cluster.nodes.pop("n3"), "n9": "10.0.0.9"}
+    cluster.engines = ["n9"]
+    # n3 comes back with its old shard, which the overwrite has to replace too.
+    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
+    assert cluster.ids("n9") == ALL_IDS
+    assert cluster.holders() == {"n9"}
+    assert not [path for path in cluster.files() if path.is_relative_to(cluster.disk("n3"))]
+
+
+def test_nodes_that_return_during_the_wait_for_gpus_have_their_input_checked(cluster):
+    cluster.capture()
+    cluster.nodes["n0"], cluster.driver = "10.0.0.0", "n0"
+    write_plan, calls = sharded_capture._write_plan, []
+
+    def crash(output_dir, plan):
+        if calls:
+            raise OSError("crash")
+        calls.append(plan)
+        write_plan(output_dir, plan)
+
+    with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
+        cluster.capture()
+    cluster.joining = {node: cluster.nodes.pop(node) for node in ("n1", "n2", "n3")}
+    cluster.train[0]["input_ids"] += 1
+    files = cluster.files()
+    with pytest.raises(ValueError, match="have different input in this run"):
+        cluster.capture()
+    assert cluster.files() == files
+
+
+def test_a_new_driver_shard_is_named_in_every_plan_after_a_crash(cluster):
+    cluster.capture()
+    cluster.nodes["n0"], cluster.driver = "10.0.0.0", "n0"
+    cluster.engines.append("n0")
+    cluster.train.append(_sample("t6"))
+    write_plan, calls = sharded_capture._write_plan, []
+
+    def crash(output_dir, plan):
+        if len(calls) == 1:
+            raise OSError("crash")
+        calls.append(plan)
+        write_plan(output_dir, plan)
+
+    with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
+        cluster.capture()
+    assert cluster.capture() == {"train": 7, "eval": 2}
+    assert [path.parent.parent.name for path in cluster.root.rglob("shards.json")] == ["n0"]
+    del cluster.nodes["n0"]
+    cluster.driver, cluster.engines = "n2", ["n2"]
+    with pytest.raises(ValueError, match="without shard-03"):
+        cluster.capture()
+
+
+def test_a_node_added_before_a_crash_cannot_continue_without_the_old_shards(cluster):
+    cluster.capture()
+    cluster.nodes["n9"] = "10.0.0.9"
+    cluster.engines.append("n9")
+    cluster.train.append(_sample("t6"))
+    open_shard = sharded_capture._open_shard
+
+    def crash(*args):
+        if os.environ["HOME"].endswith("n9"):
+            raise OSError("crash")
+        return open_shard(*args)
+
+    with patch.object(sharded_capture, "_open_shard", crash):
+        with pytest.raises(OSError, match="crash"):
+            cluster.capture()
+    cluster.nodes, cluster.driver, cluster.engines = {"n9": "10.0.0.9"}, "n9", ["n9"]
+    with pytest.raises(ValueError, match="cannot resume without shard-00"):
+        cluster.capture()
+    assert cluster.inferred == []
+
+
+def test_a_published_shard_that_lost_a_sample_is_reported(cluster):
+    cluster.capture()
+    lost = cluster.train.pop(0)["data_id"]
+    node = next(node for node in cluster.nodes if lost in cluster.ids(node))
+    manifest = cluster.capture_dir(node) / "manifest.jsonl"
+    rows = manifest.read_text().splitlines(keepends=True)
+
+    def warnings():
+        with patch.object(sharded_capture.logger, "warning") as warning:
+            cluster.capture()
+        messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+        return [message for message in messages if "after the capture was published" in message]
+
+    assert warnings() == []
+    manifest.write_text("".join(row for row in rows if f'"{lost}"' not in row))
+    (message,) = warnings()
+    assert f"on node {cluster.nodes[node]} changed" in message
+
+
+def test_a_relative_output_path_is_refused(cluster):
+    with pytest.raises(ValueError, match="needs an absolute output path"):
+        cluster.capture(output="capture")
+
+
+@STORAGES
+def test_samples_without_their_dataset_description_are_refused(cluster, storage):
+    cluster.capture(storage=storage)
+    (cluster.capture_dir("n3") / "dataset.json").unlink()
+    files = cluster.files()
+    with pytest.raises(ValueError, match="10.0.0.3 holds samples but no dataset.json"):
+        cluster.capture(storage=storage)
+    assert cluster.files() == files
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ({"offline_checksum": True}, "checksum requires"),
+        ({"aux_hidden_states_layers": [1, 2]}, "the draft model takes 3"),
+    ],
+)
+def test_an_invalid_overwrite_deletes_nothing(cluster, args, message):
+    cluster.capture()
+    files = cluster.files()
+    with pytest.raises(ValueError, match=message):
+        cluster.capture(args=args, overwrite=True)
+    assert cluster.files() == files
+
+
+def _add_storage(cluster, count=2):
+    """Nodes that run no engine; the last ones added have the label pool=storage."""
+    names = [f"s{i}" for i in range(count)]
+    cluster.nodes.update({name: f"10.0.1.{i}" for i, name in enumerate(names)})
+    cluster.labels.update({name: {"pool": "storage", "name": name} for name in names})
+    return names
+
+
+IPS, LABELS = (
+    {"offline_storage_node_ips": ["10.0.1.1", "10.0.1.0"]},
+    {"offline_storage_node_selectors": [{"pool": "storage"}]},
+)
+
+
+@STORAGES
+@pytest.mark.parametrize("listed", [IPS, LABELS])
+def test_listed_nodes_store_everything_wherever_the_engines_run(cluster, storage, listed):
+    names = _add_storage(cluster)
+    assert cluster.capture(storage=storage, args=listed) == {"train": 6, "eval": 2}
+    assert cluster.holders() == set(names)
+    assert cluster.ids("s0") | cluster.ids("s1") == ALL_IDS
+    index = open_training_dataset(cluster.capture_dir("n2"))  # The driver has no shard.
+    assert [row["data_id"] for row in index.rows("train")] == [f"t{i}" for i in range(6)]
+
+
+def test_many_listed_nodes_share_the_samples_of_a_few_engines_evenly(cluster):
+    names = _add_storage(cluster, 12)
+    cluster.engines = ["n1", "n2", "n3", "n1"]
+    cluster.train, cluster.eval = [_sample(f"t{i}", 10) for i in range(48)], []
+    cluster.capture(args=LABELS)
+    assert [len(cluster.ids(name)) for name in names] == [4] * 12
+
+
+@STORAGES
+def test_a_storage_node_without_samples_does_not_affect_training(cluster, storage):
+    names = _add_storage(cluster, 3)
+    cluster.train, cluster.eval = [_sample("short", 4), _sample("long", 40)], []
+    cluster.capture(storage=storage, args=LABELS)
+    index = open_training_dataset(cluster.capture_dir("n2"))
+    assert (len(index.shards), len(index.shards_with_samples())) == (3, 2)
+    sizes = [OfflineDataset(cluster.capture_dir(name)).max_sample_size() for name in names]
+    assert index.max_sample_size() == max(sizes) > 0 == min(sizes)
+
+
+def test_a_listed_node_that_runs_the_engine_gets_no_more_than_the_others(cluster):
+    cluster.engines = ["n1"]
+    cluster.train, cluster.eval = [_sample(f"t{i}", 10) for i in range(8)], []
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.0.1", "10.0.0.3"]})
+    assert cluster.holders() == {"n1", "n3"}
+    assert [len(cluster.ids(node)) for node in ("n1", "n3")] == [4, 4]
+
+
+def test_an_unlisted_node_that_sees_the_shard_is_reported(cluster):
+    cluster.disks = {"n1": "n3"}
+    with pytest.raises(ValueError, match="Several nodes see the same files"):
+        cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    assert cluster.files() == {}
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_node_that_the_capture_does_not_need_can_be_unusable(cluster, overwrite):
+    names = _add_storage(cluster)
+    cluster.capture()
+    cluster.unusable = set(names)
+    cluster.train.append(_sample("t6"))
+    assert cluster.capture(overwrite=overwrite) == {"train": 7, "eval": 2}
+    assert not cluster.holders() & set(names)
+    with pytest.raises(RuntimeError, match="10.0.1.0 cannot take part in the capture"):
+        cluster.capture(args=LABELS, overwrite=True)
+    assert len(load_shard_index(cluster.capture_dir("n2")).entries) == 9
+
+
+@STORAGES
+def test_a_resume_with_another_list_keeps_the_old_shards(cluster, storage):
+    _add_storage(cluster, 3)
+    lists = [{"offline_storage_node_ips": [f"10.0.1.{i}"]} for i in range(3)]
+    cluster.stop_after = 5
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture(storage=storage, args=lists[0])
+    old, cluster.stop_after = cluster.ids("s0"), None
+    assert cluster.capture(storage=storage, args=lists[1]) == {"train": 6, "eval": 2}
+    assert (cluster.ids("s0"), cluster.ids("s1")) == (old, ALL_IDS - old)
+    # Without anything to capture, a newly listed node gets no shard.
+    assert cluster.capture(storage=storage, args=lists[2]) == {"train": 6, "eval": 2}
+    assert cluster.holders() == {"s0", "s1"}
+    assert len(load_shard_index(cluster.capture_dir("n2")).shards) == 2
+    del cluster.nodes["s0"]
+    with pytest.raises(ValueError, match=r"cannot resume without shard-00-\w+ on node 10\.0\.1\.0"):
+        cluster.capture(storage=storage, args=lists[1])
+
+
+@STORAGES
+def test_an_overwrite_with_another_list_deletes_the_old_shards(cluster, storage):
+    _add_storage(cluster)
+    cluster.capture(storage=storage)
+    cluster.capture(storage=storage, args=LABELS, overwrite=True)
+    assert cluster.holders() == {"s0", "s1"}
+    for node in ("n1", "n3"):
+        # The empty journal carries the writer lock.
+        left = [path.name for path in cluster.files() if path.is_relative_to(cluster.disk(node))]
+        assert left in ([], ["journal.log"])
+    assert cluster.capture(storage=storage, args=LABELS) == {"train": 6, "eval": 2}
+    assert cluster.inferred == []
+
+
+def test_an_overwrite_is_refused_if_old_nodes_share_a_directory(cluster):
+    _add_storage(cluster)
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    cluster.disks["n1"] = "n3"
+    files = cluster.files()
+    with pytest.raises(ValueError, match="Several nodes see the same files"):
+        cluster.capture(args=LABELS, overwrite=True)
+    assert cluster.files() == files
+
+
+def test_a_shard_that_was_away_after_a_crash_keeps_its_own_id(cluster):
+    _add_storage(cluster)
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    cluster.train.append(_sample("t6"))
+    open_shard = sharded_capture._open_shard
+
+    def crash(*args):
+        if os.environ["HOME"].endswith("s0"):
+            raise OSError("crash")
+        return open_shard(*args)
+
+    with patch.object(sharded_capture, "_open_shard", crash), pytest.raises(OSError):
+        cluster.capture(args={"offline_storage_node_ips": ["10.0.1.0"]})
+    away = cluster.nodes.pop("s0")
+    other = {"offline_storage_node_ips": ["10.0.1.1"]}
+    assert cluster.capture(args=other) == {"train": 7, "eval": 2}
+    assert cluster.ids("s1") == {"t6"}
+
+    cluster.nodes["s0"] = away
+    assert cluster.capture(args=other) == {"train": 7, "eval": 2}
+    index = load_shard_index(cluster.capture_dir("n2"))
+    assert len({shard["shard_id"] for shard in index.shards}) == 3
+    del cluster.nodes["s1"]  # The empty shard on s0 must not pass for this one.
+    with pytest.raises(ValueError, match=r"cannot resume without shard-01-\w+ on node 10\.0\.1\.1"):
+        cluster.capture()
+
+
+def test_the_command_expands_the_home_directory_once(monkeypatch):
+    monkeypatch.setenv("HOME", "/home-of-the-driver")
+    cli = Namespace(output="~/capture", overwrite=False, allow_changed_input=False)
+    with (
+        patch.object(generate, "_parse_args", return_value=(cli, Namespace())),
+        patch.object(generate, "materialize") as materialize,
+    ):
+        generate.main()
+    assert materialize.call_args.args[1] == "/home-of-the-driver/capture"
+
+
+def test_an_overwrite_names_the_old_shards_it_cannot_reach(cluster):
+    cluster.capture()
+    del cluster.nodes["n3"]
+    cluster.engines = ["n1"]
+    with patch.object(sharded_capture.logger, "warning") as warning:
+        cluster.capture(overwrite=True)
+    messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert any(
+        re.search(r"Cannot delete shard-02-\w+ on node 10\.0\.0\.3", text) for text in messages
+    )
+
+
+def test_another_driver_without_a_shard_takes_over_the_index(cluster):
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    cluster.driver = "n1"
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert load_shard_index(cluster.capture_dir("n1")) is not None
+    assert not list(cluster.capture_dir("n2").glob("shard*"))
+
+
+def test_a_driver_without_a_shard_gets_the_vocab_mapping(cluster):
+    cluster.draft_vocab_size = 5
+    mapping = (torch.zeros(5), torch.zeros(10))
+    controller = _local_class(training_controller.AsyncTrainingController)
+    with patch.object(controller, "compute_vocab_mapping", return_value=mapping):
+        cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    assert (cluster.disk("n2") / "capture" / "vocab_mapping.pt").exists()
+
+
+def test_training_refuses_the_index_from_before_the_capture_grew(cluster):
+    _add_storage(cluster)
+
+    def locate(driver):
+        nodes = [
+            {"NodeID": node, "NodeManagerAddress": address, "Alive": True}
+            for node, address in cluster.nodes.items()
+        ]
+        with (
+            cluster.on(driver),
+            patch.object(factory.ray, "nodes", return_value=nodes),
+            patch.object(factory, "try_on_nodes", cluster._try_on_nodes),
+        ):
+            return factory._locate_shards(OUTPUT, load_shard_index(OUTPUT))
+
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    assert locate("n2") == ["n3"]
+    # The driver, which holds only the index, is away while another one adds a sample.
+    away, cluster.driver = cluster.nodes.pop("n2"), "n1"
+    cluster.engines.remove("n2")
+    cluster.train.append(_sample("t6"))
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.1.0"]})
+    assert locate("n1") == ["n3", "s0"]
+
+    cluster.nodes["n2"] = away
+    del cluster.nodes["s0"]
+    with pytest.raises(ValueError, match=r"out of date.*shard-01-\w+ on node 10\.0\.1\.0"):
+        locate("n2")
+
+
+def test_training_refuses_an_unfinished_capture_on_a_driver_without_a_shard(cluster):
+    cluster.stop_after = 5
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
+    with pytest.raises(ValueError, match="not finished"):
+        open_training_dataset(cluster.capture_dir("n2"))
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ({"offline_storage_node_ips": ["10.0.0.3", "10.9.9.9"]}, "matches storage node 10.9.9.9"),
+        ({"offline_storage_node_ips": ["10.0.0.3", "10.0.0.3"]}, "listed more than once"),
+        ({"offline_storage_node_ips": ["10.0.1.9"]}, "matches storage node 10.0.1.9"),
+        ({"offline_storage_node_ips": ["10.0.1.0"]}, "Several alive Ray nodes"),
+        ({"offline_storage_node_selectors": [{"pool": "none"}]}, "No alive Ray node matches"),
+        (
+            {"offline_storage_node_selectors": [{"pool": "storage"}, {"name": "s1"}]},
+            "10.0.1.1 matches two storage node selectors",
+        ),
+        ({**IPS, **LABELS}, "not both"),
+        ({**IPS, "offline_shard_across_nodes": False}, "require inference.offline.shard_across"),
+    ],
+)
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_wrong_list_is_refused_before_anything_changes(cluster, args, message, overwrite):
+    _add_storage(cluster)
+    cluster.nodes.update(twin="10.0.1.0", dead="10.0.1.9")
+    cluster.dead = {"dead"}
+    cluster.capture()
+    cluster.train.append(_sample("t6"))
+    files = cluster.files()
+    with pytest.raises(ValueError, match=message):
+        cluster.capture(args=args, overwrite=overwrite)
+    assert cluster.files() == files
+
+
+@pytest.mark.parametrize("names", [["n3"], ["n3", "s0"]])
+def test_an_overwrite_with_a_full_storage_node_deletes_nothing(cluster, names):
+    _add_storage(cluster)
+    cluster.capture(storage="segment")
+    cluster.disk("s0").mkdir()
+    cluster.full, files = set(names), cluster.files()
+    addresses = [cluster.nodes[name] for name in names]
+    with pytest.raises(DiskFullError) as error:
+        cluster.capture(
+            storage="segment",
+            args={"offline_storage_node_ips": ["10.0.0.1", *addresses]},
+            overwrite=True,
+        )
+    assert cluster.files() == files
+    assert all(f"Node {address}: " in str(error.value) for address in addresses)
+    assert "Node 10.0.0.1: " not in str(error.value)
+    # The space of the old files counts too, as on one node.
+    assert "Node 10.0.0.3: Not overwriting" in str(error.value)
+
+
+def test_a_node_whose_disk_fills_up_can_be_replaced(cluster):
+    _add_storage(cluster)
+    cluster.engines = ["n1"]
+    listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+
+    def fill():
+        cluster.full = {"s0"}
+
+    cluster.during_engine_start = fill  # After the check at the start.
+    with pytest.raises(DiskFullError) as error:
+        cluster.capture(storage="segment", args=listed)
+    saved = cluster.ids("n3")
+    assert 0 < len(saved) < 8 and cluster.ids("s0") == set()
+    assert f"{len(saved)} of 8 samples are saved" in str(error.value)
+    assert "Node 10.0.1.0: There are 5.0 GiB free" in str(error.value)
+    assert cluster.cleanup.called
+
+    # The same nodes are refused before inference, and the full one need not be used again.
+    with pytest.raises(DiskFullError, match="Node 10.0.1.0: "):
+        cluster.capture(storage="segment", args=listed)
+    assert cluster.inferred == []
+    listed = {"offline_storage_node_ips": ["10.0.1.1"]}
+    assert cluster.capture(storage="segment", args=listed) == {"train": 6, "eval": 2}
+    assert cluster.ids("s1") == ALL_IDS - saved
+
+
+def test_the_disk_limit_applies_to_each_node(cluster):
+    limit = {"offline_disk_limit_gb": 1.5}  # Room for one segment file of 1 GiB per node.
+    assert cluster.capture(storage="segment", args=limit) == {"train": 6, "eval": 2}
+    assert len(cluster.holders()) == 3
+    with pytest.raises(DiskFullError, match="0 of 8 samples are saved.*disk_limit_gb allows 0.5"):
+        cluster.capture(
+            storage="segment", args={"offline_disk_limit_gb": 0.5}, output="~/other/capture"
+        )
+
+
+def test_a_complete_capture_needs_no_disk_space(cluster):
+    cluster.capture(storage="segment")
+    cluster.full = set(cluster.nodes)
+    assert cluster.capture(storage="segment") == {"train": 6, "eval": 2}
