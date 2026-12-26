@@ -440,6 +440,18 @@ def test_target_depth_is_unknown_when_the_config_class_fails(tmp_path, error):
         assert get_target_num_hidden_layers(Namespace(target_model_path=str(tmp_path))) is None
 
 
+def test_trtllm_does_not_take_repeated_layers(tmp_path):
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 1, 2],
+        inference_engine_type="trtllm",
+    )
+    with pytest.raises(ValueError, match="repeated layers"):
+        capture_settings(args)
+    args.inference_engine_type = "hf"
+    capture_settings(args)
+
+
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "gpt2").mkdir()

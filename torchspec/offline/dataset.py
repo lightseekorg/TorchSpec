@@ -439,6 +439,11 @@ def capture_settings(args) -> dict[str, Any]:
             layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
         if depth and engine in _LAYER_LIMIT_OFFSETS:
             layer_limit = depth + _LAYER_LIMIT_OFFSETS[engine]
+    if engine == "trtllm" and len(set(layers)) != len(layers):
+        raise ValueError(
+            f"inference.aux_hidden_states_layers has repeated layers ({list(layers)}), which "
+            "TensorRT-LLM saves only once"
+        )
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):
         options = OmegaConf.to_container(options, resolve=True)
