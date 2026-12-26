@@ -17,7 +17,12 @@ from omegaconf import OmegaConf
 from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.offline import segment_store
 from torchspec.offline.dataset import OfflineDataset
-from torchspec.offline.segment_format import SegmentFormatError, encode_frame, scan_journal
+from torchspec.offline.segment_format import (
+    FRAME_HEADER,
+    SegmentFormatError,
+    encode_frame,
+    scan_journal,
+)
 
 
 def _tensors(index, seq_len=5):
@@ -597,6 +602,37 @@ def test_commit_fails_when_the_journal_was_replaced(tmp_path):
 
     with pytest.raises(RuntimeError, match="Another process changed"):
         writer.close()
+
+
+@pytest.mark.parametrize("magic", ["TSJB", "TSJC"])
+@pytest.mark.parametrize("size", ["full", "partial"])
+def test_a_sample_name_before_a_lost_page_is_not_another_frame(magic, size):
+    """The zeros of the lost page follow the name, as they would follow a frame's magic."""
+    first = encode_frame(0, [{"data_id": "a"}])
+    prefix = first + encode_frame(1, [{"data_id": ""}])[: FRAME_HEADER.size]
+    padding = 4092 - len(prefix) - len('{"entries":[{"data_id":"')
+    data = bytearray(first + encode_frame(1, [{"data_id": "x" * padding + magic + "y" * 9000}]))
+    assert data[4092:4096] == magic.encode()
+    data[4096:] = bytes(len(data) - 4096)
+    if size == "partial":
+        del data[9000:]
+
+    assert scan_journal(bytes(data))[1] == len(first)
+
+
+def test_without_file_locks_a_stale_writer_cannot_add_to_the_replacement(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        segment_store.fcntl, "flock", MagicMock(side_effect=OSError(errno.ENOLCK, "no locks"))
+    )
+    stale = _create(tmp_path)
+    OfflineDataset(
+        tmp_path, create=True, overwrite=True, storage="segment", last_hidden_states_prenorm=True
+    ).close()
+
+    _append(stale, 0)
+    with pytest.raises(RuntimeError, match="Another process changed"):
+        stale.close()
+    _assert_samples(tmp_path, [])
 
 
 def test_a_damaged_length_that_covers_a_lost_commit_is_damage():

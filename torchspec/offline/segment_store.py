@@ -168,6 +168,7 @@ class SegmentStore:
         self._check_segments()
 
         self._journal_fd: int | None = None  # open only while writing
+        self._segments_dir_fd: int | None = None
         self._segment_fd: int | None = None
         self._segment_name = ""
         self._segment_end = 0
@@ -204,6 +205,7 @@ class SegmentStore:
             os.ftruncate(fd, self._journal_end)
             os.fsync(fd)
             _sync_dir(self.root)
+            self._segments_dir_fd = os.open(self.segments_dir, os.O_RDONLY)
         except BaseException:
             os.close(fd)
             raise
@@ -304,7 +306,8 @@ class SegmentStore:
         if (
             os.fstat(self._journal_fd).st_size != self._journal_end
             or not _is_current_file(self._journal_fd, self.journal_path)
-            or not _is_current_file(self._segment_fd, self.segments_dir / self._segment_name)
+            # An overwrite keeps the journal but replaces this directory.
+            or not _is_current_file(self._segments_dir_fd, self.segments_dir)
         ):
             raise RuntimeError(f"Another process changed {self.root} during this capture")
 
@@ -340,7 +343,7 @@ class SegmentStore:
             if not self._failed:
                 self.commit()
         finally:
-            for fd in (self._segment_fd, self._journal_fd):
+            for fd in (self._segment_fd, self._segments_dir_fd, self._journal_fd):
                 if fd is not None:
                     os.close(fd)
-            self._segment_fd = self._journal_fd = None
+            self._segment_fd = self._segments_dir_fd = self._journal_fd = None
