@@ -1,6 +1,9 @@
 name: Publish Nightly Docker Image
 
 on:
+  schedule:
+    # Finishes before the 09:00 UTC run of gpu-nightly.yml.
+    - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
       tag:
@@ -20,8 +23,49 @@ env:
   VLLM_BASE_TAG: v0.35.0
 
 jobs:
-  build:
+  changes:
+    name: Check changes since the published image
     if: github.repository == 'lightseekorg/TorchSpec'
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.detect.outputs.should_build }}
+    steps:
+      - name: Checkout main history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare with the published image
+        id: detect
+        env:
+          PUBLISHED_IMAGE: ${{ env.IMAGE }}:nightly-vllm-pp
+        run: |
+          set -euo pipefail
+          should_build=true
+          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
+            reason="Manual dispatch always builds."
+          else
+            # Compare with the image, not the last 24 hours, so a failed night is retried.
+            published="$(docker buildx imagetools inspect "${PUBLISHED_IMAGE}" --format '{{json .Image}}' \
+              | jq -r '.["linux/arm64"].config.Labels["org.opencontainers.image.revision"] // empty')" \
+              || published=""
+            if [[ -z "${published}" ]] || ! git cat-file -e "${published}^{commit}" 2>/dev/null; then
+              reason="Could not read the published commit, so building."
+            elif git diff --quiet "${published}" "${GITHUB_SHA}" -- \
+              . ':(exclude)docs' ':(exclude)tests' ':(exclude).github' ':(exclude)skills'; then
+              should_build=false
+              reason="No relevant change since ${published}; build skipped."
+            else
+              reason="Relevant changes since ${published}."
+            fi
+          fi
+          echo "should_build=${should_build}" >> "${GITHUB_OUTPUT}"
+          echo "${reason}" | tee -a "${GITHUB_STEP_SUMMARY}"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.should_build == 'true'
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
