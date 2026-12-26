@@ -76,18 +76,28 @@ class DiskBudget:
 
     def check_overwrite(self, root: Path, new_bytes: int) -> None:
         """Like :meth:`check`, for the state after everything in ``root`` is deleted."""
+        # A larger file holds one sample, and the new samples may be as large as the old ones.
+        old_files = [path.lstat().st_size for path in root.glob("*/*")]
+        new_bytes = max([new_bytes, *old_files])
+        free = free_disk_bytes(root)
         try:
-            self._check(free_disk_bytes(root) + _reclaimable_bytes(root), 0, new_bytes)
+            if not free:
+                # Space reserved for root also reads as 0, and deleted files would refill it first.
+                raise DiskFullError(
+                    "The disk has no free space, so there is no telling how much deleting the "
+                    "dataset would free. Free some space first."
+                )
+            self._check(free + _reclaimable_bytes(root), 0, new_bytes)
         except DiskFullError as exc:
             raise DiskFullError(
-                f"Not overwriting {root}, because a new capture would not fit. With its files "
-                f"deleted: {exc}"
+                f"Not overwriting {root}, because a new capture may not fit even without the old "
+                f"files. {exc}"
             ) from None
 
     def _check(self, free: int, used: int, new_bytes: int) -> None:
         if free < new_bytes + self.reserve_gb * GIB:
             raise DiskFullError(
-                f"The disk has {free / GIB:.1f} GiB free. The next file needs up to "
+                f"There are {free / GIB:.1f} GiB free. The next file needs up to "
                 f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_reserve_gb keeps "
                 f"{self.reserve_gb:g} GiB free."
             )

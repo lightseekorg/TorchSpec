@@ -148,7 +148,7 @@ def test_a_record_larger_than_a_segment_needs_room_for_all_of_it(tmp_path):
 def test_an_overwrite_that_can_not_fit_keeps_the_old_dataset(tmp_path, monkeypatch, budget):
     assert _capture(_open(tmp_path)) is None
     files = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 0)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 1)
     with pytest.raises(DiskFullError, match="Not overwriting"):
         _open(tmp_path, budget, overwrite=True)
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
@@ -156,7 +156,7 @@ def test_an_overwrite_that_can_not_fit_keeps_the_old_dataset(tmp_path, monkeypat
 
 def test_an_overwrite_may_use_the_space_of_the_old_dataset(tmp_path, monkeypatch):
     assert _capture(_open(tmp_path)) is None
-    disk = _Disk(tmp_path, size=_used(tmp_path))
+    disk = _Disk(tmp_path, size=_used(tmp_path) + 1)
     monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
     budget = DiskBudget(limit_gb=2 * SEGMENT / GIB)
 
@@ -166,7 +166,7 @@ def test_an_overwrite_may_use_the_space_of_the_old_dataset(tmp_path, monkeypatch
         os.link(path, tmp_path.parent / f"{tmp_path.name}-backup-{index}")
     (tmp_path / "samples").mkdir()
     with (tmp_path / "samples" / "sparse").open("wb") as stream:
-        stream.truncate(GIB)
+        stream.truncate(SEGMENT)
     with pytest.raises(DiskFullError, match="Not overwriting"):
         _open(tmp_path, budget, overwrite=True)
     assert _saved(tmp_path) == COUNT
@@ -184,10 +184,31 @@ def test_an_overwrite_does_not_count_the_files_of_a_linked_directory(tmp_path, m
     assert _capture(_open(root)) is None
     (root / "segments").rename(other)
     (root / "segments").symlink_to(other)
-    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 0)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 1)
     with pytest.raises(DiskFullError, match="Not overwriting"):
         _open(root, DiskBudget(), overwrite=True)
     assert _saved(root) == COUNT
+
+
+def test_an_overwrite_needs_room_for_samples_as_large_as_the_old_ones(tmp_path):
+    dataset = _open(tmp_path)
+    _append(dataset, 0, seq_len=2000)
+    dataset.close()
+    size = _used(tmp_path)
+    assert size > 2 * SEGMENT
+    with pytest.raises(DiskFullError, match="Not overwriting"):
+        _open(tmp_path, DiskBudget(limit_gb=2 * SEGMENT / GIB), overwrite=True)
+    assert OfflineDataset(tmp_path).count("train") == 1
+    _open(tmp_path, DiskBudget(limit_gb=size / GIB), overwrite=True).close()
+    assert OfflineDataset(tmp_path).count("train") == 0
+
+
+def test_an_overwrite_on_a_disk_without_free_space_is_refused(tmp_path, monkeypatch):
+    assert _capture(_open(tmp_path)) is None
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 0)
+    with pytest.raises(DiskFullError, match="Not overwriting.*Free some space first"):
+        _open(tmp_path, DiskBudget(), overwrite=True)
+    assert _saved(tmp_path) == COUNT
 
 
 @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
