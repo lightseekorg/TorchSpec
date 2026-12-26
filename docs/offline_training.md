@@ -262,7 +262,7 @@ on the local disk of one node, at the same path on every node:
 |---|---|---|
 | `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
 | `shard.json` | Every node with a shard | The shard's name and digest |
-| `shard_plan.json` | Every node with a shard | The names and nodes of all shards |
+| `shard_plan.json` | Every node with a shard, and the node that ran the capture | The names and nodes of all shards |
 | `shards.json` | The node that starts training | All shards, and all samples in dataset order |
 | `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
 
