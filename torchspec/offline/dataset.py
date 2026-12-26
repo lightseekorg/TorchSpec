@@ -503,6 +503,21 @@ def check_draft_layers(capture: dict[str, Any], draft, *, source: str = "This ca
         )
 
 
+def _can_save_same_layers(recorded: dict, configured: list[int], takes: int) -> bool:
+    """Whether both lists give the same ``takes`` saved layers at some target depth."""
+
+    def saved(layers, limit):
+        engine = {**recorded["engine"], "layer_limit": limit}
+        return _saved_layers({"aux_hidden_states_layers": layers, "engine": engine})
+
+    layers = recorded["aux_hidden_states_layers"]
+    return any(
+        len(saved(layers, limit)) == takes and saved(layers, limit) == saved(configured, limit)
+        for limit in {int(layer) + 1 for layer in layers}
+        if limit > 0
+    )
+
+
 def check_training_capture(
     dataset: OfflineDataset, args, *, local_files_only: bool = False
 ) -> list[str]:
@@ -516,6 +531,7 @@ def check_training_capture(
         return []
     engine = dict(recorded.get("engine") or {})
     depth_unknown = False
+    warnings = []
     if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
         # The capture could not read the target config, or is older than this field.
         depth = get_target_num_hidden_layers(args, local_files_only=local_files_only)
@@ -532,15 +548,18 @@ def check_training_capture(
         # EAGLE3 trains on what the engine saved for the list. DFlash-family drafts need every
         # layer that target_layer_ids names.
         expected = _saved_layers({**recorded, "aux_hidden_states_layers": configured})
-        takes = eagle3_num_aux_layers(draft)
-        same_start = len(captured) >= takes and captured[:takes] == expected[:takes]
-        if depth_unknown and local_files_only and captured != expected and same_start:
-            # The rest may be layers that were not saved, which only the depth can tell.
-            return [
+        if (
+            depth_unknown
+            and local_files_only
+            and captured != expected
+            and _can_save_same_layers(recorded, configured, eagle3_num_aux_layers(draft))
+        ):
+            warnings.append(
                 f"Offline dataset {dataset.root} names layers {captured}, and training expects "
                 f"{configured}. They can be the same saved layers, but the config of target model "
                 f"{str(args.target_model_path)!r} is not cached, so this is checked at launch."
-            ]
+            )
+            expected = captured
     if configured and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
@@ -548,9 +567,9 @@ def check_training_capture(
         )
     if recorded["target_model_path"] != str(args.target_model_path):
         # The same model often has another path on the training machine.
-        return [
+        warnings.append(
             f"Offline dataset {dataset.root} was captured with target model "
             f"{recorded['target_model_path']!r}, and training uses "
             f"{str(args.target_model_path)!r}. Make sure they are the same model."
-        ]
-    return []
+        )
+    return warnings

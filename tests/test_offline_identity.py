@@ -416,11 +416,18 @@ def test_validation_leaves_layers_it_cannot_compare_to_the_launch(tmp_path):
 
     (warning,) = check_training_capture(dataset, training, local_files_only=True)
     assert "checked at launch" in warning
-    for other in ([1, 17, 31], [1, 17], [2, 17, 32, 35]):  # Not the same layers at any depth.
+    training.aux_hidden_states_layers = [35, 1, 17, 32]
+    assert len(check_training_capture(dataset, training, local_files_only=True)) == 1
+    # Not the same layers at any depth.
+    for other in ([1, 17, 31], [1, 17], [2, 17, 32, 35], [1, 17, 32, 31], [1, 17, 32, -1]):
         training.aux_hidden_states_layers = other
         with pytest.raises(ValueError, match="training expects layers"):
             check_training_capture(dataset, training, local_files_only=True)
     training.aux_hidden_states_layers = [1, 17, 32, 35]
+    training.target_model_path = str(tmp_path / "other")
+    warnings = check_training_capture(dataset, training, local_files_only=True)
+    assert len(warnings) == 2 and "same model" in warnings[1]
+    training.target_model_path = str(tmp_path)
     with pytest.raises(ValueError, match="training expects layers"):
         check_training_capture(dataset, training)
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
