@@ -487,22 +487,22 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     if recorded is None:
         return []
     # A config that names no layers trains on whichever ones were captured.
-    expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
-    captured = _saved_layers(recorded)
+    configured = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
+    expected, captured = configured, _saved_layers(recorded)
     draft = getattr(args, "draft_model_config_obj", None)
     if not hasattr(draft, "target_layer_ids"):
         # EAGLE3 trains on what the engine saved for the list, if the number fits. DFlash-family
         # drafts need every layer that target_layer_ids names.
-        expected = _saved_layers({**recorded, "aux_hidden_states_layers": expected})
+        expected = _saved_layers({**recorded, "aux_hidden_states_layers": configured})
         if draft is not None and len(captured) != eagle3_num_aux_layers(draft):
             raise ValueError(
                 f"Offline dataset {dataset.root} holds hidden states of {len(captured)} layers "
                 f"({captured}), but the draft model takes {eagle3_num_aux_layers(draft)}"
             )
-    if expected and captured != expected:
+    if configured and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
-            f"training expects layers {expected}"
+            f"training expects layers {configured}"
         )
     if recorded["target_model_path"] != str(args.target_model_path):
         # The same model often has another path on the training machine.

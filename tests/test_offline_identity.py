@@ -224,7 +224,7 @@ def test_training_accepts_the_layers_its_own_capture_config_names(tmp_path, engi
     else:
         with pytest.raises(ValueError, match="training expects layers"):
             check_training_capture(dataset, without_final)
-    for other in ([1, 17], [1, 17, 31, 35]):
+    for other in ([1, 17], [1, 17, 31, 35], [35]):
         with pytest.raises(ValueError, match="training expects layers"):
             check_training_capture(dataset, _args(aux_hidden_states_layers=other, **training))
 
