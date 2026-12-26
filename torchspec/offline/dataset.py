@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import uuid
 from pathlib import Path
@@ -133,9 +134,13 @@ class OfflineDataset:
                     if data_id in self._by_id:
                         raise ValueError(f"Duplicate data_id {data_id!r} in {manifest}")
                     path = (self.root / row["file"]).resolve()
-                    if self.root not in path.parents or not path.is_file():
+                    info = None
+                    if self.root in path.parents:
+                        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                            info = path.stat()
+                    if info is None or not stat.S_ISREG(info.st_mode):
                         raise FileNotFoundError(f"Offline sample not found: {path}")
-                    self._max_file_size = max(self._max_file_size, path.stat().st_size)
+                    self._max_file_size = max(self._max_file_size, info.st_size)
                     item = {
                         "split": split,
                         "data_id": data_id,
