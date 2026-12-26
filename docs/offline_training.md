@@ -90,8 +90,9 @@ Before it creates a file, a `segment` capture checks that the whole file fits. I
 the file would:
 
 - leave less than `inference.offline.disk_reserve_gb` free on the disk (default 10), or
-- grow the dataset's files past `inference.offline.disk_limit_gb` (default: no limit). Set
-  this on a shared disk or one with a quota, which the free space may not show.
+- grow the dataset's segment files past `inference.offline.disk_limit_gb` (default: no
+  limit). Set this on a shared disk or one with a quota, which the free space may not show.
+  The dataset's journal, a few hundred bytes per sample, is not counted.
 
 Both are in GiB. Free space is read again for every file, because other processes may write to
 the same disk. If the disk still fills up while a file is being written, the capture stops in

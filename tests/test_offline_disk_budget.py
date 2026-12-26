@@ -2,6 +2,7 @@
 
 import errno
 import os
+import stat
 from unittest.mock import patch
 
 import pytest
@@ -138,7 +139,13 @@ def test_a_record_larger_than_a_segment_needs_room_for_all_of_it(tmp_path):
 @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
 @pytest.mark.parametrize(
     ("function", "target"),
-    [("pwrite", "segments"), ("fsync", "segments"), ("pwrite", "journal"), ("fsync", "journal")],
+    [
+        ("pwrite", "segment"),
+        ("fsync", "segment"),
+        ("fsync", "directory"),
+        ("pwrite", "journal"),
+        ("fsync", "journal"),
+    ],
 )
 def test_a_disk_that_fills_during_a_write_keeps_the_commits(
     tmp_path, monkeypatch, code, function, target
@@ -151,8 +158,14 @@ def test_a_disk_that_fills_during_a_write_keeps_the_commits(
     journal = (tmp_path / "journal.log").stat().st_ino
     real = getattr(os, function)
 
+    def kind(fd):
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            return "directory"
+        return "journal" if info.st_ino == journal else "segment"
+
     def full(fd, *args):
-        if (os.fstat(fd).st_ino == journal) == (target == "journal"):
+        if kind(fd) == target:
             if function == "pwrite":
                 real(fd, bytes(args[0])[:10], args[1])  # the disk fills part way
             raise OSError(code, os.strerror(code))

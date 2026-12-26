@@ -162,7 +162,7 @@ class OfflineTrainingConfig:
     # default because it slows down both.
     checksum: bool = False
     # A capture to "segment" stops, and can resume, before it leaves less than this many GiB
-    # free on the disk, or before the files of its dataset grow past the limit.
+    # free on the disk, or before its segment files grow past the limit.
     disk_reserve_gb: float = 10.0
     disk_limit_gb: Optional[float] = None
 

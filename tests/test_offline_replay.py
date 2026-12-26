@@ -666,15 +666,21 @@ def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
         assert OfflineDataset(tmp_path).ids("train") == set(samples[:4])
         generate._safe_training_cleanup.assert_called_once()
 
-        # Without more room, a resume stops before it loads the target model.
+        # Without more room, a resume stops before it writes a file or loads the target model.
         generate.create_inference_engines.reset_mock()
+        generate._save_vocab_mapping.reset_mock()
         with pytest.raises(SystemExit, match="4 of 7 samples are saved"):
             generate.main()
         generate.create_inference_engines.assert_not_called()
+        generate._save_vocab_mapping.assert_not_called()
 
         args.offline_disk_limit_gb = None
         generate.main()
-    assert OfflineDataset(tmp_path).ids("train") == set(samples)
+        assert OfflineDataset(tmp_path).ids("train") == set(samples)
+
+        # A complete capture needs no room.
+        args.offline_disk_limit_gb = 2 * 8192 / (1 << 30)
+        generate.main()
 
 
 def test_training_rejects_a_capture_of_other_layers_before_starting_ray(tmp_path):

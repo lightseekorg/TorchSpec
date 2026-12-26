@@ -126,6 +126,11 @@ def materialize(
                 "chosen from the changed input, not from the saved samples that training uses. "
                 "Restore the input, capture to a new path, or replace the dataset with --overwrite."
             )
+        if any(ids.keys() - dataset.ids(split) for split, ids in input_digests.items()):
+            try:
+                dataset.check_disk()  # before writing anything or loading the target model
+            except DiskFullError as exc:
+                raise _disk_full_report(dataset, input_digests, exc) from exc
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         _save_vocab_mapping(controller, output_dir, draft_config)
         if dataset.storage == "segment":
@@ -136,10 +141,6 @@ def materialize(
                 counts = {split: len(ids) for split, ids in saved.items()}
                 logger.info("Offline dataset at %s is already complete: %s", output_dir, counts)
                 return counts
-            try:
-                dataset.check_disk()  # before loading the target model
-            except DiskFullError as exc:
-                raise _disk_full_report(dataset, input_digests, exc) from exc
 
         inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
         launch_mooncake_master(args)

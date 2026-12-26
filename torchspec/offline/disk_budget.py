@@ -36,13 +36,14 @@ def disk_full_errors(path: Path) -> Iterator[None]:
 
 @dataclass(frozen=True)
 class DiskBudget:
-    """How much one dataset may write, checked before each new file and for its full size.
+    """How much one dataset may write, checked before each new segment file, for its full size.
 
     Nothing is remembered between checks: another process may fill the same disk, so each one
-    reads the free space and the size of the dataset again.
+    reads the free space and the size of the dataset again. The journal is not counted: it takes
+    a few hundred bytes per sample.
     """
 
-    limit_gb: float | None = None  # size of the dataset's files; None for no limit
+    limit_gb: float | None = None  # size of the dataset's segment files; None for no limit
     reserve_gb: float = 0.0  # free space to leave on the disk
 
     def __post_init__(self) -> None:
@@ -67,7 +68,7 @@ class DiskBudget:
         used = sum(path.stat().st_size for path in directory.iterdir())
         if used + new_bytes > self.limit_gb * GIB:
             raise DiskFullError(
-                f"The dataset uses {used / GIB:.1f} GiB. The next file needs up to "
+                f"The dataset's segment files use {used / GIB:.1f} GiB. The next file needs up to "
                 f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_limit_gb allows "
                 f"{self.limit_gb:g} GiB in total."
             )
