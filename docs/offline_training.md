@@ -103,9 +103,10 @@ changed input instead of the saved samples.
 The model is compared by path only, so replacing the weights at the same path goes
 unnoticed, as does changing an image or video behind an unchanged URL. Samples that hold
 decoded videos are not checked. A different inference engine or `extra_args` only gives
-a warning, because most engine options do not change the results. The exception is an engine
-that would save other layers for the same list, which stops the resume. Captures made before
-these checks existed resume with a warning.
+a warning, because most engine options do not change the results. Changing the
+engine stops the resume if the new one would save other layers for the same list, if the list
+is not in ascending order, or if one of them is vLLM or TensorRT-LLM and the target config
+could not be read. Captures made before these checks existed resume with a warning.
 
 Training stops if the capture holds other layers than the training config expects, or
 another number of layers than an EAGLE3 draft takes. The number is also checked before a
