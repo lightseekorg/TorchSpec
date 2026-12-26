@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import argparse
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -330,12 +331,18 @@ def _validate_training_numeric_config(config: DictConfig) -> None:
             f"<=0 propagates into global_batch_size/lr_total_steps and crashes post-init "
             f"(ZeroDivisionError or bare total_steps assert)"
         )
+    if not math.isfinite(config.training.learning_rate):
+        raise ValueError(f"learning_rate must be finite (got {config.training.learning_rate})")
     if config.training.learning_rate <= 0:
         raise ValueError(
             f"learning_rate must be > 0 (got {config.training.learning_rate}); "
             f"0 yields silent flat loss (untrained checkpoint), <0 hits a late assert"
         )
-    if config.training.max_grad_norm <= 0:
+    weight_decay = config.training.weight_decay
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError(f"weight_decay must be finite and >= 0 (got {weight_decay})")
+    # NaN slips past <= 0 and corrupts finite gradients during clipping.
+    if not (config.training.max_grad_norm > 0):
         raise ValueError(
             f"max_grad_norm must be > 0 (got {config.training.max_grad_norm}); "
             f"0 zeroes all grads (silent flat loss), <0 sign-flips grads (silent gradient ascent)"
