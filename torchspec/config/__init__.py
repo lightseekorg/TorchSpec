@@ -18,20 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from torchspec.config.preflight import (
-    CheckpointPlan,
-    PreflightEntry,
-    PreflightReport,
-    resolve_and_validate_config,
-)
+# preflight is not imported here. It loads the draft models, which patch CUTLASS, and the inference
+# engines import this package.
 from torchspec.config.train_config import Config, config_to_flat_args, load_config
 
-__all__ = [
-    "CheckpointPlan",
-    "Config",
-    "PreflightEntry",
-    "PreflightReport",
-    "config_to_flat_args",
-    "load_config",
-    "resolve_and_validate_config",
-]
+__all__ = ["Config", "config_to_flat_args", "load_config"]
