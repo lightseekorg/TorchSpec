@@ -435,9 +435,14 @@ def test_resume_does_not_change_engine_without_the_target_depth(tmp_path, before
 
 
 @pytest.mark.parametrize("error", [ImportError("missing package"), RuntimeError("bad config")])
-def test_target_depth_is_unknown_when_the_config_class_fails(tmp_path, error):
+@pytest.mark.parametrize("local_files_only", [True, False])
+def test_training_check_survives_a_failing_config_class(tmp_path, error, local_files_only):
+    """Such as validation on a machine without a package that the config code needs."""
+    args = _args(target_model_path=str(tmp_path), inference_engine_type="vllm")
+    dataset = _open(tmp_path / "data", "pt", args)
     with patch("torchspec.utils.misc.AutoConfig.from_pretrained", side_effect=error):
-        assert get_target_num_hidden_layers(Namespace(target_model_path=str(tmp_path))) is None
+        (warning,) = check_training_capture(dataset, args, local_files_only=local_files_only)
+    assert str(error) in warning
 
 
 def test_trtllm_does_not_take_repeated_layers(tmp_path):

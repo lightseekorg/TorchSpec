@@ -562,7 +562,15 @@ def check_training_capture(
     warnings = []
     if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
         # The capture could not read the target config, or is older than this field.
-        depth = get_target_num_hidden_layers(args, local_files_only=local_files_only)
+        try:
+            depth = get_target_num_hidden_layers(args, local_files_only=local_files_only)
+        except Exception as error:
+            # The model's own config code can raise anything. Nothing is deleted here, while a
+            # capture stops on these errors before it overwrites a dataset.
+            depth = None
+            warnings.append(
+                f"Could not read the config of target model {str(args.target_model_path)!r}: {error}"
+            )
         if depth:
             engine["layer_limit"] = depth + _LAYER_LIMIT_OFFSETS[engine["type"]]
         depth_unknown = not depth
