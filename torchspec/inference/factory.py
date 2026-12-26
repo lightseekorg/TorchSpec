@@ -121,17 +121,18 @@ def _replay_segment_size(mooncake_config, num_engines: int, samples_per_engine: 
 
 
 def _warn_if_batch_may_not_fit(args, mooncake_config) -> None:
-    """Warn when a training batch of the longest samples exceeds the configured memory."""
+    """Warn when one training step of the longest samples exceeds the configured memory."""
+    # The first step frees no sample until all its accumulation batches are queued.
     batch = calculate_eagle3_buffer_size(
         max_seq_len=mooncake_config.max_seq_len,
-        batch_size=args.per_dp_rank_batch_size * args.dp_size,
+        batch_size=args.global_batch_size,
         hidden_dim=mooncake_config.hidden_dim,
         num_aux_layers=mooncake_config.num_aux_layers,
         safety_margin=1.0,
     )
     if batch > mooncake_config.global_segment_size:
         logger.warning(
-            "A training batch of the longest samples needs %.1f GiB in Mooncake, but "
+            "One training step of the longest samples needs %.1f GiB in Mooncake, but "
             "mooncake.global_segment_size is %.1f GiB. When Mooncake is full, samples are "
             "dropped and training can stall; raise mooncake.global_segment_size if that happens.",
             batch / 1024**3,

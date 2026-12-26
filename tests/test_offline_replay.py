@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from torchspec.config.mooncake_config import MooncakeConfig
+from torchspec.config.preflight import resolve_batch_size
 from torchspec.config.train_config import config_to_flat_args, load_config
 from torchspec.inference.factory import (
     _prepare_offline_replay_engines,
@@ -648,8 +649,7 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     args.offline_num_engines = 2
     args.inference_batch_size = 1
     args.max_concurrent_batches = 1
-    args.per_dp_rank_batch_size = 1
-    args.dp_size = 1
+    args.global_batch_size = 1
     node_id = "a" * 56
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock(), MagicMock()]
@@ -687,12 +687,18 @@ def test_replay_engines_share_memory_with_room_for_samples_that_wait(engines):
     assert 64 + waiting <= combined < 64 + waiting + engines
 
 
-@pytest.mark.parametrize(("batch_size", "warns"), [(1, False), (8, True)])
-def test_warns_when_a_training_batch_may_not_fit_in_mooncake(batch_size, warns):
+@pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])
+def test_warns_when_a_training_step_may_not_fit_in_mooncake(accumulation_steps, warns):
     config = MooncakeConfig(
         global_segment_size="1GB", max_seq_len=8192, hidden_dim=4096, num_aux_layers=3
     )  # the longest sample takes about 0.25 GiB
-    args = Namespace(per_dp_rank_batch_size=batch_size, dp_size=1)
+    args = Namespace(
+        training_num_nodes=1,
+        training_num_gpus_per_node=1,
+        micro_batch_size=1,
+        draft_accumulation_steps=accumulation_steps,
+    )
+    resolve_batch_size(args)
     with patch("torchspec.inference.factory.logger.warning") as warning:
         _warn_if_batch_may_not_fit(args, config)
     assert warning.called == warns

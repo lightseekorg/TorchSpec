@@ -49,10 +49,14 @@ Mooncake. Set `inference.offline.num_engines` to change the number.
 
 - **They run on the node that starts training,** so the dataset only has to be there.
   Trainers can be on any node.
-- **They share `mooncake.global_segment_size`.** Each worker after the first adds room for
-  the samples it has in progress, so the total is a little higher than the setting. The
-  setting must hold at least one full training batch; when Mooncake is full, samples are
-  dropped and training can stall.
+- **They share `mooncake.global_segment_size`.** Each worker after the first adds
+  `inference.inference_batch_size` × `training.max_concurrent_batches` ×
+  `mooncake.host_buffer_size` to the total, for the samples it has in progress. By default
+  `host_buffer_size` is twice the largest possible sample, so with many workers or large
+  batches this can exceed the setting itself. Each worker's staging buffers, also of
+  `host_buffer_size`, come on top. Check that the node has enough memory for all of it.
+- **`mooncake.global_segment_size` must hold the samples of one training step,** including
+  gradient accumulation. When Mooncake is full, samples are dropped and training can stall.
 - **The training order does not depend on the number of workers.** Samples reach the
   trainers in the order they were requested.
 
