@@ -15,6 +15,7 @@ import torch
 
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
 from torchspec.utils.logging import logger
+from torchspec.utils.misc import get_default_eagle3_aux_layer_ids
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -342,10 +343,12 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
 def capture_settings(args) -> dict[str, Any]:
     """The settings that change what the target model saves for a given input."""
     layers = getattr(args, "aux_hidden_states_layers", None)
+    if layers is None:
+        # The engines capture these when the config names none.
+        layers = get_default_eagle3_aux_layer_ids(args.target_model_path)
     return {
         "target_model_path": str(args.target_model_path),
-        # None means the engine's default layers.
-        "aux_hidden_states_layers": [int(layer) for layer in layers] if layers else None,
+        "aux_hidden_states_layers": [int(layer) for layer in layers],
         "store_last_hidden_states": bool(getattr(args, "store_last_hidden_states", True)),
     }
 
@@ -372,18 +375,19 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     recorded = dataset.metadata.get("capture")
     if recorded is None:
         return []
-    current = capture_settings(args)
-    captured, expected = (s["aux_hidden_states_layers"] for s in (recorded, current))
-    if captured and expected and captured != expected:
+    captured = recorded["aux_hidden_states_layers"]
+    # A config that names no layers trains on whichever ones were captured.
+    expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
+    if expected and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
             f"training expects layers {expected}"
         )
-    if recorded["target_model_path"] != current["target_model_path"]:
+    if recorded["target_model_path"] != str(args.target_model_path):
         # The same model often has another path on the training machine.
         return [
             f"Offline dataset {dataset.root} was captured with target model "
             f"{recorded['target_model_path']!r}, and training uses "
-            f"{current['target_model_path']!r}. Make sure they are the same model."
+            f"{str(args.target_model_path)!r}. Make sure they are the same model."
         ]
     return []

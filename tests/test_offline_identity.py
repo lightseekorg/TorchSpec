@@ -105,12 +105,28 @@ def test_training_checks_layers_and_warns_about_another_model_path(tmp_path):
     dataset = _open(tmp_path, "pt")
 
     assert check_training_capture(dataset, _args()) == []
-    # The config may leave the layers to the engine's defaults.
+    # A config that names no layers accepts whichever ones were captured.
     assert check_training_capture(dataset, _args(aux_hidden_states_layers=None)) == []
     (warning,) = check_training_capture(dataset, _args(target_model_path="/models/model"))
     assert "'org/model'" in warning and "'/models/model'" in warning
     with pytest.raises(ValueError, match=r"layers \[1, 2, 3\], but"):
         check_training_capture(dataset, _args(aux_hidden_states_layers=[1, 2]))
+
+
+def test_a_capture_with_default_layers_records_the_layers_it_captured(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "llama", "num_hidden_layers": 32}))
+    capture = _args(target_model_path=str(model), aux_hidden_states_layers=None)
+    dataset = _open(tmp_path / "data", "pt", capture)
+
+    training = {"target_model_path": str(model)}
+    assert (
+        check_training_capture(dataset, _args(**training, aux_hidden_states_layers=[1, 15, 28]))
+        == []
+    )
+    with pytest.raises(ValueError, match=r"layers \[1, 15, 28\], but training expects"):
+        check_training_capture(dataset, _args(**training, aux_hidden_states_layers=[2, 15, 28]))
 
 
 def test_capture_settings_accept_config_lists():
