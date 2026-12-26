@@ -513,8 +513,7 @@ def _can_save_same_layers(recorded: dict, configured: list[int], takes: int) -> 
     layers = recorded["aux_hidden_states_layers"]
     return any(
         len(saved(layers, limit)) == takes and saved(layers, limit) == saved(configured, limit)
-        for limit in {int(layer) + 1 for layer in layers}
-        if limit > 0
+        for limit in {max(int(layer) + 1, 0) for layer in layers}
     )
 
 
