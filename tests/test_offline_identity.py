@@ -161,6 +161,17 @@ def test_input_digest_covers_everything_the_model_and_loss_see():
     assert len({digest, *changed}) == len(changes) + 2
 
 
+def test_input_digest_covers_which_turns_a_later_built_mask_supervises():
+    def digest(mask, **metadata):
+        sample = {"input_ids": None, "formatted_prompt": "text", "packed_loss_mask": mask}
+        return input_digest({**sample, "metadata": metadata})
+
+    assert digest(None, has_thinking=True) != digest(None, has_thinking=False)
+    assert digest(None, has_thinking=True) == digest(None, has_thinking=True, source="x")
+    # A stored mask already holds the decision.
+    assert digest("2,2", has_thinking=True) == digest("2,2", has_thinking=False)
+
+
 def test_controller_digests_use_the_captured_ids():
     from torchspec.controller.training_controller import AsyncTrainingController
 

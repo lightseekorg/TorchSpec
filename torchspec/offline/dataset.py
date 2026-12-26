@@ -360,6 +360,9 @@ def input_digest(sample: dict[str, Any], previous: str = "") -> str:
     """
     digest = hashlib.sha256(previous.encode())
     fields = [sample.get(k) for k in ("formatted_prompt", "packed_loss_mask", "multimodal_inputs")]
+    if sample.get("packed_loss_mask") is None:
+        # Training then builds the mask, and this decides which assistant turns it covers.
+        fields.append((sample.get("metadata") or {}).get("has_thinking"))
     digest.update(json.dumps(fields, sort_keys=True, default=str).encode())
     input_ids = sample.get("input_ids")
     if input_ids is not None:
