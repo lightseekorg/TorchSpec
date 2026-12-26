@@ -175,6 +175,10 @@ class OfflineDataset:
         ]
         # Without a depth, the saved layers of one of the runs are only a guess.
         unknown = None in (before.get("layer_limit"), now.get("layer_limit"))
+        if not unknown:
+            depths = [e["layer_limit"] - _LAYER_LIMIT_OFFSETS[e["type"]] for e in (before, now)]
+            if depths[0] != depths[1]:
+                changed.append(f"the target model had {depths[0]} layers and now has {depths[1]}")
         if not changed and saved[0] != saved[1] and not (same_engine and unknown):
             changed.append(
                 f"{before.get('type')} saved layers {saved[0]} and {now.get('type')} saves "

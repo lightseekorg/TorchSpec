@@ -344,7 +344,7 @@ def test_resume_refuses_a_target_whose_depth_changed(tmp_path, storage):
     dataset.close()
 
     config.write_text(json.dumps({"num_hidden_layers": 40}))  # vLLM now saves 35 with the others.
-    with pytest.raises(ValueError, match="saved layers"):
+    with pytest.raises(ValueError, match="had 36 layers and now has 40"):
         _open(data, storage, args)
     config.unlink()
     _open(data, storage, args).close()  # Nothing to compare with.
@@ -372,6 +372,23 @@ def test_resume_refuses_a_list_that_training_would_refuse(
     with pytest.raises(ValueError, match="aux_hidden_states_layers was"):
         _open(tmp_path / "data", "pt", args(now, new_layers))
     _open(tmp_path / "data", "pt", args(now, layers))
+
+
+@pytest.mark.parametrize("engine", ["vllm", "trtllm"])
+@pytest.mark.parametrize("layers", [[1, 17, 32], [1, 17, 32, 36]])
+def test_resume_refuses_another_target_depth(tmp_path, engine, layers):
+    def args(engine, layers, depth):
+        (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": depth}))
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    _open(tmp_path / "data", "pt", args("vllm", [1, 17, 32], 40))
+    with pytest.raises(ValueError, match="had 40 layers and now has 36"):
+        _open(tmp_path / "data", "pt", args(engine, layers, 36))
+    _open(tmp_path / "data", "pt", args(engine, [1, 17, 32], 40))
 
 
 @pytest.mark.parametrize(
