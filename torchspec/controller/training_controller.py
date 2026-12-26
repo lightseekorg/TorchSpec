@@ -59,6 +59,7 @@ import ray
 from ray.util.queue import Queue
 
 from torchspec.data.utils import length_grouped_order
+from torchspec.offline.dataset import OfflineDataset, input_digest
 from torchspec.training.data_fetcher import TrainSample
 from torchspec.utils.logging import logger
 from torchspec.utils.memory import estimate_tensor_bytes
@@ -217,8 +218,6 @@ class AsyncTrainingController:
             raise ValueError(f"Unknown dataset split: {split!r}")
 
         if getattr(args, "inference_engine_type", None) == "offline":
-            from torchspec.offline.dataset import OfflineDataset
-
             dataset = OfflineDataset(args.offline_data_path)
             return [
                 {
@@ -344,8 +343,6 @@ class AsyncTrainingController:
 
     def input_digests(self) -> dict[str, dict[str, str | None]]:
         """Digest of every stored sample's model input, by split and captured data id."""
-        from torchspec.offline.dataset import input_digest
-
         digests: dict[str, dict[str, str | None]] = {"train": {}, "eval": {}}
 
         def add(split: str, data_id: str, sample: dict) -> None:

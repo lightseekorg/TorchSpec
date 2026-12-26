@@ -17,7 +17,11 @@ from omegaconf import OmegaConf
 
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
 from torchspec.utils.logging import logger
-from torchspec.utils.misc import default_eagle3_aux_layer_ids
+from torchspec.utils.misc import (
+    default_eagle3_aux_layer_ids,
+    eagle3_num_aux_layers,
+    get_target_num_hidden_layers,
+)
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -153,11 +157,40 @@ class OfflineDataset:
                 self.root,
             )
             return
+        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
+        same_engine = before.get("type") == now.get("type")
+        # Two engines can save different layers for one list, and one engine the same layers for
+        # two lists.
+        saved = _saved_layers(recorded), _saved_layers(capture)
+        same_layers = saved[0] == saved[1] and (
+            # Training will read the new list by the rules of the recorded engine.
+            same_engine or saved[0] == _saved_layers({**capture, "engine": before})
+        )
         changed = [
             f"{name} was {recorded.get(name)!r} and is now {value!r}"
             for name, value in capture.items()
-            if name != "engine" and recorded.get(name) != value
+            if name != "engine"
+            and recorded.get(name) != value
+            and not (name == "aux_hidden_states_layers" and same_layers)
         ]
+        # Without a depth, the saved layers of one of the runs are only a guess.
+        unknown = None in (before.get("layer_limit"), now.get("layer_limit"))
+        if not unknown:
+            depths = [e["layer_limit"] - _LAYER_LIMIT_OFFSETS[e["type"]] for e in (before, now)]
+            if depths[0] != depths[1]:
+                changed.append(f"the target model had {depths[0]} layers and now has {depths[1]}")
+        if not changed and saved[0] != saved[1] and not (same_engine and unknown):
+            changed.append(
+                f"{before.get('type')} saved layers {saved[0]} and {now.get('type')} saves "
+                f"{saved[1]}"
+            )
+        engines = before.get("type"), now.get("type")
+        if not changed and not same_engine and "trtllm" in engines and saved[1] != sorted(saved[1]):
+            # TensorRT-LLM takes the layers as a set, so it may save them in another order.
+            changed.append(
+                f"the engine was {engines[0]} and is now {engines[1]}, which can save layers "
+                f"{saved[1]} in another order"
+            )
         if changed and not self._by_id:
             raise ValueError(
                 f"Offline dataset {self.root} was created with other settings: "
@@ -171,15 +204,14 @@ class OfflineDataset:
                 "dataset with --overwrite. If the same model only moved, update "
                 "capture.target_model_path in dataset.json."
             )
-        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
         old, new = before.get("extra_args") or {}, now.get("extra_args") or {}
         different = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
-        if before.get("type") != now.get("type"):
+        if not same_engine:
             different.insert(0, f"engine ({before.get('type')} before, {now.get('type')} now)")
         if different:
             # Most engine options only affect speed or memory, and nothing here can tell which.
             logger.warning(
-                "%s was captured with other inference settings: %s. Make sure they do not change "
+                "%s was started with other inference settings: %s. Make sure they do not change "
                 "the hidden states or the tokens",
                 self.root,
                 ", ".join(different),
@@ -374,26 +406,29 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
     args.last_hidden_states_prenorm = bool(value)
 
 
+# These engines save no layer from depth + offset up with the others. vLLM saves its final layer
+# apart, as the last hidden state.
+_LAYER_LIMIT_OFFSETS = {"vllm": -1, "trtllm": 0}
+
+
 def capture_settings(args) -> dict[str, Any]:
     """The settings that change what the target model saves for a given input."""
     layers = getattr(args, "aux_hidden_states_layers", None)
     engine = getattr(args, "inference_engine_type", None)
-    if layers is None or engine == "vllm":
-        from torchspec.config.preflight import resolve_target_num_hidden_layers
-
-        # Reads data only, so it cannot run a model's own config code.
-        depth = resolve_target_num_hidden_layers(args, local_files_only=False)
+    layer_limit = None
+    if layers is None or engine in _LAYER_LIMIT_OFFSETS:
+        depth = get_target_num_hidden_layers(args)
         if layers is None:
             if not depth:
                 raise ValueError(
-                    "Cannot tell which layers this capture saves, because the config of target "
-                    f"model {str(args.target_model_path)!r} could not be read. Fix "
-                    "model.target_model_path, or set inference.aux_hidden_states_layers."
+                    "Cannot tell which layers this capture saves, because the number of layers "
+                    f"of target model {str(args.target_model_path)!r} could not be read from its "
+                    "config. Check model.target_model_path, or set "
+                    "inference.aux_hidden_states_layers."
                 )
             layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
-        if depth and engine == "vllm":
-            # vLLM saves the final layer as the last hidden state, not with these.
-            layers = [layer for layer in layers if layer < depth - 1]
+        if depth and engine in _LAYER_LIMIT_OFFSETS:
+            layer_limit = depth + _LAYER_LIMIT_OFFSETS[engine]
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):
         options = OmegaConf.to_container(options, resolve=True)
@@ -404,6 +439,7 @@ def capture_settings(args) -> dict[str, Any]:
         # Hashed, because options can hold secrets such as an access token.
         "engine": {
             "type": engine,
+            "layer_limit": layer_limit,
             "extra_args": {
                 str(name): hashlib.sha256(
                     json.dumps(value, sort_keys=True, default=str).encode()
@@ -454,27 +490,99 @@ def input_digest(
     return digest.hexdigest()[:32]
 
 
-def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
+def _saved_layers(capture: dict[str, Any]) -> list[int]:
+    """The configured layers that the engine saves together."""
+    engine = capture.get("engine") or {}
+    limit, layers = engine.get("layer_limit"), capture["aux_hidden_states_layers"]
+    if engine.get("type") == "trtllm":
+        layers = [layer for layer in layers if layer >= 0]  # It drops -1, the final state.
+    return [layer for layer in layers if limit is None or layer < limit]
+
+
+def check_draft_layers(capture: dict[str, Any], draft, *, source: str = "This capture") -> None:
+    """Reject a capture with another number of layers than an EAGLE3 draft takes."""
+    engine = capture.get("engine") or {}
+    if draft is None or hasattr(draft, "target_layer_ids"):
+        return  # DFlash-family drafts name their layers.
+    saved, takes = _saved_layers(capture), eagle3_num_aux_layers(draft)
+    if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
+        # The target depth is unknown. It can only lower the number of saved layers.
+        wrong = len(saved) < takes
+    else:
+        wrong = len(saved) != takes
+    if wrong:
+        raise ValueError(
+            f"{source} holds hidden states of {len(saved)} layers ({saved}), but the draft model "
+            f"takes {takes}. Check inference.aux_hidden_states_layers"
+        )
+
+
+def _can_save_same_layers(recorded: dict, configured: list[int], takes: int) -> bool:
+    """Whether both lists give the same ``takes`` saved layers at some target depth."""
+
+    def saved(layers, limit):
+        engine = {**recorded["engine"], "layer_limit": limit}
+        return _saved_layers({"aux_hidden_states_layers": layers, "engine": engine})
+
+    layers = recorded["aux_hidden_states_layers"]
+    return any(
+        len(saved(layers, limit)) == takes and saved(layers, limit) == saved(configured, limit)
+        for limit in {max(int(layer) + 1, 0) for layer in layers}
+    )
+
+
+def check_training_capture(
+    dataset: OfflineDataset, args, *, local_files_only: bool = False
+) -> list[str]:
     """Reject a capture of other layers than training expects; return warnings.
 
-    Call it once ``args`` holds the final layers.
+    Call it once ``args`` holds the final layers. ``local_files_only`` keeps it from reading the
+    target config from the Hugging Face Hub, and leaves what that would decide to the launch.
     """
     recorded = dataset.metadata.get("capture")
     if recorded is None:
         return []
-    captured = recorded["aux_hidden_states_layers"]
+    engine = dict(recorded.get("engine") or {})
+    depth_unknown = False
+    warnings = []
+    if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
+        # The capture could not read the target config, or is older than this field.
+        depth = get_target_num_hidden_layers(args, local_files_only=local_files_only)
+        if depth:
+            engine["layer_limit"] = depth + _LAYER_LIMIT_OFFSETS[engine["type"]]
+        depth_unknown = not depth
+        recorded = {**recorded, "engine": engine}
     # A config that names no layers trains on whichever ones were captured.
-    expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
-    if captured and expected and captured != expected:
+    configured = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
+    expected, captured = configured, _saved_layers(recorded)
+    draft = getattr(args, "draft_model_config_obj", None)
+    check_draft_layers(recorded, draft, source=f"Offline dataset {dataset.root}")
+    if not hasattr(draft, "target_layer_ids"):
+        # EAGLE3 trains on what the engine saved for the list. DFlash-family drafts need every
+        # layer that target_layer_ids names.
+        expected = _saved_layers({**recorded, "aux_hidden_states_layers": configured})
+        if (
+            depth_unknown
+            and local_files_only
+            and captured != expected
+            and _can_save_same_layers(recorded, configured, eagle3_num_aux_layers(draft))
+        ):
+            warnings.append(
+                f"Offline dataset {dataset.root} names layers {captured}, and training expects "
+                f"{configured}. They can be the same saved layers, but the config of target model "
+                f"{str(args.target_model_path)!r} is not cached, so this is checked at launch."
+            )
+            expected = captured
+    if configured and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
-            f"training expects layers {expected}"
+            f"training expects layers {configured}"
         )
     if recorded["target_model_path"] != str(args.target_model_path):
         # The same model often has another path on the training machine.
-        return [
+        warnings.append(
             f"Offline dataset {dataset.root} was captured with target model "
             f"{recorded['target_model_path']!r}, and training uses "
             f"{str(args.target_model_path)!r}. Make sure they are the same model."
-        ]
-    return []
+        )
+    return warnings

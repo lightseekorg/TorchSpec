@@ -48,7 +48,13 @@ from torchspec.config.train_config import (
     load_config,
 )
 from torchspec.config.utils import generate_draft_model_config
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    check_training_capture,
+    configure_offline_args,
+)
 from torchspec.utils.logging import logger
+from torchspec.utils.misc import resolve_target_num_hidden_layers
 
 _VALID_DFLASH_LOSS_OBJECTIVES = frozenset({"decay", "dpace"})
 _VALID_EAGLE3_LOSS_TYPES = frozenset({"forward_kl", "lk_alpha", "lk_lambda"})
@@ -637,31 +643,6 @@ def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config
     return True
 
 
-def resolve_target_num_hidden_layers(
-    args: argparse.Namespace, *, local_files_only: bool = True
-) -> int | None:
-    """Read target depth from configuration data without loading model code."""
-    target_model_path = getattr(args, "target_model_path", None)
-    if not target_model_path or not isinstance(target_model_path, str):
-        return None
-
-    try:
-        from transformers import PretrainedConfig
-
-        target_config, _ = PretrainedConfig.get_config_dict(
-            str(Path(target_model_path).expanduser()),
-            local_files_only=local_files_only,
-            cache_dir=getattr(args, "model_download_dir", None),
-        )
-        text_config = target_config.get("text_config")
-        depth = text_config.get("num_hidden_layers") if isinstance(text_config, dict) else None
-        if depth is None:
-            depth = target_config.get("num_hidden_layers")
-        return int(depth) if depth is not None else None
-    except (OSError, TypeError, ValueError):
-        return None
-
-
 def expected_dflash_target_layer_ids(
     draft_model_config: Any,
     *,
@@ -922,11 +903,19 @@ def _configure_dflash_capture(
                     f"got {invalid_ids}."
                 )
         if warnings is not None:
+            outcome = "exact capture-layer derivation and equality check are deferred until launch."
+            if allow_remote_target_config and engine_type == "offline":
+                # An offline launch has no later step that compares the layers.
+                outcome = (
+                    "the offline capture is only compared with inference.aux_hidden_states_layers."
+                    if actual_layer_ids
+                    else "the layers of the offline capture are not compared with the ones "
+                    "training expects."
+                )
             warnings.append(
                 f"{algo} draft config provides neither target_layer_ids nor a target depth, "
                 "and model.target_model_path="
-                f"{getattr(args, 'target_model_path', None)!r} could not be read locally; "
-                "exact capture-layer derivation and equality check are deferred until launch."
+                f"{getattr(args, 'target_model_path', None)!r} could not be read locally; {outcome}"
             )
 
     if draft_num_target_was_null:
@@ -1369,6 +1358,7 @@ def validate_offline_dataset_config(
     args: argparse.Namespace,
     draft_model_config: Any | None = None,
     warnings: list[str] | None = None,
+    allow_remote_target_config: bool = True,
 ) -> dict[str, str]:
     """Validate offline replay dataset metadata on CPU.
 
@@ -1378,17 +1368,13 @@ def validate_offline_dataset_config(
     if getattr(args, "inference_engine_type", None) != "offline":
         return {}
 
-    from torchspec.offline.dataset import (
-        OfflineDataset,
-        check_training_capture,
-        configure_offline_args,
-    )
-
     offline_dataset = OfflineDataset(
         args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
     )
     configure_offline_args(offline_dataset, args)
-    capture_warnings = check_training_capture(offline_dataset, args)
+    capture_warnings = check_training_capture(
+        offline_dataset, args, local_files_only=not allow_remote_target_config
+    )
     if warnings is not None:
         warnings.extend(capture_warnings)
     metadata_path = offline_dataset.root / "dataset.json"
@@ -1809,7 +1795,10 @@ def resolve_and_validate_config(
     prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
     offline_warnings: list[str] = []
     offline_sources = validate_offline_dataset_config(
-        flat_args, draft_model_config, warnings=offline_warnings
+        flat_args,
+        draft_model_config,
+        warnings=offline_warnings,
+        allow_remote_target_config=allow_remote_target_config,
     )
     sources.update(offline_sources)
     if (

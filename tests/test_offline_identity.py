@@ -7,13 +7,20 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
+from PIL import Image
 
+from torchspec.config.preflight import validate_offline_dataset_config
+from torchspec.controller.training_controller import AsyncTrainingController
+from torchspec.models.draft.dflash import DFlashConfig
 from torchspec.offline.dataset import (
     OfflineDataset,
     capture_settings,
+    check_draft_layers,
     check_training_capture,
     input_digest,
 )
+from torchspec.utils.misc import get_target_num_hidden_layers
 
 STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
 
@@ -76,8 +83,6 @@ def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
 
 @STORAGES
 def test_resume_warns_about_other_engine_options(tmp_path, storage, warnings):
-    from omegaconf import OmegaConf
-
     def args(tokenizer):
         extra = OmegaConf.create({"tokenizer": tokenizer, "hf_token": "secret-value"})
         return _args(inference_engine_type="sgl", sglang_extra_args=extra)
@@ -164,36 +169,372 @@ def test_a_capture_with_default_layers_records_the_layers_it_captured(tmp_path):
 
 def test_default_layers_need_a_readable_target_config(tmp_path):
     args = _args(target_model_path=str(tmp_path / "mistyped"), aux_hidden_states_layers=None)
-    with pytest.raises(ValueError, match="mistyped.*could not be read"):
+    with pytest.raises(ValueError, match="mistyped.*could not be read from its config"):
         capture_settings(args)
 
 
-def test_default_layers_never_run_the_models_own_config_code(tmp_path):
+@pytest.mark.parametrize(
+    ("config", "layers"),
+    [
+        # The text model leaves its 32 layers to the class default.
+        ({"model_type": "llava", "text_config": {"model_type": "llama"}}, [1, 15, 28]),
+        ({"model_type": "gpt2", "n_layer": 12}, [1, 5, 8]),
+    ],
+)
+def test_default_layers_of_a_config_without_a_literal_depth(tmp_path, config, layers):
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = _args(target_model_path=str(tmp_path), aux_hidden_states_layers=None)
+    assert capture_settings(args)["aux_hidden_states_layers"] == layers
+
+
+@pytest.mark.parametrize("has_depth", [True, False])
+def test_default_layers_never_run_untrusted_config_code(tmp_path, has_depth):
     marker = tmp_path / "ran"
     (tmp_path / "configuration_custom.py").write_text(f"open({str(marker)!r}, 'w')\n")
-    config = {"model_type": "custom", "num_hidden_layers": 32}
+    config = {"model_type": "custom"}
+    if has_depth:
+        config["num_hidden_layers"] = 32
     config["auto_map"] = {"AutoConfig": "configuration_custom.CustomConfig"}
     (tmp_path / "config.json").write_text(json.dumps(config))
 
     args = _args(target_model_path=str(tmp_path), aux_hidden_states_layers=None)
-    assert capture_settings(args)["aux_hidden_states_layers"] == [1, 15, 28]
+    if has_depth:
+        assert capture_settings(args)["aux_hidden_states_layers"] == [1, 15, 28]
+    else:
+        with pytest.raises(ValueError, match="could not be read from its config"):
+            capture_settings(args)
     assert not marker.exists()
 
 
-@pytest.mark.parametrize(("engine", "saved"), [("vllm", [1, 17, 32]), ("sgl", [1, 17, 32, 35])])
-def test_capture_settings_leave_out_the_layer_vllm_saves_separately(tmp_path, engine, saved):
+@pytest.mark.parametrize("engine", ["vllm", "sgl"])
+def test_training_accepts_the_layers_its_own_capture_config_names(tmp_path, engine):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    layers = [1, 17, 32, 35]  # 35 is the final layer.
+    args = _args(
+        target_model_path=str(model), aux_hidden_states_layers=layers, inference_engine_type=engine
+    )
+    dataset = _open(tmp_path / "data", "pt", args)
+
+    # Training runs without the capture engine, and may not have the target config.
+    training = {"target_model_path": str(model), "inference_engine_type": "offline"}
+    assert check_training_capture(dataset, _args(aux_hidden_states_layers=layers, **training)) == []
+    # vLLM saves layer 35 apart, so the captured tensors match either list.
+    without_final = _args(aux_hidden_states_layers=layers[:-1], **training)
+    if engine == "vllm":
+        assert check_training_capture(dataset, without_final) == []
+    else:
+        with pytest.raises(ValueError, match="training expects layers"):
+            check_training_capture(dataset, without_final)
+    for other in ([1, 17], [1, 17, 31, 35], [35]):
+        with pytest.raises(ValueError, match="training expects layers"):
+            check_training_capture(dataset, _args(aux_hidden_states_layers=other, **training))
+
+
+@STORAGES
+@pytest.mark.parametrize(("before", "now"), [("vllm", "sgl"), ("sgl", "vllm")])
+def test_resume_refuses_an_engine_that_saves_other_layers(tmp_path, storage, before, now, warnings):
+    model, data = tmp_path / "model", tmp_path / "data"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+
+    def args(engine, layers):
+        return _args(
+            target_model_path=str(model),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    layers = [1, 17, 32, 35]  # vLLM saves 35, the final layer, apart.
+    dataset = _open(data, storage, args(before, layers))
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    with pytest.raises(ValueError, match=f"{before} saved layers .* and {now} saves"):
+        _open(data, storage, args(now, layers))
+    _open(data, storage, args(before, layers)).close()
+    assert warnings == []
+
+    # Without the final layer, both engines save the same ones.
+    _open(tmp_path / "same", storage, args(before, layers[:-1])).close()
+    _open(tmp_path / "same", storage, args(now, layers[:-1])).close()
+    assert "engine" in warnings.pop()
+
+
+def test_a_dflash_draft_needs_every_layer_it_names(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    layers = [1, 17, 32, 35]  # vLLM saves 35, the final layer, apart.
+    settings = dict(target_model_path=str(tmp_path), draft_model_config_obj=DFlashConfig())
+    capture = _args(**settings, aux_hidden_states_layers=layers, inference_engine_type="vllm")
+    dataset = _open(tmp_path / "data", "pt", capture)
+
+    training = _args(**settings, aux_hidden_states_layers=layers)
+    with pytest.raises(ValueError, match=r"layers \[1, 17, 32\], but training expects"):
+        check_training_capture(dataset, training)
+    training.aux_hidden_states_layers = layers[:-1]
+    assert check_training_capture(dataset, training) == []
+
+
+@STORAGES
+def test_resume_accepts_another_list_that_saves_the_same_layers(tmp_path, storage):
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
     args = _args(
         target_model_path=str(tmp_path),
         aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type="vllm",
+    )
+    # The first captures with settings recorded the saved layers, and no final layer.
+    older = capture_settings(args)
+    older["aux_hidden_states_layers"] = [1, 17, 32]
+    del older["engine"]["layer_limit"]
+    data = tmp_path / "data"
+    dataset = OfflineDataset(
+        data, create=True, last_hidden_states_prenorm=False, storage=storage, capture=older
+    )
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+
+    dataset = _open(data, storage, args)
+    assert check_training_capture(dataset, args) == []  # Training reads the depth itself.
+    dataset.close()
+    args.aux_hidden_states_layers = [1, 17, 31, 35]
+    with pytest.raises(ValueError, match="aux_hidden_states_layers was"):
+        _open(data, storage, args)
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        {"num_aux_hidden_states": 4},
+        {"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 17, 32, 35]}},
+    ],
+)
+def test_an_eagle3_draft_needs_as_many_layers_as_it_takes(tmp_path, draft):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
+
+    # vLLM saves 35, the final layer, apart.
+    with pytest.raises(ValueError, match="holds hidden states of 3 layers .* takes 4"):
+        check_training_capture(
+            dataset, _args(**settings, draft_model_config_obj=Namespace(**draft))
+        )
+    three = Namespace()  # The default.
+    assert check_training_capture(dataset, _args(**settings, draft_model_config_obj=three)) == []
+
+    for last in (35, 36):  # vLLM drops 36, which the target does not have.
+        settings["aux_hidden_states_layers"] = [1, 17, last]
+        capture = _args(**settings, inference_engine_type="vllm")
+        dataset = _open(tmp_path / f"to-{last}", "pt", capture)
+        with pytest.raises(ValueError, match="holds hidden states of 2 layers .* takes 3"):
+            check_training_capture(dataset, _args(**settings, draft_model_config_obj=three))
+
+
+@STORAGES
+def test_resume_refuses_a_target_whose_depth_changed(tmp_path, storage):
+    config, data = tmp_path / "config.json", tmp_path / "data"
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 17, 32, 35],
+        inference_engine_type="vllm",
+    )
+    config.write_text(json.dumps({"num_hidden_layers": 36}))
+    dataset = _open(data, storage, args)
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+
+    config.write_text(json.dumps({"num_hidden_layers": 40}))  # vLLM now saves 35 with the others.
+    with pytest.raises(ValueError, match="had 36 layers and now has 40"):
+        _open(data, storage, args)
+    config.unlink()
+    _open(data, storage, args).close()  # Nothing to compare with.
+
+
+@pytest.mark.parametrize(
+    ("before", "layers", "now", "new_layers"),
+    [("hf", [1, 17, 32], "trtllm", [1, 17, 32, -1]), ("sgl", [1, 17, 32], "vllm", [1, 17, 32, 35])],
+)
+def test_resume_refuses_a_list_that_training_would_refuse(
+    tmp_path, before, layers, now, new_layers
+):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+
+    def args(engine, layers):
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    dataset = _open(tmp_path / "data", "pt", args(before, layers))
+    with pytest.raises(ValueError, match="training expects layers"):
+        check_training_capture(dataset, args("offline", new_layers))
+    with pytest.raises(ValueError, match="aux_hidden_states_layers was"):
+        _open(tmp_path / "data", "pt", args(now, new_layers))
+    _open(tmp_path / "data", "pt", args(now, layers))
+
+
+@pytest.mark.parametrize("engine", ["vllm", "trtllm"])
+@pytest.mark.parametrize("layers", [[1, 17, 32], [1, 17, 32, 36]])
+def test_resume_refuses_another_target_depth(tmp_path, engine, layers):
+    def args(engine, layers, depth):
+        (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": depth}))
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    _open(tmp_path / "data", "pt", args("vllm", [1, 17, 32], 40))
+    with pytest.raises(ValueError, match="had 40 layers and now has 36"):
+        _open(tmp_path / "data", "pt", args(engine, layers, 36))
+    _open(tmp_path / "data", "pt", args(engine, [1, 17, 32], 40))
+
+
+@pytest.mark.parametrize(
+    ("before", "layers", "now", "new_layers"),
+    [("trtllm", [3, 2, 1, -1], "hf", [3, 2, 1]), ("hf", [3, 2, 1], "trtllm", [3, 2, 1])],
+)
+def test_resume_does_not_mix_layer_orders(tmp_path, before, layers, now, new_layers):
+    def args(engine, layers):
+        return _args(
+            target_model_path=str(tmp_path),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    _open(tmp_path / "data", "pt", args(before, layers))
+    with pytest.raises(ValueError, match="in another order"):
+        _open(tmp_path / "data", "pt", args(now, new_layers))
+    _open(tmp_path / "data", "pt", args(before, layers))
+    _open(tmp_path / "sorted", "pt", args(before, [1, 2, 3]))
+    _open(tmp_path / "sorted", "pt", args(now, [1, 2, 3]))
+
+
+def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "gpt2").mkdir()
+    config = {"model_type": "gpt2", "n_layer": 36}  # No literal num_hidden_layers.
+    (tmp_path / "gpt2" / "config.json").write_text(json.dumps(config))
+    assert get_target_num_hidden_layers(Namespace(target_model_path="~/gpt2")) == 36
+    assert get_target_num_hidden_layers(Namespace(target_model_path=None)) is None
+
+
+def test_validation_does_not_read_the_target_config_from_the_hub(tmp_path):
+    args = _args(
+        target_model_path="example-org/not-cached",
+        inference_engine_type="vllm",
+    )
+    allowed = []
+
+    def read(*_args, local_files_only=False, **_kwargs):
+        allowed.append(not local_files_only)
+        raise OSError("not cached")
+
+    with (
+        patch("transformers.PretrainedConfig.get_config_dict", side_effect=read),
+        patch("transformers.AutoConfig.from_pretrained", side_effect=read),
+    ):
+        _open(tmp_path / "data", "pt", args)
+        training = {"inference_engine_type": "offline", "offline_data_path": tmp_path / "data"}
+        training = Namespace(**{**vars(args), **training})
+        allowed.clear()
+        validate_offline_dataset_config(training, allow_remote_target_config=False)
+        assert allowed == [False, False]
+        validate_offline_dataset_config(training)
+        assert allowed[2:] == [True, True]
+
+
+def test_validation_leaves_layers_it_cannot_compare_to_the_launch(tmp_path):
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
+    settings["aux_hidden_states_layers"] = [1, 17, 32, 35]
+    training = _args(**settings, draft_model_config_obj=Namespace())
+
+    (warning,) = check_training_capture(dataset, training, local_files_only=True)
+    assert "checked at launch" in warning
+    training.aux_hidden_states_layers = [35, 1, 17, 32]
+    assert len(check_training_capture(dataset, training, local_files_only=True)) == 1
+    # Not the same layers at any depth.
+    for other in ([1, 17, 31], [1, 17], [2, 17, 32, 35], [1, 17, 32, 31], [1, 17, 32, -1]):
+        training.aux_hidden_states_layers = other
+        with pytest.raises(ValueError, match="training expects layers"):
+            check_training_capture(dataset, training, local_files_only=True)
+    training.aux_hidden_states_layers = [1, 17, 32, 35]
+    training.target_model_path = str(tmp_path / "other")
+    warnings = check_training_capture(dataset, training, local_files_only=True)
+    assert len(warnings) == 2 and "same model" in warnings[1]
+    training.target_model_path = str(tmp_path)
+    with pytest.raises(ValueError, match="training expects layers"):
+        check_training_capture(dataset, training)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    assert check_training_capture(dataset, training, local_files_only=True) == []
+    # A DFlash draft needs every layer it names, whatever the depth is.
+    (tmp_path / "config.json").unlink()
+    training.draft_model_config_obj = DFlashConfig()
+    with pytest.raises(ValueError, match="training expects layers"):
+        check_training_capture(dataset, training, local_files_only=True)
+
+
+def test_validation_compares_negative_layers_without_the_target_depth(tmp_path):
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[-1])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
+    settings["aux_hidden_states_layers"] = [-1, 35]
+    draft = Namespace(num_aux_hidden_states=1)
+    training = _args(**settings, draft_model_config_obj=draft)
+    (warning,) = check_training_capture(dataset, training, local_files_only=True)
+    assert "checked at launch" in warning
+
+
+def test_too_few_layers_are_refused_without_the_target_depth(tmp_path):
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, -1])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="trtllm"))
+    settings["aux_hidden_states_layers"] = [1, 17]
+    training = _args(**settings, draft_model_config_obj=Namespace())
+    with pytest.raises(ValueError, match="holds hidden states of 2 layers"):
+        check_training_capture(dataset, training)
+
+
+def test_training_accepts_a_capture_made_without_the_target_depth(tmp_path):
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
+    training = _args(**settings, draft_model_config_obj=Namespace())
+
+    assert check_training_capture(dataset, training) == []  # Still unknown.
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    assert check_training_capture(dataset, training) == []
+    training.draft_model_config_obj.num_aux_hidden_states = 4
+    with pytest.raises(ValueError, match="holds hidden states of 3 layers .* takes 4"):
+        check_training_capture(dataset, training)
+
+
+@pytest.mark.parametrize(("engine", "last"), [("vllm", 35), ("trtllm", 36)])
+def test_a_capture_that_the_draft_cannot_use_is_refused_before_it_starts(tmp_path, engine, last):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 17, last],
         inference_engine_type=engine,
     )
-    assert capture_settings(args)["aux_hidden_states_layers"] == saved
+    with pytest.raises(ValueError, match="2 layers .* takes 3"):
+        check_draft_layers(capture_settings(args), Namespace())
+    args.aux_hidden_states_layers = [1, 17, last - 1]
+    if engine == "trtllm":
+        args.aux_hidden_states_layers.append(-1)  # The final state, saved apart.
+    check_draft_layers(capture_settings(args), Namespace())
+
+
+def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):
+    settings = dict(aux_hidden_states_layers=[1, 35], inference_engine_type="vllm")
+    args = _args(target_model_path=str(tmp_path), **settings)
+    unreadable = capture_settings(args)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    assert capture_settings(args)["aux_hidden_states_layers"] == [1, 35]
+    assert unreadable["aux_hidden_states_layers"] == [1, 35]
 
 
 def test_capture_settings_accept_config_lists():
-    from omegaconf import OmegaConf
-
     layers = OmegaConf.create([1, 2, 3])
     settings = capture_settings(_args(aux_hidden_states_layers=layers))
     assert json.loads(json.dumps(settings)) == capture_settings(_args())
@@ -241,8 +582,6 @@ def _media_sample(image):
 
 @pytest.mark.parametrize("mode", ["RGB", "P"])
 def test_input_digest_of_a_decoded_image_depends_on_its_pixels_only(mode):
-    from PIL import Image
-
     def load(color):
         stream = io.BytesIO()
         Image.new("RGB", (4, 3), color).convert(mode).save(stream, "PNG")
@@ -261,8 +600,6 @@ def test_a_sample_without_a_stable_encoding_has_no_digest():
 
 
 def test_controller_digests_use_the_captured_ids():
-    from torchspec.controller.training_controller import AsyncTrainingController
-
     # Another test module may have replaced ray.remote before this class was imported.
     metadata = getattr(AsyncTrainingController, "__ray_metadata__", None)
     controller_class = metadata.modified_class if metadata else AsyncTrainingController

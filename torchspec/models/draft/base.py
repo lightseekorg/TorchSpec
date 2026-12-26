@@ -32,6 +32,8 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers.modeling_utils import PreTrainedModel
 
+from torchspec.utils.misc import eagle3_num_aux_layers
+
 
 def draft_sliding_window(config) -> Optional[int]:
     """Context window W of an EAGLE-4 sliding-window draft, or None.
@@ -169,11 +171,7 @@ class Eagle3DraftModel(PreTrainedModel, ABC):
     def __init__(self, config):
         super().__init__(config)
 
-        self.num_aux_hidden_states = getattr(config, "num_aux_hidden_states", None)
-        if self.num_aux_hidden_states is None:
-            eagle_config = getattr(config, "eagle_config", None) or {}
-            layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
-            self.num_aux_hidden_states = len(layer_ids) if layer_ids else 3
+        self.num_aux_hidden_states = eagle3_num_aux_layers(config)
         self.sliding_window = draft_sliding_window(config)
 
     @abstractmethod
