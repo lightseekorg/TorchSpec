@@ -44,6 +44,11 @@ from torchspec.config.preflight import (
     validate_checkpoint_config,
     validate_usp_args,
 )
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    check_training_capture,
+    configure_offline_args,
+)
 from torchspec.utils.logging import logger
 
 _Phase = namedtuple("_Phase", ["name", "duration", "is_async", "blocked"])
@@ -223,12 +228,6 @@ def train_async_no_generation(args):
         raise ValueError("train_with_decode=True requires inference_engine_type=sgl")
 
     if getattr(args, "inference_engine_type", None) == "offline":
-        from torchspec.offline.dataset import (
-            OfflineDataset,
-            check_training_capture,
-            configure_offline_args,
-        )
-
         offline_dataset = OfflineDataset(
             args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
         )

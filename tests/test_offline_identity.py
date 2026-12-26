@@ -7,7 +7,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
+from PIL import Image
 
+from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.offline.dataset import (
     OfflineDataset,
     capture_settings,
@@ -76,8 +79,6 @@ def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
 
 @STORAGES
 def test_resume_warns_about_other_engine_options(tmp_path, storage, warnings):
-    from omegaconf import OmegaConf
-
     def args(tokenizer):
         extra = OmegaConf.create({"tokenizer": tokenizer, "hf_token": "secret-value"})
         return _args(inference_engine_type="sgl", sglang_extra_args=extra)
@@ -227,6 +228,35 @@ def test_training_accepts_the_layers_its_own_capture_config_names(tmp_path, engi
             check_training_capture(dataset, _args(aux_hidden_states_layers=other, **training))
 
 
+@STORAGES
+@pytest.mark.parametrize(("before", "now"), [("vllm", "sgl"), ("sgl", "vllm")])
+def test_resume_refuses_an_engine_that_saves_other_layers(tmp_path, storage, before, now, warnings):
+    model, data = tmp_path / "model", tmp_path / "data"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+
+    def args(engine, layers):
+        return _args(
+            target_model_path=str(model),
+            aux_hidden_states_layers=layers,
+            inference_engine_type=engine,
+        )
+
+    layers = [1, 17, 32, 35]  # vLLM saves 35, the final layer, apart.
+    dataset = _open(data, storage, args(before, layers))
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    with pytest.raises(ValueError, match=f"{before} saved layers .* and {now} saves"):
+        _open(data, storage, args(now, layers))
+    _open(data, storage, args(before, layers)).close()
+    assert warnings == []
+
+    # Without the final layer, both engines save the same ones.
+    _open(tmp_path / "same", storage, args(before, layers[:-1])).close()
+    _open(tmp_path / "same", storage, args(now, layers[:-1])).close()
+    assert "engine" in warnings.pop()
+
+
 def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):
     settings = dict(aux_hidden_states_layers=[1, 35], inference_engine_type="vllm")
     args = _args(target_model_path=str(tmp_path), **settings)
@@ -237,8 +267,6 @@ def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):
 
 
 def test_capture_settings_accept_config_lists():
-    from omegaconf import OmegaConf
-
     layers = OmegaConf.create([1, 2, 3])
     settings = capture_settings(_args(aux_hidden_states_layers=layers))
     assert json.loads(json.dumps(settings)) == capture_settings(_args())
@@ -286,8 +314,6 @@ def _media_sample(image):
 
 @pytest.mark.parametrize("mode", ["RGB", "P"])
 def test_input_digest_of_a_decoded_image_depends_on_its_pixels_only(mode):
-    from PIL import Image
-
     def load(color):
         stream = io.BytesIO()
         Image.new("RGB", (4, 3), color).convert(mode).save(stream, "PNG")
@@ -306,8 +332,6 @@ def test_a_sample_without_a_stable_encoding_has_no_digest():
 
 
 def test_controller_digests_use_the_captured_ids():
-    from torchspec.controller.training_controller import AsyncTrainingController
-
     # Another test module may have replaced ray.remote before this class was imported.
     metadata = getattr(AsyncTrainingController, "__ray_metadata__", None)
     controller_class = metadata.modified_class if metadata else AsyncTrainingController

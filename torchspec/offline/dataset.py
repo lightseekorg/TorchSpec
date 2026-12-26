@@ -17,7 +17,7 @@ from omegaconf import OmegaConf
 
 from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
 from torchspec.utils.logging import logger
-from torchspec.utils.misc import default_eagle3_aux_layer_ids
+from torchspec.utils.misc import default_eagle3_aux_layer_ids, get_target_num_hidden_layers
 
 OFFLINE_SCHEMA_VERSION = 1
 # Readers that predate the segment backend reject this version instead of finding no samples.
@@ -158,6 +158,15 @@ class OfflineDataset:
             for name, value in capture.items()
             if name != "engine" and recorded.get(name) != value
         ]
+        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
+        if not changed and before.get("type") != now.get("type"):
+            # Two engines can save different layers for the same list.
+            layers = _saved_layers(recorded), _saved_layers(capture)
+            if layers[0] != layers[1]:
+                changed.append(
+                    f"{before.get('type')} saved layers {layers[0]} and {now.get('type')} saves "
+                    f"{layers[1]}"
+                )
         if changed and not self._by_id:
             raise ValueError(
                 f"Offline dataset {self.root} was created with other settings: "
@@ -171,7 +180,6 @@ class OfflineDataset:
                 "dataset with --overwrite. If the same model only moved, update "
                 "capture.target_model_path in dataset.json."
             )
-        before, now = recorded.get("engine") or {}, capture.get("engine") or {}
         old, new = before.get("extra_args") or {}, now.get("extra_args") or {}
         different = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
         if before.get("type") != now.get("type"):
@@ -374,33 +382,13 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
     args.last_hidden_states_prenorm = bool(value)
 
 
-def _target_depth(args) -> int | None:
-    from torchspec.config.preflight import resolve_target_num_hidden_layers
-
-    depth = resolve_target_num_hidden_layers(args, local_files_only=False)
-    if depth:
-        return depth
-    # A config may leave the depth to its class, or name it differently. Most engines also read it
-    # from the default cache, not from model_download_dir.
-    from transformers import AutoConfig
-
-    try:
-        config = AutoConfig.from_pretrained(
-            args.target_model_path,
-            trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
-        )
-    except (OSError, ValueError):
-        return None
-    return getattr(getattr(config, "text_config", config), "num_hidden_layers", None)
-
-
 def capture_settings(args) -> dict[str, Any]:
     """The settings that change what the target model saves for a given input."""
     layers = getattr(args, "aux_hidden_states_layers", None)
     engine = getattr(args, "inference_engine_type", None)
     final_layer = None
     if layers is None or engine == "vllm":
-        depth = _target_depth(args)
+        depth = get_target_num_hidden_layers(args)
         if layers is None:
             if not depth:
                 raise ValueError(
@@ -473,6 +461,12 @@ def input_digest(
     return digest.hexdigest()[:32]
 
 
+def _saved_layers(capture: dict[str, Any]) -> list[int]:
+    """The configured layers without the one that the engine did not save with the others."""
+    final_layer = (capture.get("engine") or {}).get("final_layer")
+    return [layer for layer in capture["aux_hidden_states_layers"] if layer != final_layer]
+
+
 def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     """Reject a capture of other layers than training expects; return warnings.
 
@@ -483,12 +477,8 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
         return []
     # A config that names no layers trains on whichever ones were captured.
     expected = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
-    # Leave out the layer that the engine did not save with the others, on both sides.
-    final_layer = (recorded.get("engine") or {}).get("final_layer")
-    captured, expected = (
-        [layer for layer in layers if layer != final_layer]
-        for layers in (recorded["aux_hidden_states_layers"], expected)
-    )
+    captured = _saved_layers(recorded)
+    expected = _saved_layers({**recorded, "aux_hidden_states_layers": expected})
     if expected and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
