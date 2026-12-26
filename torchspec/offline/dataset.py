@@ -509,17 +509,19 @@ def check_training_capture(
     """Reject a capture of other layers than training expects; return warnings.
 
     Call it once ``args`` holds the final layers. ``local_files_only`` keeps it from reading the
-    target config from the Hugging Face Hub.
+    target config from the Hugging Face Hub, and leaves what that would decide to the launch.
     """
     recorded = dataset.metadata.get("capture")
     if recorded is None:
         return []
     engine = dict(recorded.get("engine") or {})
+    depth_unknown = False
     if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
         # The capture could not read the target config, or is older than this field.
         depth = get_target_num_hidden_layers(args, local_files_only=local_files_only)
         if depth:
             engine["layer_limit"] = depth + _LAYER_LIMIT_OFFSETS[engine["type"]]
+        depth_unknown = not depth
         recorded = {**recorded, "engine": engine}
     # A config that names no layers trains on whichever ones were captured.
     configured = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
@@ -530,6 +532,15 @@ def check_training_capture(
         # EAGLE3 trains on what the engine saved for the list. DFlash-family drafts need every
         # layer that target_layer_ids names.
         expected = _saved_layers({**recorded, "aux_hidden_states_layers": configured})
+        takes = eagle3_num_aux_layers(draft)
+        same_start = len(captured) >= takes and captured[:takes] == expected[:takes]
+        if depth_unknown and local_files_only and captured != expected and same_start:
+            # The rest may be layers that were not saved, which only the depth can tell.
+            return [
+                f"Offline dataset {dataset.root} names layers {captured}, and training expects "
+                f"{configured}. They can be the same saved layers, but the config of target model "
+                f"{str(args.target_model_path)!r} is not cached, so this is checked at launch."
+            ]
     if configured and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "

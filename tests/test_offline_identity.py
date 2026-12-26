@@ -408,6 +408,30 @@ def test_validation_does_not_read_the_target_config_from_the_hub(tmp_path):
         assert allowed[2:] == [True, True]
 
 
+def test_validation_leaves_layers_it_cannot_compare_to_the_launch(tmp_path):
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
+    settings["aux_hidden_states_layers"] = [1, 17, 32, 35]
+    training = _args(**settings, draft_model_config_obj=Namespace())
+
+    (warning,) = check_training_capture(dataset, training, local_files_only=True)
+    assert "checked at launch" in warning
+    for other in ([1, 17, 31], [1, 17], [2, 17, 32, 35]):  # Not the same layers at any depth.
+        training.aux_hidden_states_layers = other
+        with pytest.raises(ValueError, match="training expects layers"):
+            check_training_capture(dataset, training, local_files_only=True)
+    training.aux_hidden_states_layers = [1, 17, 32, 35]
+    with pytest.raises(ValueError, match="training expects layers"):
+        check_training_capture(dataset, training)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    assert check_training_capture(dataset, training, local_files_only=True) == []
+    # A DFlash draft needs every layer it names, whatever the depth is.
+    (tmp_path / "config.json").unlink()
+    training.draft_model_config_obj = DFlashConfig()
+    with pytest.raises(ValueError, match="training expects layers"):
+        check_training_capture(dataset, training, local_files_only=True)
+
+
 def test_training_accepts_a_capture_made_without_the_target_depth(tmp_path):
     settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
     dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
