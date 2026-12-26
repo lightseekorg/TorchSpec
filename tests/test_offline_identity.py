@@ -15,6 +15,7 @@ from torchspec.models.draft.dflash import DFlashConfig
 from torchspec.offline.dataset import (
     OfflineDataset,
     capture_settings,
+    check_draft_layers,
     check_training_capture,
     input_digest,
 )
@@ -283,7 +284,7 @@ def test_resume_accepts_another_list_that_saves_the_same_layers(tmp_path, storag
     # The first captures with settings recorded the saved layers, and no final layer.
     older = capture_settings(args)
     older["aux_hidden_states_layers"] = [1, 17, 32]
-    del older["engine"]["final_layer"]
+    del older["engine"]["layer_limit"]
     data = tmp_path / "data"
     dataset = OfflineDataset(
         data, create=True, last_hidden_states_prenorm=False, storage=storage, capture=older
@@ -291,7 +292,9 @@ def test_resume_accepts_another_list_that_saves_the_same_layers(tmp_path, storag
     _append(dataset, "a", "digest-a")
     dataset.close()
 
-    _open(data, storage, args).close()
+    dataset = _open(data, storage, args)
+    assert check_training_capture(dataset, args) == []  # Training reads the depth itself.
+    dataset.close()
     args.aux_hidden_states_layers = [1, 17, 31, 35]
     with pytest.raises(ValueError, match="aux_hidden_states_layers was"):
         _open(data, storage, args)
@@ -323,6 +326,33 @@ def test_an_eagle3_draft_needs_as_many_layers_as_it_takes(tmp_path, draft):
         dataset = _open(tmp_path / f"to-{last}", "pt", capture)
         with pytest.raises(ValueError, match="holds hidden states of 2 layers .* takes 3"):
             check_training_capture(dataset, _args(**settings, draft_model_config_obj=three))
+
+
+def test_training_accepts_a_capture_made_without_the_target_depth(tmp_path):
+    settings = dict(target_model_path=str(tmp_path), aux_hidden_states_layers=[1, 17, 32, 35])
+    dataset = _open(tmp_path / "data", "pt", _args(**settings, inference_engine_type="vllm"))
+    training = _args(**settings, draft_model_config_obj=Namespace())
+
+    assert check_training_capture(dataset, training) == []  # Still unknown.
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    assert check_training_capture(dataset, training) == []
+    training.draft_model_config_obj.num_aux_hidden_states = 4
+    with pytest.raises(ValueError, match="holds hidden states of 3 layers .* takes 4"):
+        check_training_capture(dataset, training)
+
+
+@pytest.mark.parametrize(("engine", "last"), [("vllm", 35), ("trtllm", 36)])
+def test_a_capture_that_the_draft_cannot_use_is_refused_before_it_starts(tmp_path, engine, last):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 17, last],
+        inference_engine_type=engine,
+    )
+    with pytest.raises(ValueError, match="2 layers .* takes 3"):
+        check_draft_layers(capture_settings(args), Namespace())
+    args.aux_hidden_states_layers = [1, 17, last - 1]
+    check_draft_layers(capture_settings(args), Namespace())
 
 
 def test_recorded_layers_do_not_depend_on_reading_the_target_config(tmp_path):

@@ -263,6 +263,25 @@ def test_saving_actor_rejects_a_dataset_replaced_since_the_driver_opened_it(tmp_
         actor.close()
 
 
+def test_a_capture_the_draft_cannot_use_keeps_the_dataset_it_would_overwrite(tmp_path):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, "pt")
+    writer.close()
+    args.inference_engine_type = "sgl"
+    args.aux_hidden_states_layers = [1, 17]
+    args.offline_storage_backend = "pt"
+    args.offline_checksum = False
+    before = sorted(tmp_path.rglob("*"))
+    with (
+        patch.object(generate, "_get_draft_model_config", return_value=SimpleNamespace()),
+        patch.object(generate, "_validate_and_configure_dflash"),
+        pytest.raises(ValueError, match="2 layers .* takes 3"),
+    ):
+        generate.materialize(args, str(tmp_path), overwrite=True)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
 def test_a_failed_capture_startup_releases_the_dataset(tmp_path):
     from torchspec.offline import generate
 

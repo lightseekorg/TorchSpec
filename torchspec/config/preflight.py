@@ -903,12 +903,15 @@ def _configure_dflash_capture(
                     f"got {invalid_ids}."
                 )
         if warnings is not None:
-            # An offline launch has no later step that compares the layers.
-            outcome = (
-                "the layers of the offline capture are not compared with the ones training expects."
-                if allow_remote_target_config and engine_type == "offline"
-                else "exact capture-layer derivation and equality check are deferred until launch."
-            )
+            outcome = "exact capture-layer derivation and equality check are deferred until launch."
+            if allow_remote_target_config and engine_type == "offline":
+                # An offline launch has no later step that compares the layers.
+                outcome = (
+                    "the offline capture is only compared with inference.aux_hidden_states_layers."
+                    if actual_layer_ids
+                    else "the layers of the offline capture are not compared with the ones "
+                    "training expects."
+                )
             warnings.append(
                 f"{algo} draft config provides neither target_layer_ids nor a target depth, "
                 "and model.target_model_path="

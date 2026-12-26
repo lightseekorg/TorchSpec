@@ -526,7 +526,7 @@ def test_offline_launch_derives_dflash_layers_and_checks_the_capture(
         json.dumps({"version": 1, "last_hidden_states_prenorm": False, "capture": capture})
     )
 
-    def launch():
+    def launch(*overrides):
         return resolve_and_validate_config(
             config_path="configs/vllm_qwen3_8b_dflash.yaml",
             cli_args=[
@@ -534,6 +534,7 @@ def test_offline_launch_derives_dflash_layers_and_checks_the_capture(
                 f"model.draft_model_config={draft}",
                 "inference.inference_engine_type=offline",
                 f"inference.offline.data_path={data}",
+                *overrides,
             ],
             allow_remote_target_config=True,
         )
@@ -551,6 +552,11 @@ def test_offline_launch_derives_dflash_layers_and_checks_the_capture(
                 launch()
         else:
             assert any("capture are not compared" in w for w in launch()[2].warnings)
+            layers = "inference.aux_hidden_states_layers=[1,8,15,22,28]"
+            with pytest.raises(ValueError, match="but training expects layers"):
+                launch(layers)
+            layers = "inference.aux_hidden_states_layers=[2,8,14,20,26]"
+            assert any("only compared with" in w for w in launch(layers)[2].warnings)
 
 
 @pytest.mark.parametrize(

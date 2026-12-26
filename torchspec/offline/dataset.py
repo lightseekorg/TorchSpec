@@ -389,12 +389,17 @@ def configure_offline_args(dataset: OfflineDataset, args) -> None:
     args.last_hidden_states_prenorm = bool(value)
 
 
+# These engines save no layer from depth + offset up with the others. vLLM saves its final layer
+# apart, as the last hidden state.
+_LAYER_LIMIT_OFFSETS = {"vllm": -1, "trtllm": 0}
+
+
 def capture_settings(args) -> dict[str, Any]:
     """The settings that change what the target model saves for a given input."""
     layers = getattr(args, "aux_hidden_states_layers", None)
     engine = getattr(args, "inference_engine_type", None)
-    final_layer = None
-    if layers is None or engine == "vllm":
+    layer_limit = None
+    if layers is None or engine in _LAYER_LIMIT_OFFSETS:
         depth = get_target_num_hidden_layers(args)
         if layers is None:
             if not depth:
@@ -405,8 +410,8 @@ def capture_settings(args) -> dict[str, Any]:
                     "inference.aux_hidden_states_layers."
                 )
             layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
-        if depth and engine == "vllm":
-            final_layer = depth - 1  # vLLM saves it as the last hidden state, not with the others.
+        if depth and engine in _LAYER_LIMIT_OFFSETS:
+            layer_limit = depth + _LAYER_LIMIT_OFFSETS[engine]
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):
         options = OmegaConf.to_container(options, resolve=True)
@@ -417,7 +422,7 @@ def capture_settings(args) -> dict[str, Any]:
         # Hashed, because options can hold secrets such as an access token.
         "engine": {
             "type": engine,
-            "final_layer": final_layer,
+            "layer_limit": layer_limit,
             "extra_args": {
                 str(name): hashlib.sha256(
                     json.dumps(value, sort_keys=True, default=str).encode()
@@ -469,13 +474,25 @@ def input_digest(
 
 
 def _saved_layers(capture: dict[str, Any]) -> list[int]:
-    """The configured layers without those that the engine did not save with the others.
-
-    That is vLLM's final layer and any number past it, which vLLM drops.
-    """
-    final_layer = (capture.get("engine") or {}).get("final_layer")
+    """The configured layers that the engine saves together."""
+    limit = (capture.get("engine") or {}).get("layer_limit")
     layers = capture["aux_hidden_states_layers"]
-    return [layer for layer in layers if final_layer is None or layer < final_layer]
+    return [layer for layer in layers if limit is None or layer < limit]
+
+
+def check_draft_layers(capture: dict[str, Any], draft, *, source: str = "This capture") -> None:
+    """Reject a capture with another number of layers than an EAGLE3 draft takes."""
+    engine = capture.get("engine") or {}
+    if draft is None or hasattr(draft, "target_layer_ids"):
+        return  # DFlash-family drafts name their layers.
+    if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
+        return  # The target depth is unknown, and so is the number of saved layers.
+    saved, takes = _saved_layers(capture), eagle3_num_aux_layers(draft)
+    if len(saved) != takes:
+        raise ValueError(
+            f"{source} holds hidden states of {len(saved)} layers ({saved}), but the draft model "
+            f"takes {takes}. Check inference.aux_hidden_states_layers"
+        )
 
 
 def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
@@ -486,19 +503,22 @@ def check_training_capture(dataset: OfflineDataset, args) -> list[str]:
     recorded = dataset.metadata.get("capture")
     if recorded is None:
         return []
+    engine = dict(recorded.get("engine") or {})
+    if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
+        # The capture could not read the target config, or is older than this field.
+        depth = get_target_num_hidden_layers(args)
+        if depth:
+            engine["layer_limit"] = depth + _LAYER_LIMIT_OFFSETS[engine["type"]]
+        recorded = {**recorded, "engine": engine}
     # A config that names no layers trains on whichever ones were captured.
     configured = [int(layer) for layer in getattr(args, "aux_hidden_states_layers", None) or []]
     expected, captured = configured, _saved_layers(recorded)
     draft = getattr(args, "draft_model_config_obj", None)
+    check_draft_layers(recorded, draft, source=f"Offline dataset {dataset.root}")
     if not hasattr(draft, "target_layer_ids"):
-        # EAGLE3 trains on what the engine saved for the list, if the number fits. DFlash-family
-        # drafts need every layer that target_layer_ids names.
+        # EAGLE3 trains on what the engine saved for the list. DFlash-family drafts need every
+        # layer that target_layer_ids names.
         expected = _saved_layers({**recorded, "aux_hidden_states_layers": configured})
-        if draft is not None and len(captured) != eagle3_num_aux_layers(draft):
-            raise ValueError(
-                f"Offline dataset {dataset.root} holds hidden states of {len(captured)} layers "
-                f"({captured}), but the draft model takes {eagle3_num_aux_layers(draft)}"
-            )
     if configured and captured != expected:
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
