@@ -1,6 +1,7 @@
 """Tests for the offline dataset, saver, and replay contract."""
 
 import ctypes
+import json
 from argparse import Namespace
 from queue import Queue
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from torchspec.offline.dataset import (
 def _args(tmp_path, **overrides):
     values = {
         "offline_data_path": str(tmp_path),
-        "target_model_path": "target/model",
+        "target_model_path": "/models/target/model",
         "target_model_backend": "sglang",
         "inference_engine_type": "sgl",
         "last_hidden_states_prenorm": False,
@@ -304,6 +305,41 @@ def test_a_failing_config_class_keeps_the_dataset_a_capture_would_overwrite(tmp_
         pytest.raises(ImportError, match="missing package"),
     ):
         # The engine would fail on the same error, after the old samples are gone.
+        generate.materialize(args, str(tmp_path), overwrite=True)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    ("engine", "layers", "reason"),
+    [
+        *((engine, [1, 1, 2], "repeated") for engine in ("hf", "sgl", "vllm", "trtllm")),
+        ("vllm", [17, 1, 32], "ascending order"),
+        *((engine, [1, 17, 36], "cannot capture") for engine in ("hf", "sgl", "tokenspeed")),
+        *((engine, [-1, 1, 17], "cannot capture") for engine in ("hf", "tokenspeed")),
+        *((engine, [-2, 1, 17], "cannot capture") for engine in ("sgl", "vllm")),
+    ],
+)
+def test_layers_the_engine_cannot_capture_keep_the_dataset_to_overwrite(
+    tmp_path, engine, layers, reason
+):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, "pt")
+    writer.close()
+    args.target_model_path = str(tmp_path / "model")
+    (tmp_path / "model").mkdir()
+    (tmp_path / "model" / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
+    args.inference_engine_type = engine
+    args.aux_hidden_states_layers = layers
+    args.offline_storage_backend = "pt"
+    args.offline_checksum = False
+    before = sorted(tmp_path.rglob("*"))
+    with (
+        patch.object(generate, "_get_draft_model_config", return_value=SimpleNamespace()),
+        patch.object(generate, "_validate_and_configure_dflash"),
+        patch.object(generate, "_ensure_ray_initialized", side_effect=RuntimeError("too late")),
+        pytest.raises(ValueError, match=reason),
+    ):
         generate.materialize(args, str(tmp_path), overwrite=True)
     assert sorted(tmp_path.rglob("*")) == before
 
@@ -626,8 +662,8 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
         with pytest.raises(RuntimeError, match="inference started"):
             generate.materialize(args, str(tmp_path), allow_changed_input=True)
 
-        args.target_model_path = "other/model"
-        with pytest.raises(ValueError, match="target_model_path was 'target/model'"):
+        args.target_model_path = "/models/other/model"
+        with pytest.raises(ValueError, match="target_model_path was '/models/target/model'"):
             generate.materialize(args, str(tmp_path))
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
 

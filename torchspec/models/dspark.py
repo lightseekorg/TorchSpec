@@ -73,7 +73,6 @@ class DSparkModel(DFlashModel):
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
-        # Keep this import local to avoid a cycle through the training config.
 
         validate_dspark_loss_weights(
             self.ce_loss_alpha,

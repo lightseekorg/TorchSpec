@@ -105,12 +105,14 @@ unnoticed, as does changing an image or video behind an unchanged URL. Samples t
 decoded videos are not checked. A different inference engine or `extra_args` only gives
 a warning, because most engine options do not change the results. Changing the
 engine stops the resume if the new one would save other layers for the same list, if the list
-is not in ascending order, or if one of them is vLLM or TensorRT-LLM and the target config
-could not be read. Captures made before these checks existed resume with a warning.
+is not in ascending order, or if one of them is vLLM or TensorRT-LLM and the number of
+target layers was not recorded or could not be read. Captures made before these checks existed resume with a warning.
 
 Training stops if the capture holds other layers than the training config expects, or
 another number of layers than an EAGLE3 draft takes. The number is also checked before a
-capture starts. Training only warns when the target model path differs, because the same model can have another
+capture starts, and so is the list itself: no engine takes repeated layers or layers
+that the target model does not have, except that vLLM and TensorRT-LLM drop too high ones. vLLM
+needs ascending order. Training only warns when the target model path differs, because the same model can have another
 path on the training machine.
 
 ### Optional checksums

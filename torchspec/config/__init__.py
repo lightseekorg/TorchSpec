@@ -23,8 +23,8 @@ from typing import Any
 
 from torchspec.config.train_config import Config, config_to_flat_args, load_config
 
-# Loaded on first use. preflight loads the draft models, which patch CUTLASS, and the inference
-# engines import this package.
+# Loaded on first use. preflight loads the draft models, which patch CUTLASS, and importing an
+# inference engine imports this package. An engine can still load them later, with its arguments.
 _PREFLIGHT_EXPORTS = (
     "CheckpointPlan",
     "PreflightEntry",
