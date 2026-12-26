@@ -429,7 +429,7 @@ def test_resume_does_not_change_engine_without_the_target_depth(tmp_path, before
         )
 
     _open(tmp_path / "data", "pt", args(before))
-    with pytest.raises(ValueError, match="target config could not be read"):
+    with pytest.raises(ValueError, match="target depth was not recorded or could not be read"):
         _open(tmp_path / "data", "pt", args(now))
     _open(tmp_path / "data", "pt", args(before))
 
@@ -445,16 +445,19 @@ def test_training_check_survives_a_failing_config_class(tmp_path, error, local_f
     assert str(error) in warning
 
 
-def test_trtllm_does_not_take_repeated_layers(tmp_path):
+@pytest.mark.parametrize("local_files_only", [True, False])
+def test_a_layer_mismatch_names_the_config_error_behind_it(tmp_path, local_files_only):
     args = _args(
         target_model_path=str(tmp_path),
-        aux_hidden_states_layers=[1, 1, 2],
-        inference_engine_type="trtllm",
+        aux_hidden_states_layers=[1, 17, 32, 35],  # vLLM saves 35 apart if it is the final layer.
+        inference_engine_type="vllm",
     )
-    with pytest.raises(ValueError, match="repeated layers"):
-        capture_settings(args)
-    args.inference_engine_type = "hf"
-    capture_settings(args)
+    dataset = _open(tmp_path / "data", "pt", args)
+    args.aux_hidden_states_layers = [1, 17, 31]
+    error = ImportError("missing package")
+    with patch("torchspec.utils.misc.AutoConfig.from_pretrained", side_effect=error):
+        with pytest.raises(ValueError, match="training expects layers .*missing package"):
+            check_training_capture(dataset, args, local_files_only=local_files_only)
 
 
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):

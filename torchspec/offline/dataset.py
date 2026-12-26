@@ -193,7 +193,8 @@ class OfflineDataset:
         if not changed and not same_engine and no_depth:
             changed.append(
                 f"the engine was {engines[0]} and is now {engines[1]}, and which layers "
-                f"{no_depth[0]} saves is not known, because the target config could not be read"
+                f"{no_depth[0]} saves is not known, because the target depth was not recorded or could "
+                "not be read"
             )
         if not changed and not same_engine and saved[1] != sorted(saved[1]):
             # Some engines save the layers in the order of the list, and others sort them.
@@ -439,10 +440,16 @@ def capture_settings(args) -> dict[str, Any]:
             layers = default_eagle3_aux_layer_ids(depth)  # What the engines then capture.
         if depth and engine in _LAYER_LIMIT_OFFSETS:
             layer_limit = depth + _LAYER_LIMIT_OFFSETS[engine]
-    if engine == "trtllm" and len(set(layers)) != len(layers):
+    # Checked here because an engine fails only after an overwrite has deleted the old dataset.
+    if len(set(layers)) != len(layers):
         raise ValueError(
-            f"inference.aux_hidden_states_layers has repeated layers ({list(layers)}), which "
-            "TensorRT-LLM saves only once"
+            f"inference.aux_hidden_states_layers has repeated layers ({list(layers)}), and the "
+            "engines save each layer only once"
+        )
+    if engine == "vllm" and list(layers) != sorted(layers):
+        raise ValueError(
+            "inference.aux_hidden_states_layers must be in ascending order for vLLM, got "
+            f"{list(layers)}"
         )
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):
@@ -559,6 +566,7 @@ def check_training_capture(
         return []
     engine = dict(recorded.get("engine") or {})
     depth_unknown = False
+    config_error = ""
     warnings = []
     if engine.get("type") in _LAYER_LIMIT_OFFSETS and engine.get("layer_limit") is None:
         # The capture could not read the target config, or is older than this field.
@@ -568,9 +576,8 @@ def check_training_capture(
             # The model's own config code can raise anything. Nothing is deleted here, while a
             # capture stops on these errors before it overwrites a dataset.
             depth = None
-            warnings.append(
-                f"Could not read the config of target model {str(args.target_model_path)!r}: {error}"
-            )
+            config_error = f"Could not read the config of target model {str(args.target_model_path)!r}: {error}"
+            warnings.append(config_error)
         if depth:
             engine["layer_limit"] = depth + _LAYER_LIMIT_OFFSETS[engine["type"]]
         depth_unknown = not depth
@@ -600,6 +607,7 @@ def check_training_capture(
         raise ValueError(
             f"Offline dataset {dataset.root} holds hidden states of layers {captured}, but "
             f"training expects layers {configured}"
+            + (f". {config_error}" if config_error else "")  # Then this may be the real cause.
         )
     if recorded["target_model_path"] != str(args.target_model_path):
         # The same model often has another path on the training machine.

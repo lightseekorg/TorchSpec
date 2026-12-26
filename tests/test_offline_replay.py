@@ -308,6 +308,36 @@ def test_a_failing_config_class_keeps_the_dataset_a_capture_would_overwrite(tmp_
     assert sorted(tmp_path.rglob("*")) == before
 
 
+@pytest.mark.parametrize(
+    ("engine", "layers", "reason"),
+    [
+        *((engine, [1, 1, 2], "repeated") for engine in ("hf", "sgl", "vllm", "trtllm")),
+        ("vllm", [17, 1, 32], "ascending order"),
+    ],
+)
+def test_layers_the_engine_cannot_capture_keep_the_dataset_to_overwrite(
+    tmp_path, engine, layers, reason
+):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, "pt")
+    writer.close()
+    args.target_model_path = str(tmp_path / "model")
+    args.inference_engine_type = engine
+    args.aux_hidden_states_layers = layers
+    args.offline_storage_backend = "pt"
+    args.offline_checksum = False
+    before = sorted(tmp_path.rglob("*"))
+    with (
+        patch.object(generate, "_get_draft_model_config", return_value=SimpleNamespace()),
+        patch.object(generate, "_validate_and_configure_dflash"),
+        patch.object(generate, "_ensure_ray_initialized", side_effect=RuntimeError("too late")),
+        pytest.raises(ValueError, match=reason),
+    ):
+        generate.materialize(args, str(tmp_path), overwrite=True)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
 def test_a_failed_capture_startup_releases_the_dataset(tmp_path):
     from torchspec.offline import generate
 
