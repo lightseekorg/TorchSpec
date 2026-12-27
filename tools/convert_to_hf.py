@@ -246,10 +246,7 @@ def _extract_model_weights(
         if "draft_model." not in k:
             skipped_keys.append(k)
             continue
-        new_key = k.split("draft_model.")[-1]
-        if new_key in ("t2d", "d2t"):
-            continue
-        model_state[new_key] = v
+        model_state[k.split("draft_model.")[-1]] = v
 
     logger.info(
         "Extracted %d model weight keys (skipped %d non-draft keys)",
@@ -271,9 +268,30 @@ def _prepare_export_tensors(hf_model) -> dict[str, torch.Tensor]:
     return _remap_weight_keys(tensors)
 
 
-def _save_without_vocab_pruning(
-    hf_model, output_dir: str, raw_config: dict, vocab_size: int, export_for_vllm: bool = False
+def _check_vocab_mapping(hf_model) -> None:
+    """Refuse a pruned head whose rows cannot be tied to target tokens."""
+    d2t, t2d = getattr(hf_model, "d2t", None), getattr(hf_model, "t2d", None)
+    # Draft row i holds target token i + d2t[i], in the order t2d selects them. The buffers start
+    # as all zeros and all ones, which fails this check too.
+    if (
+        d2t is None
+        or t2d is None
+        or not torch.equal(torch.arange(len(d2t)) + d2t, t2d.nonzero().squeeze(1))
+    ):
+        raise ValueError(
+            "The checkpoint has a pruned lm_head but no valid d2t/t2d mapping, so its rows "
+            "cannot be matched to target tokens"
+        )
+
+
+def _save_as_trained(
+    hf_model,
+    output_dir: str,
+    raw_config: dict,
+    draft_vocab_size: int,
+    export_for_vllm: bool = False,
 ) -> None:
+    """Export the head as it is. If it was pruned during training, d2t and t2d come along."""
     version = _get_torchspec_version()
     export_config = _fixup_export_config(raw_config, export_for_vllm=export_for_vllm)
     tensors = _prepare_export_tensors(hf_model)
@@ -283,17 +301,17 @@ def _save_without_vocab_pruning(
         metadata={"torchspec_version": version},
     )
 
-    export_config["draft_vocab_size"] = vocab_size
+    export_config["draft_vocab_size"] = draft_vocab_size
     export_config["_torchspec_version"] = version
-    actual_dtype = next(iter(tensors.values())).dtype
+    actual_dtype = next(t.dtype for t in tensors.values() if t.is_floating_point())
     export_config["torch_dtype"] = str(actual_dtype).replace("torch.", "")
     with open(os.path.join(output_dir, "config.json"), "w") as f:
         json.dump(export_config, f, indent=2)
 
     logger.info(
-        "Model saved to %s (no vocab pruning, draft_vocab_size=%d)",
+        "Model saved to %s (lm_head as trained, draft_vocab_size=%d)",
         output_dir,
-        vocab_size,
+        draft_vocab_size,
     )
 
 
@@ -493,6 +511,10 @@ def _convert_fsdp_to_hf(
     cache_dir: Optional[str] = None,
 ) -> None:
     config = AutoDraftModelConfig.from_file(config_path)
+    with open(config_path) as f:
+        raw_config = json.load(f)
+    vocab_size = raw_config["vocab_size"]
+    trained_vocab_size = raw_config.get("draft_vocab_size") or vocab_size
     if prune_vocab and config.model_type == "qwen3_dflash2":
         raise ValueError(
             "DFlash2 vocabulary pruning is not supported because selector codebooks "
@@ -505,6 +527,12 @@ def _convert_fsdp_to_hf(
             raise ValueError(
                 f"{type(draft).__name__} has no lm_head of its own to prune: it uses the "
                 "target's. Drop --prune-vocab"
+            )
+        if trained_vocab_size != vocab_size:
+            raise ValueError(
+                f"This draft was already pruned during training (draft_vocab_size "
+                f"{trained_vocab_size} of {vocab_size}), and its head cannot be pruned "
+                "again. Drop --prune-vocab: the export keeps the head and its token mapping"
             )
 
     logger.info("Loading FSDP model from %s", input_dir)
@@ -521,26 +549,29 @@ def _convert_fsdp_to_hf(
 
     hf_model = AutoEagle3DraftModel.from_config(config)
 
-    ckpt_dtype = Counter(v.dtype for v in model_state.values()).most_common(1)[0][0]
+    ckpt_dtype = Counter(
+        v.dtype for v in model_state.values() if v.is_floating_point()
+    ).most_common(1)[0][0]
     final_dtype = output_dtype or ckpt_dtype
     logger.info("Checkpoint dtype: %s, output dtype: %s", ckpt_dtype, final_dtype)
     hf_model = hf_model.to(ckpt_dtype)
 
-    if config.model_type == "qwen3_dflash2":
-        missing, unexpected = hf_model.load_state_dict(model_state, strict=False)
-        allowed_missing = {"embed_tokens.weight"} if target_model_path else set()
-        invalid_missing = sorted(set(missing) - allowed_missing)
-        if invalid_missing or unexpected:
-            raise RuntimeError(
-                "DFlash2 checkpoint state does not match the configured model: "
-                f"missing={invalid_missing}, unexpected={sorted(unexpected)}"
-            )
-    else:
-        missing, unexpected = hf_model.load_state_dict(model_state, strict=False)
-        if missing:
-            logger.warning("Missing keys: %s", missing)
-        if unexpected:
-            logger.warning("Unexpected keys: %s", unexpected)
+    # A missing weight would be exported with random values, and an unexpected one dropped.
+    missing, unexpected = hf_model.load_state_dict(model_state, strict=False)
+    allowed_missing = {"embed_tokens.weight"} if target_model_path else set()
+    invalid_missing = sorted(set(missing) - allowed_missing)
+    if invalid_missing or unexpected:
+        hint = (
+            ". Pass --target-model-path to take embed_tokens from the target"
+            if "embed_tokens.weight" in invalid_missing
+            else ""
+        )
+        raise RuntimeError(
+            f"The checkpoint does not match the draft config {config_path}: "
+            f"missing={invalid_missing}, unexpected={sorted(unexpected)}{hint}"
+        )
+    if trained_vocab_size != vocab_size:
+        _check_vocab_mapping(hf_model)
 
     # Optionally override embed_tokens from target model.
     # Useful for older checkpoints where embed_tokens may not have been saved correctly.
@@ -566,11 +597,6 @@ def _convert_fsdp_to_hf(
 
     os.makedirs(output_dir, exist_ok=True)
 
-    with open(config_path) as f:
-        raw_config = json.load(f)
-    vocab_size = raw_config["vocab_size"]
-    config_draft_vocab_size = raw_config.get("draft_vocab_size") or vocab_size
-
     if (raw_config.get("efficient_lm_head_config") or {}).get("type") == "weighted_low_rank":
         # SGLang's EAGLE-4 loader weights the efficient lm_head SVD by per-token counts it
         # reads from token_frequency.npy beside the weights.
@@ -589,14 +615,12 @@ def _convert_fsdp_to_hf(
         np.save(os.path.join(output_dir, "token_frequency.npy"), counts)
 
     if not prune_vocab:
-        if config_draft_vocab_size != vocab_size:
-            raise ValueError(
-                f"draft_vocab_size ({config_draft_vocab_size}) != vocab_size ({vocab_size}) "
-                f"in {config_path}. This model was trained with vocabulary pruning. "
-                f"Use --prune-vocab to generate t2d/d2t token mappings during conversion."
-            )
-        _save_without_vocab_pruning(
-            hf_model, output_dir, raw_config, vocab_size, export_for_vllm=export_for_vllm
+        _save_as_trained(
+            hf_model,
+            output_dir,
+            raw_config,
+            trained_vocab_size,
+            export_for_vllm=export_for_vllm,
         )
         return
 

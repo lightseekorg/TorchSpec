@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file
 from transformers import AutoConfig
 
@@ -102,6 +103,85 @@ def test_pruned_export(tmp_path: Path, monkeypatch, draft_config, export_for_vll
         # vLLM numbers kimi_k2 layers from one.
         expected_config["eagle_config"] = {"eagle_aux_hidden_state_layer_ids": [3, 31, 59]}
     assert json.loads((output_dir / "config.json").read_text()) == expected_config
+
+
+def _pre_pruned_checkpoint(tmp_path, draft_config, kept):
+    """Save a draft with a pruned head the way training does, and return it with its paths."""
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({**draft_config, "draft_vocab_size": 4}))
+    config = AutoDraftModelConfig.from_file(str(config_path))
+    model = AutoEagle3DraftModel.from_config(config).to(torch.bfloat16)
+    if kept is not None:
+        t2d = torch.zeros(_VOCAB_SIZE, dtype=torch.bool)
+        t2d[kept] = True
+        model.set_vocab_buffers(kept - torch.arange(len(kept)), t2d)
+    state = {f"draft_model.{k}": v for k, v in model.state_dict().items()}
+    checkpoint = tmp_path / "checkpoint"
+    dcp.save({"model_state": {"model": state}}, checkpoint_id=str(checkpoint), no_dist=True)
+    return model, str(config_path), str(checkpoint)
+
+
+@pytest.mark.parametrize("draft_config", [_LLAMA, _KIMI_K2], ids=["llama", "kimi_k2"])
+def test_draft_pruned_during_training_is_exported_as_it_is(tmp_path: Path, draft_config):
+    kept = torch.tensor([5, 9, 20, 31])
+    model, config_path, checkpoint = _pre_pruned_checkpoint(tmp_path, draft_config, kept)
+    output_dir = tmp_path / "output"
+    convert_to_hf._convert_fsdp_to_hf(
+        config_path, checkpoint, str(output_dir), export_for_vllm=True
+    )
+
+    exported = load_file(str(output_dir / "model.safetensors"))
+    expected = convert_to_hf._remap_weight_keys(model.state_dict())
+    assert set(exported) == set(expected)
+    for key, value in expected.items():
+        assert exported[key].dtype == value.dtype and torch.equal(exported[key], value), key
+    # Serving engines map draft row i to target token i + d2t[i].
+    assert torch.equal(torch.arange(4) + exported["d2t"], kept)
+    assert exported["lm_head.weight"].shape[0] == 4
+
+    config = json.loads((output_dir / "config.json").read_text())
+    assert (config["draft_vocab_size"], config["torch_dtype"]) == (4, "bfloat16")
+
+
+def test_pruned_head_without_a_mapping_is_refused(tmp_path: Path):
+    _, config_path, checkpoint = _pre_pruned_checkpoint(tmp_path, _LLAMA, kept=None)
+    output_dir = tmp_path / "output"
+    with pytest.raises(ValueError, match="no valid d2t/t2d mapping"):
+        convert_to_hf._convert_fsdp_to_hf(config_path, checkpoint, str(output_dir))
+    assert not output_dir.exists()
+
+
+def test_pruned_head_is_not_pruned_again(tmp_path: Path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({**_LLAMA, "draft_vocab_size": 4}))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", None)  # refused before the load
+    with pytest.raises(ValueError, match="Drop --prune-vocab"):
+        convert_to_hf._convert_fsdp_to_hf(
+            str(config_path), "checkpoint", str(tmp_path / "output"), prune_vocab=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (lambda s: s.pop("fc.weight"), r"missing=\['fc.weight'\]"),
+        (lambda s: s.pop("d2t"), r"missing=\['d2t'\]"),
+        (lambda s: s.pop("embed_tokens.weight"), "Pass --target-model-path"),
+        (lambda s: s.update(other=torch.ones(1)), r"unexpected=\['other'\]"),
+    ],
+    ids=["weight", "mapping", "embedding", "unexpected"],
+)
+def test_checkpoint_must_match_the_config(tmp_path: Path, monkeypatch, change, error):
+    model, config_path, _ = _pre_pruned_checkpoint(tmp_path, _LLAMA, torch.tensor([5, 9, 20, 31]))
+    state = model.state_dict()
+    change(state)
+    monkeypatch.setattr(
+        convert_to_hf,
+        "_load_fsdp_state_dict",
+        lambda _: {f"model_state.model.draft_model.{k}": v for k, v in state.items()},
+    )
+    with pytest.raises(RuntimeError, match=error):
+        convert_to_hf._convert_fsdp_to_hf(config_path, "checkpoint", str(tmp_path / "output"))
 
 
 def _dflash_checkpoint(tmp_path, monkeypatch):

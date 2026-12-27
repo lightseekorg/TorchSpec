@@ -121,8 +121,6 @@ itself. Different outputs are reported and never fail the run.
 
 - DFlash and DSpark exports do not record the block size. Pass `--num-speculative-tokens`:
   `training.dflash_block_size` for DSpark, one less for DFlash.
-- Drafts trained with a pruned vocabulary (`draft_vocab_size` below `vocab_size`) cannot be
-  converted yet. An exported one can be benchmarked.
 - EAGLE-3 exports do not record custom `inference.aux_hidden_states_layers`. vLLM then uses its
   default layers, and acceptance drops without an error. Add `eagle_aux_hidden_state_layer_ids` to
   the exported `config.json` and benchmark that directory.
