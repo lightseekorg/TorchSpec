@@ -28,7 +28,7 @@ from torchspec.offline.shards import (
     SHARD_FILE,
     SHARD_INDEX_FILE,
     SHARD_PLAN_FILE,
-    inspect_shard,
+    SHARD_VERSION,
     read_shard,
     shard_digest,
     write_shard,
@@ -47,15 +47,49 @@ def _root(output_dir: str) -> Path:
 # The functions below run on the node that holds the shard.
 
 
+def _read_checked(path: Path, is_valid: Callable[[Any], bool]) -> tuple[Any, str | None]:
+    """Return the content of a JSON file, or None and what is wrong with it. It may be missing."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, None
+    except ValueError as exc:
+        return None, f"{path.name} is damaged: {exc}"
+    if not is_valid(value):
+        return None, f"{path.name} is damaged or of another version"
+    return value, None
+
+
+def _is_shard(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("version") == SHARD_VERSION
+        and isinstance(value.get("shard_id"), str)
+        and isinstance(value.get("digest"), str)
+    )
+
+
+def _is_plan(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.keys() >= {"capture_id", "revision", "shard_id", "shards"}
+        and isinstance(value["shards"], list)
+        and all(isinstance(entry, list) and len(entry) == 2 for entry in value["shards"])
+    )
+
+
 def _inspect(output_dir: str) -> dict[str, Any]:
     root = _root(output_dir)
     journal = root / "journal.log"
-    _shard, plan, damage = inspect_shard(output_dir)
+    # Separately, because the plan can name other shards even if the other file is damaged.
+    shard, shard_damage = _read_checked(root / SHARD_FILE, _is_shard)
+    plan, plan_damage = _read_checked(root / SHARD_PLAN_FILE, _is_plan)
     return {
         "address": get_current_node_ip(),
         "plan": plan,
-        "damage": damage,
-        "holds_shard": any((root / name).exists() for name in (SHARD_PLAN_FILE, SHARD_FILE)),
+        "shard_id": shard["shard_id"] if shard else None,
+        "damage": "; ".join(filter(None, (shard_damage, plan_damage))),
+        "holds_shard": bool(shard or plan or shard_damage or plan_damage),
         "has_dataset": (root / "dataset.json").exists(),
         # An overwrite leaves an empty journal behind.
         "has_samples": (root / "manifest.jsonl").exists()
@@ -238,10 +272,15 @@ class ShardedCapture:
             shard: address for plan in self.plans.values() for shard, address in plan["shards"]
         }
         present = {plan["shard_id"] for plan in self.plans.values()}
+        present |= {state["shard_id"] for state in found.values()}
         gone = {shard: home for shard, home in sorted(planned.items()) if shard not in present}
         if overwrite:
-            # The id of a damaged shard is unknown, but its node can still be cleared.
-            cleared = {self.addresses[node] for node in self.holders}
+            # If neither file of a node is readable, only its address can tell which shard it had.
+            cleared = {
+                self.addresses[node]
+                for node in self.holders
+                if node not in self.plans and found[node]["shard_id"] is None
+            }
             gone = {shard: home for shard, home in gone.items() if home not in cleared}
             if gone:
                 logger.warning(
@@ -259,7 +298,7 @@ class ShardedCapture:
 
     def _find_shards(self, found: dict[str, dict[str, Any]], planned: int, gone: dict) -> None:
         for node in self.holders:
-            if node not in self.plans:
+            if found[node]["damage"] or node not in self.plans:
                 damage = found[node]["damage"] or f"{SHARD_FILE} is there without {SHARD_PLAN_FILE}"
                 raise ValueError(
                     f"{self.output_dir} on node {self.addresses[node]} holds a shard that cannot "

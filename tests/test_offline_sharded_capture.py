@@ -988,13 +988,14 @@ def test_an_overwrite_with_another_list_deletes_the_old_shards(cluster, storage)
 
 
 @pytest.mark.parametrize("damaged", ["shard_plan.json", "shard.json"])
+@pytest.mark.parametrize("content", ['{"shard', '{"version": 1}', "[]"])
 @pytest.mark.parametrize("node", ["n1", "n2", "s0"])
-def test_a_damaged_shard_is_refused_until_an_overwrite_replaces_it(cluster, damaged, node):
+def test_a_damaged_shard_is_refused_until_an_overwrite_replaces_it(cluster, damaged, content, node):
     """``n1`` is an old storage node, ``n2`` the driver and ``s0`` a current storage node."""
     _add_storage(cluster)
     cluster.capture()
     cluster.capture(args=LABELS, overwrite=node == "s0")
-    (cluster.capture_dir(node) / damaged).write_text('{"shard')
+    (cluster.capture_dir(node) / damaged).write_text(content)
     files = cluster.files()
     with pytest.raises(ValueError, match=f"{cluster.nodes[node]} holds a shard that cannot be"):
         cluster.capture(args=LABELS)
@@ -1005,6 +1006,29 @@ def test_a_damaged_shard_is_refused_until_an_overwrite_replaces_it(cluster, dama
     assert not warning.called
     assert cluster.holders() == {"s0", "s1"}
     assert _locate(cluster, "n2") == ["s0", "s1"]
+
+
+def _overwrite_warnings(cluster):
+    with patch.object(sharded_capture.logger, "warning") as warning:
+        cluster.capture(overwrite=True)
+    return [call.args[0] % call.args[1:] for call in warning.call_args_list]
+
+
+def test_an_overwrite_names_absent_shards_even_if_its_own_is_damaged(cluster):
+    cluster.capture()
+    cluster.nodes, cluster.driver, cluster.engines = {"n3": "10.0.0.3"}, "n3", ["n3"]
+    (cluster.capture_dir("n3") / "shard.json").write_text('{"shard')
+    (warning,) = _overwrite_warnings(cluster)
+    assert re.search(r"shard-00-\w+ on node 10\.0\.0\.2, shard-01-\w+ on node 10\.0\.0\.1", warning)
+    assert "shard-02" not in warning
+
+
+def test_an_overwrite_names_an_absent_shard_whose_address_was_reused(cluster):
+    cluster.capture()
+    cluster.nodes["n1"] = cluster.nodes.pop("n3")
+    cluster.engines.remove("n3")
+    (warning,) = _overwrite_warnings(cluster)
+    assert re.search(r"Cannot delete shard-02-\w+ on node 10\.0\.0\.3\. ", warning)
 
 
 def test_an_overwrite_finishes_what_an_interrupted_one_left(cluster):
