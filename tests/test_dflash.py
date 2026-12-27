@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from transformers import LlamaConfig
 
 from torchspec.models.dflash import (
     DFlashModel,
@@ -25,6 +26,7 @@ from torchspec.models.draft.dflash import (
     DFlashDraftModel,
     build_target_layer_ids,
 )
+from torchspec.models.draft.moe import DraftMoE
 
 
 def _make_config(
@@ -919,6 +921,43 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
 
         self.assertEqual(denominator.item(), 4.0)
         torch.testing.assert_close(parameter.grad, torch.tensor([16.0]))
+
+
+class TestMoELoadBalancing(unittest.TestCase):
+    def test_a_step_of_any_trainer_moves_the_router_bias_once(self):
+        """The base training loop owns the update, so a DFlash trainer gets it too."""
+        # Importing the trainer needs Mooncake, which this module must load without.
+        from torchspec.training.dflash_trainer import DFlashTrainer
+
+        moe = DraftMoE(
+            LlamaConfig(
+                hidden_size=32,
+                enable_moe=True,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                moe_intermediate_size=16,
+                expert_bias_update_rate=0.5,
+            )
+        )
+        trainer = object.__new__(DFlashTrainer)
+        trainer.model = trainer.draft_model = moe
+        trainer.optimizer = mock.Mock()
+        trainer.prof = mock.Mock(iterate_train_actor=lambda batches: batches)
+        trainer.global_step = 0
+        trainer._enable_perf_metrics = False
+        trainer.save_debug_train_data = None
+        trainer._iter_batches_from_queue = lambda n: iter(torch.randn(n, 20, 32))
+        trainer._train_step = lambda batch, **_: {"loss": moe(batch)}
+        loads = []
+        trainer._aggregate_metrics = lambda *_, **__: loads.append(moe.gate.load.clone()) or {}
+
+        with mock.patch("torch.cuda.Event"):
+            trainer._train_core_from_queue(step=1, num_batches=2)
+
+        bias = moe.gate.e_score_correction_bias
+        self.assertGreater(int((bias != 0).sum()), 0)
+        self.assertTrue(torch.equal(bias.abs(), 0.5 * (bias != 0).float()))
+        self.assertEqual(int(loads[0].sum()), 0)
 
 
 class TestDFlashVerifierNorm(unittest.TestCase):

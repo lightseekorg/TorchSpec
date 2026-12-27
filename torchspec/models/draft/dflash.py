@@ -40,6 +40,7 @@ from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
 
 from torchspec.models.draft.llama3_eagle import build_rotary_embedding
+from torchspec.models.draft.moe import build_mlp
 from torchspec.models.ops.flex_attention import compile_friendly_flex_attention
 from torchspec.models.ops.rope import _normalize_rope_scaling
 
@@ -296,7 +297,7 @@ class DFlashDecoderLayer(nn.Module):
     def __init__(self, config: PretrainedConfig):
         super().__init__()
         self.self_attn = self.attention_class(config)
-        self.mlp = DFlashMLP(config)
+        self.mlp = build_mlp(config, DFlashMLP)
         self.input_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 

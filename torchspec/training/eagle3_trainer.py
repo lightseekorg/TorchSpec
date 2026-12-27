@@ -26,7 +26,6 @@ import torch.distributed as dist
 
 from torchspec import AutoDraftModelConfig, AutoEagle3DraftModel, Eagle3Model
 from torchspec.models.anchored_eagle3 import AnchoredEagle3Model
-from torchspec.models.draft.eagle4_moe import Eagle4Router
 from torchspec.models.draft.llama3_eagle import _has_cute_dsl, warmup_flash_attention_masked
 from torchspec.models.eagle3 import compute_lazy_target_padded, compute_target_p_padded
 from torchspec.models.target.target_utils import load_synced_target_lm_head
@@ -482,12 +481,6 @@ class Eagle3Trainer(Trainer):
     ) -> dict | DeferredTrainMetrics:
         if not all_step_metrics:
             return {}
-
-        # Runs once per optimizer step, on every rank.
-        for router in (m for m in self.draft_model.modules() if isinstance(m, Eagle4Router)):
-            imbalance = router.update_bias()
-            if step % 50 == 0:
-                logger.info(f"step {step}: MoE max/mean expert load {imbalance:.2f}")
 
         avg_vlosses = torch.stack([m["vlosses"] for m in all_step_metrics]).mean(dim=0)
         # Weight by acc_counts instead of averaging per-accumulation-step accuracies

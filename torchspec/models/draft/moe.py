@@ -1,0 +1,306 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Mixture-of-experts MLP shared by the draft models.
+
+``build_mlp`` is the only entry point a decoder layer needs: it returns the draft's dense MLP,
+or a ``DraftMoE`` when the config sets ``enable_moe``. The config names are those of published
+EAGLE-4 drafts. EAGLE-4 loaders read the latent layout, one key per expert, which
+``split_latent_experts`` writes; the packed ``sparse_swiglu`` weights are exported as trained.
+
+A new router score is an entry in ``SCORE_FUNCTIONS``; a new expert nonlinearity goes in
+``ExpertBank.activate``. ``expert_bias_update_rate: 0`` freezes the selection bias.
+"""
+
+import re
+from collections import defaultdict
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import LlamaConfig
+from transformers.activations import ACT2FN
+
+SPARSE_MOE = "sparse_swiglu"
+LATENT_MOE = "nemotron_latent_relu2"
+SCORE_FUNCTIONS = {"sigmoid": torch.sigmoid}
+
+_PACKED_LATENT = re.compile(r"(.*\.experts)\.(up_proj|down_proj)")
+_PER_EXPERT_LATENT = re.compile(r"(.*\.experts)\.(\d+)\.(up_proj|down_proj)\.weight")
+
+
+def validate_moe_config(config) -> None:
+    """Reject MoE settings the draft would otherwise ignore or misread.
+
+    ``enable_moe`` is the only switch. Expert counts and sizes without it are not an error,
+    because ``DeepseekV3Config`` fills them in for every draft.
+    """
+    if not getattr(config, "enable_moe", False):
+        return
+    if not isinstance(config, LlamaConfig):
+        raise ValueError(
+            f"enable_moe is not supported for {type(config).__name__} drafts, only for Llama-style "
+            "EAGLE drafts. Earlier versions ignored it and trained a dense MLP; remove enable_moe "
+            "to keep that."
+        )
+
+    def positive(name):
+        value = getattr(config, name, None)
+        if not isinstance(value, int) or value < 1:
+            raise ValueError(f"enable_moe needs a positive integer {name}, got {value!r}")
+        return value
+
+    def one_of(name, default, choices):
+        value = getattr(config, name, None) or default
+        if value not in choices:
+            raise ValueError(f"Unsupported {name}={value!r}, expected one of {sorted(choices)}")
+        return value
+
+    n, top_k = positive("n_routed_experts"), positive("num_experts_per_tok")
+    positive("moe_intermediate_size")
+    one_of("scoring_func", "sigmoid", SCORE_FUNCTIONS)
+    one_of("topk_method", "noaux_tc", ("noaux_tc",))
+    if one_of("moe_architecture", SPARSE_MOE, (SPARSE_MOE, LATENT_MOE)) == LATENT_MOE:
+        positive("moe_latent_size")
+        if getattr(config, "n_shared_experts", None):
+            positive("moe_shared_expert_intermediate_size")
+
+    n_group = getattr(config, "n_group", None) or 1
+    topk_group = getattr(config, "topk_group", None) or n_group
+    # Groups are ranked by their two best experts, so each needs at least two.
+    if n % n_group or topk_group > n_group or (n_group > 1 and n // n_group < 2):
+        raise ValueError(
+            f"n_routed_experts={n} cannot be routed as topk_group={topk_group} of n_group={n_group}"
+        )
+    if top_k > n // n_group * topk_group:
+        raise ValueError(
+            f"num_experts_per_tok={top_k} exceeds the {n // n_group * topk_group} experts a token "
+            "can reach"
+        )
+
+
+def build_mlp(config, dense_cls) -> nn.Module:
+    """The MLP of one draft decoder layer: ``dense_cls``, or a MoE when the config enables it."""
+    validate_moe_config(config)
+    return DraftMoE(config) if getattr(config, "enable_moe", False) else dense_cls(config)
+
+
+class ExpertRouter(nn.Module):
+    """DeepSeek-V3 router whose expert-selection bias balances load without a loss."""
+
+    def __init__(self, config):
+        super().__init__()
+        n = config.n_routed_experts
+        self.top_k = config.num_experts_per_tok
+        self.n_group = getattr(config, "n_group", None) or 1
+        self.topk_group = getattr(config, "topk_group", None) or self.n_group
+        self.norm_topk_prob = getattr(config, "norm_topk_prob", True)
+        self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
+        self.score = SCORE_FUNCTIONS[getattr(config, "scoring_func", None) or "sigmoid"]
+        self.weight = nn.Parameter(
+            nn.init.normal_(torch.empty(n, config.hidden_size), std=config.initializer_range)
+        )
+        self.register_buffer("e_score_correction_bias", torch.zeros(n))
+        self.register_buffer("load", torch.zeros(n, dtype=torch.long), persistent=False)
+        self.update_rate = getattr(
+            config,
+            "expert_bias_update_rate",
+            getattr(config, "moe_router_bias_update_rate", 1e-3),
+        )
+
+    def _apply(self, fn, recurse=True):
+        # The bias stays fp32 through model.to(bf16): bf16 cannot take 1e-3 steps past |0.25|.
+        super()._apply(fn, recurse)
+        self.e_score_correction_bias = self.e_score_correction_bias.float()
+        return self
+
+    def forward(self, x):
+        """Top-k experts per token and their fp32 combine weights."""
+        scores = self.score(F.linear(x.float(), self.weight.float()))
+        biased = scores + self.e_score_correction_bias
+
+        # Group-limited routing keeps the topk_group groups with the best top-2 biased scores.
+        if self.n_group > 1:
+            groups = biased.unflatten(-1, (self.n_group, -1))
+            best = groups.topk(2, dim=-1).values.sum(-1).topk(self.topk_group, dim=-1).indices
+            dropped = torch.ones_like(groups[..., 0], dtype=torch.bool).scatter_(1, best, False)
+            biased = groups.masked_fill(dropped[..., None], float("-inf")).flatten(1)
+
+        # The bias only selects experts; the unbiased scores weight them.
+        idx = biased.topk(self.top_k, dim=-1).indices
+        weights = scores.gather(1, idx)
+        if self.norm_topk_prob:
+            weights = weights / weights.sum(-1, keepdim=True)
+        return idx, weights * self.routed_scaling_factor
+
+
+@torch.no_grad()
+def update_router_biases(model: nn.Module) -> torch.Tensor | None:
+    """Step every router's bias towards balanced load; call once per optimizer step.
+
+    Returns each router's max / mean expert load since the last call, or None without a router.
+    All ranks must call it, since the loads are summed over them.
+    """
+    routers = [m for m in model.modules() if isinstance(m, ExpertRouter)]
+    if not routers:
+        return None
+    load = torch.stack([router.load for router in routers]).float()
+    if dist.is_initialized():
+        dist.all_reduce(load)
+    mean = load.mean(-1, keepdim=True)
+
+    # Under-loaded experts step up, over-loaded ones down.
+    for router, step in zip(routers, (mean - load).sign()):
+        router.e_score_correction_bias += router.update_rate * step
+        router.load.zero_()
+    return load.amax(-1) / mean.squeeze(-1)
+
+
+class ExpertBank(nn.Module):
+    """All routed experts packed into two weights, run as one grouped GEMM per projection.
+
+    SwiGLU experts are stored as w13 (gate | up) and w2, latent ReLU^2 ones as up and down.
+    """
+
+    def __init__(self, config, width, latent):
+        super().__init__()
+        self.gated = not latent
+        self.act_fn = ACT2FN[config.hidden_act]
+        self.weight_names = ("up_proj", "down_proj") if latent else ("w13_weight", "w2_weight")
+        n, inter = config.n_routed_experts, config.moe_intermediate_size
+        up = torch.empty(n, inter if latent else 2 * inter, width)
+        up = nn.Parameter(nn.init.normal_(up, std=config.initializer_range))
+        # Zero down projections make a new routed bank a no-op, so an upcycled draft starts
+        # from its dense output.
+        down = nn.Parameter(torch.zeros(n, width, inter))
+        # Sorted by name: saved optimizer state and gradient clipping follow parameter order.
+        for name, weight in sorted(zip(self.weight_names, (up, down)), key=lambda item: item[0]):
+            self.register_parameter(name, weight)
+
+    def activate(self, inner):
+        if not self.gated:
+            return self.act_fn(inner)
+        gate, value = inner.chunk(2, dim=-1)
+        return self.act_fn(gate) * value
+
+    def forward(self, x, idx, weights, counts):
+        """Sum over each token's experts ``idx`` [T, k], weighted by ``weights`` [T, k].
+
+        ``counts`` is the number of (token, slot) pairs per expert.
+        """
+        # Pairs sorted by expert feed the grouped GEMMs.
+        order = idx.flatten().argsort()
+        tokens = order // idx.shape[1]
+        offs = counts.cumsum(0).int()
+        up, down = (getattr(self, name) for name in self.weight_names)
+        inner = self.activate(F.grouped_mm(x[tokens], up.transpose(1, 2), offs=offs))
+        out = F.grouped_mm(inner, down.transpose(1, 2), offs=offs)
+
+        # Weight each expert output and sum it back onto its token.
+        out = out * weights.flatten()[order, None].to(out.dtype)
+        return x.new_zeros(x.shape).index_add_(0, tokens, out)
+
+
+class SharedExpert(nn.Module):
+    def __init__(self, hidden_size, intermediate_size, act_fn, gated):
+        super().__init__()
+        if gated:
+            self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.act_fn = act_fn
+
+    def forward(self, x):
+        h = self.up_proj(x)
+        gated = hasattr(self, "gate_proj")
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * h if gated else self.act_fn(h))
+
+
+class DraftMoE(nn.Module):
+    """``sparse_swiglu`` (default) or ``nemotron_latent_relu2`` MoE replacing the dense MLP."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.latent = getattr(config, "moe_architecture", None) == LATENT_MOE
+        hidden, inter = config.hidden_size, config.moe_intermediate_size
+        width = config.moe_latent_size if self.latent else hidden
+
+        self.gate = ExpertRouter(config)
+        self.experts = ExpertBank(config, width, self.latent)
+
+        # Latent experts run between these projections.
+        if self.latent:
+            self.fc1_latent_proj = nn.Linear(hidden, width, bias=False)
+            self.fc2_latent_proj = nn.Linear(width, hidden, bias=False)
+
+        # n_shared_experts are folded into one full-width expert.
+        n_shared = getattr(config, "n_shared_experts", None) or 0
+        shared_inter = (
+            config.moe_shared_expert_intermediate_size if self.latent and n_shared else inter
+        )
+        self.shared_experts = (
+            SharedExpert(
+                hidden, shared_inter * n_shared, ACT2FN[config.hidden_act], gated=not self.latent
+            )
+            if n_shared
+            else None
+        )
+
+    def forward(self, hidden_states):
+        x = hidden_states.reshape(-1, hidden_states.shape[-1])
+        idx, weights = self.gate(x)
+        counts = torch.bincount(idx.flatten(), minlength=self.gate.weight.shape[0])
+        if self.training:
+            self.gate.load += counts
+
+        h = self.fc1_latent_proj(x) if self.latent else x
+        out = self.experts(h, idx, weights, counts)
+        if self.latent:
+            out = self.fc2_latent_proj(out)
+        if self.shared_experts is not None:
+            out = out + self.shared_experts(x)
+        return out.view_as(hidden_states)
+
+
+def split_latent_experts(tensors: dict) -> dict:
+    """Packed latent experts to the one-key-per-expert layout EAGLE-4 loaders read."""
+    out = {}
+    for key, value in tensors.items():
+        m = _PACKED_LATENT.fullmatch(key)
+        out.update(
+            {f"{m[1]}.{i}.{m[2]}.weight": w.clone() for i, w in enumerate(value)}
+            if m
+            else {key: value}
+        )
+    return out
+
+
+def stack_latent_experts(tensors: dict) -> dict:
+    """Inverse of ``split_latent_experts``."""
+    out, groups = {}, defaultdict(dict)
+    for key, value in tensors.items():
+        m = _PER_EXPERT_LATENT.fullmatch(key)
+        if m:
+            groups[f"{m[1]}.{m[3]}"][int(m[2])] = value
+        else:
+            out[key] = value
+    out.update({k: torch.stack([g[i] for i in sorted(g)]) for k, g in groups.items()})
+    return out

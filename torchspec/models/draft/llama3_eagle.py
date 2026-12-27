@@ -32,7 +32,7 @@ from transformers.activations import ACT2FN
 from transformers.models.llama.configuration_llama import LlamaConfig
 
 from torchspec.models.draft.base import Eagle3DraftModel, build_lm_head, draft_sliding_window
-from torchspec.models.draft.eagle4_moe import Eagle4MoE
+from torchspec.models.draft.moe import build_mlp
 from torchspec.models.ops.flex_attention import (
     compile_friendly_flex_attention,
     eagle3_block_mask,
@@ -2472,7 +2472,7 @@ class LlamaDecoderLayer(nn.Module):
             raise ValueError(f"Unknown attention backend {attention_backend}")
 
         self.attention_backend = attention_backend
-        self.mlp = Eagle4MoE(config) if getattr(config, "enable_moe", False) else LlamaMLP(config)
+        self.mlp = build_mlp(config, LlamaMLP)
         self.hidden_norm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.input_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
