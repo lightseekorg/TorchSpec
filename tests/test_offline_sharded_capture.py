@@ -466,6 +466,21 @@ def test_an_overwrite_keeps_every_node_locked_until_the_last_is_cleared(cluster)
     assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
 
 
+def test_an_overwrite_also_locks_a_shard_without_a_journal(cluster):
+    """Another capture has created the shard, but its saver has not started to write."""
+    cluster.capture(storage="segment")
+    (cluster.capture_dir("n1") / "journal.log").unlink()
+    clear, writer = sharded_capture.clear_dataset, OfflineDataset(cluster.capture_dir("n1"))
+
+    def clear_as_the_saver_starts(root, fd):
+        with pytest.raises(RuntimeError, match="Another process is writing"):
+            writer.open_writer()
+        clear(root, fd)
+
+    with patch.object(sharded_capture, "clear_dataset", clear_as_the_saver_starts):
+        assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
+
+
 def test_a_node_lost_before_all_are_locked_deletes_nothing(cluster):
     cluster.capture(storage="segment")
     files = cluster.files()
@@ -889,7 +904,8 @@ def test_nodes_that_join_during_the_wait_for_gpus_are_part_of_an_overwrite(clust
     assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
     assert cluster.ids("n9") == ALL_IDS
     assert cluster.holders() == {"n9"}
-    assert not [path for path in cluster.files() if path.is_relative_to(cluster.disk("n3"))]
+    left = {path.name: data for path, data in cluster.files().items() if "n3" in path.parts}
+    assert left == {"journal.log": b""}  # It carried the lock.
 
 
 def test_nodes_that_return_during_the_wait_for_gpus_have_their_input_checked(cluster):

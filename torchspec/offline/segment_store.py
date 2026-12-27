@@ -123,15 +123,13 @@ def _delete_manifest(root: Path) -> None:
             raise
 
 
-def lock_dataset(root: Path) -> int | None:
-    """Take the writer lock of a dataset until the returned descriptor is closed.
+def lock_dataset(root: Path) -> int:
+    """Take the writer lock of a directory until the returned descriptor is closed.
 
-    Returns None if there is no lock to take, as for ``pt`` storage or a new directory.
+    Creates the journal if there is none yet, or a capture that is about to do so would not
+    notice the lock. An empty journal means nothing on its own, so it may stay.
     """
-    try:
-        return _open_locked_journal(root, create=False)
-    except FileNotFoundError:
-        return None
+    return _open_locked_journal(root, create=True)
 
 
 def clear_dataset(root: Path, fd: int | None = None) -> None:
@@ -142,12 +140,14 @@ def clear_dataset(root: Path, fd: int | None = None) -> None:
     The journal is emptied but stays: it carries the writer lock, and with a new file, two
     processes could each hold a lock on the same dataset.
     """
-    own_fd = lock_dataset(root) if fd is None else None
-    fd = own_fd if fd is None else fd
+    own_fd = None
     if fd is None:
-        _delete_manifest(root)
-        shutil.rmtree(root)
-        return
+        try:
+            fd = own_fd = _open_locked_journal(root, create=False)
+        except FileNotFoundError:
+            _delete_manifest(root)
+            shutil.rmtree(root)
+            return
     try:
         # First, so an interrupted delete does not leave a dataset that lists missing samples.
         os.ftruncate(fd, 0)
