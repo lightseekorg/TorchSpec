@@ -154,7 +154,7 @@ def _replace_old_dataset(old: OldDataset, options: dict, new_bytes: int) -> Offl
     old.check(new_bytes)
     old.clear()
     old.check_empty()
-    create_new_dataset(old.root, options)
+    create_new_dataset(old.root, options, is_locked=True)
     return OfflineDataset(old.root)
 
 
@@ -166,7 +166,7 @@ def _give_up_overwrite(old: OldDataset | ShardedCapture | None, output_dir: str)
     if old is not None and old.cleared:
         logger.error(
             "The old data at %s is deleted. If no other capture uses that path now, run this one "
-            "again without --overwrite.",
+            "again without --overwrite, unless that run asks for it.",
             output_dir,
         )
     elif old is not None and old.deleting:
@@ -438,7 +438,7 @@ def materialize(
                         # The new sample waits in memory, so old and new need not both fit on the
                         # disk, and a capture that cannot start deletes nothing.
                         if sharded:
-                            dataset.replace_old(*savers.receive_first(split))
+                            dataset.replace_old(savers.receive_first(split))
                         else:
                             new_bytes = ray.get(saver.receive_from_queue.remote(split))
                             dataset = _replace_old_dataset(old, options, new_bytes)

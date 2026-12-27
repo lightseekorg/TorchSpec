@@ -285,7 +285,7 @@ def train_async_no_generation(args):
                     "loaded draft weights, so no mapping is computed for this dataset"
                 )
             elif getattr(args, "inference_engine_type", None) == "offline":
-                vocab_mapping = load_vocab_mapping(args.offline_data_path)
+                vocab_mapping = load_vocab_mapping(offline_dataset)
             else:
                 logger.info(
                     f"Computing vocab mapping on controller "

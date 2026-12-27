@@ -216,8 +216,7 @@ class OldDataset:
     def check_empty(self) -> None:
         """Raise an error if another capture has created files since :meth:`clear`.
 
-        Not every capture looks at the lock before it writes its first files. One that the lock
-        refused can leave an empty directory, which does not matter.
+        A capture can look for the lock before there is one, or write a shard plan without a look.
         """
         names = ("dataset.json", "manifest.jsonl", "shard.json", "shards.json", "shard_plan.json")
         if any(os.path.lexists(self.root / name) for name in names):

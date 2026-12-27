@@ -18,7 +18,13 @@ from omegaconf import OmegaConf
 
 from torchspec.offline.disk_budget import DiskBudget
 from torchspec.offline.segment_format import SegmentFormatError
-from torchspec.offline.segment_store import OldDataset, SegmentStore, segment_layout
+from torchspec.offline.segment_store import (
+    JOURNAL_FILE,
+    OldDataset,
+    SegmentStore,
+    lock_dataset,
+    segment_layout,
+)
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import (
     default_eagle3_aux_layer_ids,
@@ -436,15 +442,17 @@ def new_segment_layout(options: dict[str, Any]) -> dict[str, Any] | None:
     return segment_layout(checksum=options["checksum"])
 
 
-def create_new_dataset(root: str | os.PathLike[str], options: dict[str, Any]) -> dict[str, Any]:
+def create_new_dataset(
+    root: str | os.PathLike[str], options: dict[str, Any], *, is_locked: bool = False
+) -> dict[str, Any]:
     """Create a dataset where there must be none, and return its metadata.
 
     ``OfflineDataset(create=True)`` would add this run's samples to a dataset that another capture
-    with the same settings has just created. This does not take the writer lock, so an overwrite
-    can hold it from before the delete until the new dataset is complete.
+    with the same settings has just created. ``is_locked`` says that this run has the writer lock:
+    an overwrite holds it from before the delete until the new dataset is complete.
     """
     metadata = _new_metadata(**options)
-    if not _write_metadata(Path(root).expanduser().resolve(), metadata):
+    if not _write_metadata(Path(root).expanduser().resolve(), metadata, is_locked=is_locked):
         raise RuntimeError(
             f"Another capture has just started in {root}. This run has not saved anything there. "
             "Check that no other capture is running."
@@ -474,16 +482,31 @@ def _new_metadata(
     return metadata
 
 
-def _write_metadata(root: Path, metadata: dict[str, Any]) -> bool:
+def _write_metadata(root: Path, metadata: dict[str, Any], *, is_locked: bool = False) -> bool:
     """Create ``dataset.json``; return False if there is one already."""
     root.mkdir(parents=True, exist_ok=True)
+    path = root / "dataset.json"
+    if path.exists():
+        return False
+    if not is_locked and (root / JOURNAL_FILE).exists():
+        # An overwrite may hold the lock. Refuse before leaving a file that would stop it as well.
+        fd = lock_dataset(root)
+        try:
+            return _write_metadata(root, metadata, is_locked=True)
+        finally:
+            os.close(fd)
     try:
-        with (root / "dataset.json").open("x") as stream:
+        stream = path.open("x")
+    except FileExistsError:
+        return False
+    try:
+        with stream:
             stream.write(json.dumps(metadata, indent=2) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-    except FileExistsError:
-        return False
+    except BaseException:
+        path.unlink()  # For example on a full disk. No later run could read half a file.
+        raise
     return True
 
 

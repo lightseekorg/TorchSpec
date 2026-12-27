@@ -8,6 +8,7 @@ import torch
 
 from torchspec.config.preflight import validate_offline_dataset_config
 from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.shards import ShardIndex
 from torchspec.offline.vocab_mapping import load_vocab_mapping, save_vocab_mapping
 
 CAPTURE = {"target_model_path": "org/model", "aux_hidden_states_layers": [1, 2, 3]}
@@ -31,6 +32,14 @@ def _sharded(root, capture_id="a"):
     return capture_id
 
 
+def _opened(root):
+    """The capture as training has it: a sharded one only as its index."""
+    index = root / "shards.json"
+    if index.exists():
+        return ShardIndex(root, json.loads(index.read_text())["revision"], {}, [], [])
+    return OfflineDataset(root)
+
+
 CAPTURES = {
     "pt": lambda root: _single(root, "pt", CAPTURE),
     "segment": lambda root: _single(root, "segment", CAPTURE),
@@ -43,29 +52,29 @@ def test_a_mapping_is_only_loaded_for_its_own_capture(tmp_path, create):
     capture_id = create(tmp_path / "capture")
     assert capture_id
     save_vocab_mapping(tmp_path / "capture", D2T, T2D, capture_id)
-    d2t, t2d = load_vocab_mapping(tmp_path / "capture")
+    d2t, t2d = load_vocab_mapping(_opened(tmp_path / "capture"))
     assert torch.equal(d2t, D2T) and torch.equal(t2d, T2D)
 
     save_vocab_mapping(tmp_path / "capture", D2T, T2D, "another")
     with pytest.raises(ValueError, match="vocab_mapping.pt belongs to another capture"):
-        load_vocab_mapping(tmp_path / "capture")
+        load_vocab_mapping(_opened(tmp_path / "capture"))
 
 
 @pytest.mark.parametrize("create", CAPTURES.values(), ids=CAPTURES)
 def test_a_mapping_from_before_it_named_a_capture_still_loads(tmp_path, create):
     create(tmp_path / "capture")
     torch.save({"d2t": D2T, "t2d": T2D}, tmp_path / "capture" / "vocab_mapping.pt")
-    assert torch.equal(load_vocab_mapping(tmp_path / "capture")[0], D2T)
+    assert torch.equal(load_vocab_mapping(_opened(tmp_path / "capture"))[0], D2T)
 
 
 def test_a_dataset_without_an_id_only_loads_a_mapping_without_a_name(tmp_path):
     """An old pt dataset stays without an id when this version adds samples to it."""
     assert _single(tmp_path) is None
     save_vocab_mapping(tmp_path, D2T, T2D, None)
-    assert torch.equal(load_vocab_mapping(tmp_path)[0], D2T)
+    assert torch.equal(load_vocab_mapping(_opened(tmp_path))[0], D2T)
     save_vocab_mapping(tmp_path, D2T, T2D, "another")
     with pytest.raises(ValueError, match="another capture"):
-        load_vocab_mapping(tmp_path)
+        load_vocab_mapping(_opened(tmp_path))
 
 
 def test_a_sharded_capture_without_a_plan_loads_any_mapping(tmp_path):
@@ -73,7 +82,7 @@ def test_a_sharded_capture_without_a_plan_loads_any_mapping(tmp_path):
     _sharded(tmp_path / "capture")
     (tmp_path / "capture" / "shard_plan.json").unlink()
     save_vocab_mapping(tmp_path / "capture", D2T, T2D, "a")
-    assert torch.equal(load_vocab_mapping(tmp_path / "capture")[0], D2T)
+    assert torch.equal(load_vocab_mapping(_opened(tmp_path / "capture"))[0], D2T)
 
 
 def test_an_index_that_is_newer_than_the_plan_does_not_match_an_old_mapping(tmp_path):
@@ -82,13 +91,13 @@ def test_an_index_that_is_newer_than_the_plan_does_not_match_an_old_mapping(tmp_
     save_vocab_mapping(tmp_path / "capture", D2T, T2D, capture_id)
     (tmp_path / "capture" / "shards.json").write_text(json.dumps({"revision": "2"}))
     with pytest.raises(ValueError, match="another capture"):
-        load_vocab_mapping(tmp_path / "capture")
+        load_vocab_mapping(_opened(tmp_path / "capture"))
 
 
 def test_a_missing_mapping_is_refused(tmp_path):
     _single(tmp_path)
     with pytest.raises(FileNotFoundError, match="vocabulary mapping"):
-        load_vocab_mapping(tmp_path)
+        load_vocab_mapping(_opened(tmp_path))
 
 
 def test_a_foreign_mapping_is_refused_before_training_starts(tmp_path):

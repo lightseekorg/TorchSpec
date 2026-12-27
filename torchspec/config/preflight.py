@@ -1335,7 +1335,7 @@ def validate_offline_dataset_config(
             and draft_vocab_size != vocab_size
             and not getattr(args, "keep_initial_vocab_mapping", False)
         ):
-            load_vocab_mapping(args.offline_data_path)
+            load_vocab_mapping(offline_dataset)
 
     return derived_sources
 

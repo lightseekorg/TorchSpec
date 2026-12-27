@@ -129,10 +129,15 @@ def _inspect(output_dir: str) -> dict[str, Any]:
     }
 
 
-def _open_shard(output_dir: str, options: dict[str, Any], is_new: bool) -> dict[str, Any]:
-    """Create the dataset of a new shard, or check that an existing one fits this capture."""
+def _open_shard(
+    output_dir: str, options: dict[str, Any], is_new: bool, is_locked: bool
+) -> dict[str, Any]:
+    """Create the dataset of a new shard, or check that an existing one fits this capture.
+
+    ``is_locked`` says that this capture has the writer lock already, for an overwrite.
+    """
     if is_new:
-        create_new_dataset(output_dir, options)
+        create_new_dataset(output_dir, options, is_locked=is_locked)
         dataset = OfflineDataset(output_dir)
     else:
         dataset = OfflineDataset(output_dir, create=True, **options)
@@ -434,7 +439,7 @@ class ShardedCapture:
         )
 
     def _open(self, nodes: list[str], *, is_new: bool = False) -> None:
-        arguments = (self.output_dir, self.options, is_new)
+        arguments = (self.output_dir, self.options, is_new, bool(self.locks))
         for node, shard in _run_on_nodes(_open_shard, dict.fromkeys(nodes, arguments)).items():
             self.metadata[node] = shard["metadata"]
             if shard["changed"]:
@@ -473,16 +478,10 @@ class ShardedCapture:
     def holds_all(self, digests: dict[str, dict]) -> bool:
         return all(digests[split].keys() <= self.saved[split] for split in digests)
 
-    def check_disk(self, next_bytes: dict[str, int] | None = None) -> None:
-        """Raise ``DiskFullError`` that names every storage node without room for new samples.
-
-        ``next_bytes`` maps nodes to the size of their next sample, where that is known.
-        """
-        calls = {
-            node: (self.output_dir, self.options, self.overwrite, (next_bytes or {}).get(node, 0))
-            for node in self.storage_nodes
-        }
-        problems = _run_on_nodes(_disk_problem, calls)
+    def check_disk(self, new_bytes: int = 0) -> None:
+        """Raise ``DiskFullError`` that names every storage node without room for new samples."""
+        arguments = (self.output_dir, self.options, self.overwrite, new_bytes)
+        problems = _run_on_nodes(_disk_problem, dict.fromkeys(self.storage_nodes, arguments))
         full = [f"Node {self.addresses[node]}: {text}" for node, text in problems.items() if text]
         if full:
             raise DiskFullError(" ".join(full))
@@ -559,15 +558,16 @@ class ShardedCapture:
             if problem:
                 raise RuntimeError(f"Node {self.addresses[node]}: {problem}")
 
-    def replace_old(self, first_node: str, new_bytes: int) -> None:
+    def replace_old(self, new_bytes: int) -> None:
         """Delete the old data on all nodes and create the new shards.
 
-        ``new_bytes`` is the size of the first new sample, which goes to ``first_node``. Nothing is deleted before every node
+        ``new_bytes`` is the size of the first new sample. Nothing is deleted before every node
         has answered that it still can. Otherwise an overwrite that one node refuses, or that
         lost a node while the engines started, would already have deleted the shards on the
         others. All stay locked until :meth:`close`.
         """
-        self.check_disk({first_node: new_bytes})
+        # On every node, although only one gets this sample: the others get similar ones.
+        self.check_disk(new_bytes)
         self._ask_locks("check")
         self.deleting = True
         ray.get([lock.clear.remote() for lock in self.locks.values()])
@@ -724,11 +724,11 @@ class ShardSavers:
         self._assign(node, str(sample.data_id), sample.tensor_shapes["input_ids"][-1])
         self.pending.append(self.savers[node].save.remote(split, sample, digest))
 
-    def receive_first(self, split: str) -> tuple[str, int]:
-        """Load the next sample into the memory of its saver; return its node and its size."""
+    def receive_first(self, split: str) -> int:
+        """Load the next sample into the memory of its saver; return the space it needs."""
         node, sample, digest = self._next_sample(split)
         self.first = node, str(sample.data_id), sample.tensor_shapes["input_ids"][-1]
-        return node, ray.get(self.savers[node].receive.remote(split, sample, digest))
+        return ray.get(self.savers[node].receive.remote(split, sample, digest))
 
     def save_first(self) -> None:
         """Let all savers open the new shards, and save the sample from :meth:`receive_first`."""

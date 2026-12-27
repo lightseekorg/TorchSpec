@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
 
 import torch
 
-from torchspec.offline.shards import SHARD_INDEX_FILE, SHARD_PLAN_FILE
+from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.shards import SHARD_PLAN_FILE, ShardIndex
 
 VOCAB_MAPPING_FILE = "vocab_mapping.pt"
 
@@ -25,12 +25,12 @@ def save_vocab_mapping(
     os.replace(temporary, path)
 
 
-def load_vocab_mapping(root: str | os.PathLike[str]) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``d2t`` and ``t2d``, unless they belong to another capture than the samples.
+def load_vocab_mapping(dataset: OfflineDataset | ShardIndex) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``d2t`` and ``t2d`` of an opened capture, unless they belong to another one.
 
     With the wrong mapping, training would run without an error and learn the wrong tokens.
     """
-    path = Path(root).expanduser() / VOCAB_MAPPING_FILE
+    path = dataset.root / VOCAB_MAPPING_FILE
     if not path.is_file():
         raise FileNotFoundError(
             f"Offline replay requires the vocabulary mapping produced during materialization: {path}"
@@ -38,7 +38,7 @@ def load_vocab_mapping(root: str | os.PathLike[str]) -> tuple[torch.Tensor, torc
     mapping = torch.load(path, map_location="cpu", weights_only=True)
     named = mapping.get("capture_id")
     # None in a mapping from before it named its capture, so there is nothing to compare.
-    if named is not None and not _belongs(path.parent, named):
+    if named is not None and not _belongs(dataset, named):
         raise ValueError(
             f"{path} belongs to another capture than the samples there. Restore the file of this "
             "capture. If you do not have it, run this capture again with the same settings and "
@@ -47,23 +47,13 @@ def load_vocab_mapping(root: str | os.PathLike[str]) -> tuple[torch.Tensor, torc
     return mapping["d2t"], mapping["t2d"]
 
 
-def _belongs(root: Path, capture_id: str) -> bool:
-    index = _read_json(root / SHARD_INDEX_FILE)
-    if index is None:
+def _belongs(dataset: OfflineDataset | ShardIndex, capture_id: str) -> bool:
+    if not isinstance(dataset, ShardIndex):
         # A dataset without an id is from before mappings named their capture.
-        dataset = _read_json(root / "dataset.json") or {}
-        return dataset.get("id") == capture_id
-    plan = _read_json(root / SHARD_PLAN_FILE)
-    if plan is None:
+        return dataset.metadata.get("id") == capture_id
+    try:
+        plan = json.loads((dataset.root / SHARD_PLAN_FILE).read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):  # Other checks report a damaged file.
         return True  # Nothing else names a sharded capture.
     # An index that was copied here can be newer than the plan.
-    return plan.get("revision") == index.get("revision") and plan.get("capture_id") == capture_id
-
-
-def _read_json(path: Path) -> dict[str, Any] | None:
-    """Return None also for a damaged file, which other checks report."""
-    try:
-        content = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return None
-    return content if isinstance(content, dict) else None
+    return (plan.get("revision"), plan.get("capture_id")) == (dataset.revision, capture_id)
