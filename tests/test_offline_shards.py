@@ -564,6 +564,14 @@ def test_samples_added_to_an_empty_shard_of_the_starting_node_are_refused(tmp_pa
         open_training_dataset(driver)
 
 
+def test_opening_an_index_does_not_scan_the_samples_a_replay_worker_checks(tmp_path, monkeypatch):
+    """Training opens the capture several times, and a scan visits every sample file."""
+    driver, _ = _sharded(tmp_path)
+    scan = MagicMock(side_effect=AssertionError("scanned the local samples"))
+    monkeypatch.setattr("torchspec.offline.shards.OfflineDataset", scan)
+    assert len(open_training_dataset(driver).rows("train")) == 4
+
+
 def test_checksums_that_a_shard_lacks_are_refused_before_launch(tmp_path):
     shards = [
         write_shard(_dataset(tmp_path / "0", ["a"], storage="segment", checksum=True), "shard-00"),

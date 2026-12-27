@@ -179,8 +179,10 @@ def open_training_dataset(
                     "the vocab_mapping.pt of the sharded capture if the draft has a reduced "
                     "vocabulary, because the other capture replaced it."
                 )
-            # The replay workers check this too, but an empty shard has none.
-            _check_samples(OfflineDataset(root), shard)
+            served = {(s["shard_id"], s["digest"]) for s in index.shards_with_samples()}
+            # A shard with samples has replay workers, which check them. An empty one has none.
+            if (shard["shard_id"], shard["digest"]) not in served:
+                _check_samples(OfflineDataset(root), shard)
         unchecked = [s["shard_id"] for s in index.shards_with_samples() if s["checksum"] == "none"]
         if checksum and unchecked:
             raise ValueError(
