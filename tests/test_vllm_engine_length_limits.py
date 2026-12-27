@@ -175,6 +175,11 @@ def logs(caplog):
             id="unchunked-larger-budget",
         ),
         pytest.param({"max_num_batched_tokens": 4096}, 4096, id="chunked-small-budget"),
+        pytest.param(
+            {"enable_chunked_prefill": True, "max_num_batched_tokens": MAX_SEQ_LENGTH},
+            MAX_SEQ_LENGTH,
+            id="chunked-budget-equals-max-seq-length",
+        ),
         pytest.param({"enable_chunked_prefill": False}, None, id="unchunked-default-budget"),
     ],
 )
