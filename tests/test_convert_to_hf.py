@@ -104,7 +104,7 @@ def test_pruned_export(tmp_path: Path, monkeypatch, draft_config, export_for_vll
     assert json.loads((output_dir / "config.json").read_text()) == expected_config
 
 
-def test_dflash_export_loads_in_transformers(tmp_path: Path, monkeypatch):
+def _dflash_checkpoint(tmp_path, monkeypatch):
     config = DFlashConfig(
         architectures=["DFlashDraftModel"],
         hidden_size=16,
@@ -126,7 +126,28 @@ def test_dflash_export_loads_in_transformers(tmp_path: Path, monkeypatch):
         "_load_fsdp_state_dict",
         lambda _: {f"model_state.model.draft_model.{k}": v for k, v in state.items()},
     )
+    return str(config_path)
 
+
+def test_dflash_export_loads_in_transformers(tmp_path: Path, monkeypatch):
+    config_path = _dflash_checkpoint(tmp_path, monkeypatch)
     output_dir = tmp_path / "output"
-    convert_to_hf._convert_fsdp_to_hf(str(config_path), "checkpoint", str(output_dir))
+    convert_to_hf._convert_fsdp_to_hf(config_path, "checkpoint", str(output_dir))
     assert AutoConfig.from_pretrained(output_dir).model_type == "qwen3"
+
+
+def test_pruning_refuses_a_draft_without_a_head(tmp_path: Path, monkeypatch):
+    config_path = _dflash_checkpoint(tmp_path, monkeypatch)
+    output_dir = tmp_path / "output"
+    with pytest.raises(ValueError, match="no lm_head of its own"):
+        convert_to_hf._convert_fsdp_to_hf(
+            config_path,
+            "checkpoint",
+            str(output_dir),
+            prune_vocab=True,
+            dataset_path="dataset",
+            draft_vocab_size=4,
+            tokenizer="tokenizer",
+            chat_template="template",
+        )
+    assert not (output_dir / "model.safetensors").exists()

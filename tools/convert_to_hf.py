@@ -597,6 +597,12 @@ def _convert_fsdp_to_hf(
             "efficient_lm_head_config needs the full-vocab lm_head; drop --prune-vocab"
         )
 
+    if not any(name.startswith("lm_head.") for name, _ in hf_model.named_parameters()):
+        raise ValueError(
+            f"{type(hf_model).__name__} has no lm_head of its own to prune: it uses the target's. "
+            "Drop --prune-vocab"
+        )
+
     # ── Vocab pruning ────────────────────────────────────────────────────
     assert dataset_path is not None and draft_vocab_size is not None
     assert tokenizer is not None and chat_template is not None
