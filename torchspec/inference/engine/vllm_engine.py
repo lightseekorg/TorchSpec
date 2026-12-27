@@ -92,6 +92,7 @@ class VllmEngine(InferenceEngine, RayActor):
         self._mooncake_config = None
         self._hidden_size = None
         self._context_limit = None
+        self._prompt_limit = None
         self.local_gpu_id = None
 
         setup_file_logging("inference", self.rank, group=engine_group)
@@ -349,6 +350,9 @@ class VllmEngine(InferenceEngine, RayActor):
         max_seq_length = getattr(self.args, "max_seq_length", None)
         if max_seq_length:
             engine_kwargs["max_model_len"] = self._max_model_len(max_seq_length)
+            self._fit_token_budget(engine_kwargs, max_seq_length)
+            # Stock vLLM rejects a prompt that fills max_model_len.
+            self._prompt_limit = min(max_seq_length, engine_kwargs["max_model_len"] - 1)
 
         if dist_init_addr:
             host, port_str = dist_init_addr.rsplit(":", 1)
@@ -400,11 +404,29 @@ class VllmEngine(InferenceEngine, RayActor):
         if isinstance(limit, int) and max_seq_length >= limit:
             logger.warning(
                 f"max_seq_length={max_seq_length} reaches the target's context limit "
-                f"({limit}); stock vLLM will reject prompts of {max_seq_length} tokens or more"
+                f"({limit}); prompts are cut to {max_seq_length - 1} tokens, because stock vLLM "
+                "rejects a prompt that fills the limit"
             )
             return max_seq_length
         rounded = (max_seq_length // 1024 + 1) * 1024
         return min(rounded, limit) if isinstance(limit, int) else rounded
+
+    def _fit_token_budget(self, engine_kwargs: dict, max_seq_length: int) -> None:
+        """Raise a token budget that fits ``max_seq_length`` but not its padding.
+
+        Without chunked prefill, vLLM refuses to start when the budget is below
+        ``max_model_len``. A budget below ``max_seq_length`` keeps that error.
+        """
+        budget = engine_kwargs.get("max_num_batched_tokens")
+        max_model_len = engine_kwargs["max_model_len"]
+        if engine_kwargs.get("enable_chunked_prefill") is not False or budget is None:
+            return
+        if max_seq_length <= budget < max_model_len:
+            engine_kwargs["max_num_batched_tokens"] = max_model_len
+            logger.info(
+                f"VllmEngine rank {self.rank}: raised max_num_batched_tokens from {budget} to "
+                f"{max_model_len}, the padded max_model_len, because chunked prefill is off"
+            )
 
     def _init_headless_executor(self, engine_kwargs: dict) -> None:
         """Start the vLLM MP follower protocol without creating an LLM front end.
@@ -491,6 +513,61 @@ class VllmEngine(InferenceEngine, RayActor):
         )
         return adjusted
 
+    def _run_vllm(self, prompts: list, sampling_params, data_ids: list[str]) -> list:
+        """Run a batch and return one output per prompt, ``None`` where vLLM rejects it.
+
+        ``max_model_len`` is padded, so vLLM alone would accept prompts longer than
+        ``max_seq_length``. They are cut at the end, as the dataset does when it
+        tokenizes, and one token shorter if there is no room for padding. vLLM rejects a prompt whose cut would split an image or video.
+
+        Prompts are added one at a time because ``LLM.generate`` drops the whole call
+        for one bad prompt, when earlier ones may already have written to Mooncake.
+        """
+        # Optional package.
+        from vllm.exceptions import VLLMValidationError  # noqa: PLC0415
+
+        options: dict[str, Any] = {"use_tqdm": False}
+        prompt_limit = getattr(self, "_prompt_limit", None)
+        if prompt_limit:
+            options["tokenization_kwargs"] = {
+                "truncate_prompt_tokens": prompt_limit,
+                "truncation_side": "right",
+            }
+
+        outputs: list = [None] * len(prompts)
+        accepted: list[int] = []
+        request_ids: list[str] = []
+
+        def finish_accepted() -> None:
+            finished = self._engine.wait_for_completion(use_tqdm=False)
+            for i, output in zip(accepted, finished, strict=True):
+                outputs[i] = output
+            accepted.clear()
+            request_ids.clear()
+
+        try:
+            for i, prompt in enumerate(prompts):
+                try:
+                    request_ids += self._engine.enqueue([prompt], sampling_params, **options)
+                except VLLMValidationError as exc:
+                    logger.error(
+                        f"VllmEngine rank {self.rank}: dropping data_id={data_ids[i]}, "
+                        f"rejected by vLLM: {exc}"
+                    )
+                    if "multi_modal_data" in prompt:
+                        # vLLM 0.35 has already marked the media as sent to its engine core, so a
+                        # later prompt with the same image would fail. A reset needs an idle engine.
+                        finish_accepted()
+                        self._engine.reset_mm_cache()
+                else:
+                    accepted.append(i)
+            finish_accepted()
+        except Exception:
+            # Otherwise the next batch would get the outputs of these requests as well.
+            self._engine.llm_engine.abort_request(request_ids, internal=True)
+            raise
+        return outputs
+
     def generate(
         self,
         data_id: str | list[str],
@@ -500,13 +577,16 @@ class VllmEngine(InferenceEngine, RayActor):
         return_last_hidden_states: bool = False,
         return_logits: bool = True,
         multimodal_inputs: list[dict] | None = None,
-    ) -> list[dict]:
+    ) -> list[dict | None]:
         """Generate hidden states for training data.
 
         Hidden states are captured by vLLM's ``extract_hidden_states``
         speculative method and stored to Mooncake by the
         ``MooncakeHiddenStatesConnector``.  Metadata comes back in
         ``output.kv_transfer_params``.
+
+        Returns one entry per input, in order. A sample without hidden states is
+        ``None``, because the inference manager matches results by position.
         """
         if self._engine is None:
             raise RuntimeError("VllmEngine not initialized. Call init() first.")
@@ -556,10 +636,13 @@ class VllmEngine(InferenceEngine, RayActor):
                 if i < len(packed_loss_mask_list):
                     packed_loss_mask_map[did] = packed_loss_mask_list[i]
 
-        outputs = self._engine.generate(prompts, sampling_params, use_tqdm=False)
+        outputs = self._run_vllm(prompts, sampling_params, data_ids)
 
-        results = []
+        results: list[dict | None] = []
         for i, output in enumerate(outputs):
+            if output is None:
+                results.append(None)
+                continue
             seq_len = len(output.prompt_token_ids)
             did = data_ids[i]
 
@@ -569,6 +652,7 @@ class VllmEngine(InferenceEngine, RayActor):
                     f"VllmEngine rank {self.rank}: No kv_transfer_params for data_id={did}. "
                     f"The MooncakeHiddenStatesConnector may not have stored this request."
                 )
+                results.append(None)
                 continue
 
             mooncake_key = kv_params.get("mooncake_key", did)
@@ -602,7 +686,8 @@ class VllmEngine(InferenceEngine, RayActor):
             results.append(result)
 
         logger.debug(
-            f"VllmEngine rank {self.rank}: generated {len(results)} mooncake results "
+            f"VllmEngine rank {self.rank}: generated "
+            f"{sum(result is not None for result in results)} mooncake results "
             f"for data_ids={data_ids}"
         )
         return results

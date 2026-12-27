@@ -165,7 +165,7 @@ class TestGenerateWithExtractHiddenStates:
 
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 ids_a.tolist(),
@@ -210,7 +210,7 @@ class TestGenerateWithExtractHiddenStates:
 
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 prompt_tokens_a,
@@ -242,10 +242,10 @@ class TestGenerateWithExtractHiddenStates:
         assert results[0]["input_ids_list"] == prompt_tokens_a
         assert results[1]["input_ids_list"] == prompt_tokens_b
 
-    def test_missing_kv_transfer_params_skips_result(self):
+    def test_missing_kv_transfer_params_leaves_a_placeholder(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output("0", [1, 2, 3], kv_transfer_params=None),
         ]
 
@@ -254,12 +254,12 @@ class TestGenerateWithExtractHiddenStates:
             formatted_prompts=["test"],
         )
 
-        assert len(results) == 0
+        assert results == [None]
 
     def test_packed_loss_mask_passed_through(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2, 3],
@@ -284,7 +284,7 @@ class TestGenerateWithExtractHiddenStates:
         """When kv_transfer_params has no input_ids_list, fall back to prompt_token_ids."""
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [10, 20, 30],
@@ -317,7 +317,7 @@ class TestGenerateWithExtractHiddenStates:
                 "role": "last_hidden_states",
             },
         ]
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2, 3],
@@ -682,7 +682,7 @@ class TestMetadataContract:
         num_training_layers = len(engine.aux_hidden_state_layer_ids) - 1  # 1 (2 aux - 1)
         training_hidden_size = num_training_layers * hidden_size
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "req-0",
                 list(range(100, 100 + seq_len)),
@@ -955,7 +955,7 @@ class TestGenerateWithMultimodal:
 
     def test_formatted_prompts_mm_forwarded(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2, 3],
@@ -974,7 +974,7 @@ class TestGenerateWithMultimodal:
         )
 
         assert len(results) == 1
-        call_args = mock_llm.generate.call_args
+        call_args = mock_llm.enqueue.call_args
         prompts_sent = call_args[0][0]
         assert len(prompts_sent) == 1
         assert prompts_sent[0]["prompt"] == "Describe this image"
@@ -985,7 +985,7 @@ class TestGenerateWithMultimodal:
     def test_input_ids_mm_forwarded(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
         ids = torch.tensor([10, 20, 30])
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 ids.tolist(),
@@ -1004,7 +1004,7 @@ class TestGenerateWithMultimodal:
         )
 
         assert len(results) == 1
-        prompts_sent = mock_llm.generate.call_args[0][0]
+        prompts_sent = mock_llm.enqueue.call_args[0][0]
         assert prompts_sent[0]["prompt_token_ids"] == [10, 20, 30]
         assert prompts_sent[0]["multi_modal_data"] == {
             "image": [("fetched", "a.png"), ("fetched", "b.png")]
@@ -1013,7 +1013,7 @@ class TestGenerateWithMultimodal:
     def test_mm_none_no_multi_modal_data_key(self):
         """When multimodal_inputs is None, prompt dicts must not contain multi_modal_data."""
         engine, mock_llm = _build_engine_with_mock_vllm()
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2],
@@ -1029,7 +1029,7 @@ class TestGenerateWithMultimodal:
             formatted_prompts=["hello"],
             multimodal_inputs=None,
         )
-        prompts_sent = mock_llm.generate.call_args[0][0]
+        prompts_sent = mock_llm.enqueue.call_args[0][0]
         assert "multi_modal_data" not in prompts_sent[0]
 
     def test_defer_tokenization_input_ids_preserved_with_mm(self):
@@ -1037,7 +1037,7 @@ class TestGenerateWithMultimodal:
         even when multimodal data is attached to the request."""
         engine, mock_llm = _build_engine_with_mock_vllm()
         expected_ids = [100, 200, 300, 400]
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 expected_ids,
@@ -1059,7 +1059,7 @@ class TestGenerateWithMultimodal:
     def test_defer_tokenization_fallback_with_mm(self):
         """When kv_transfer_params lacks input_ids_list, fall back to prompt_token_ids."""
         engine, mock_llm = _build_engine_with_mock_vllm()
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [10, 20, 30],

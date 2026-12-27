@@ -75,6 +75,31 @@ def test_prefill_cache_key_tracks_checksum_verification():
     assert unset == off != on
 
 
+@pytest.mark.parametrize(
+    ("settings", "changes"),
+    [
+        ({"inference_engine_type": "vllm", "defer_tokenization": True}, True),
+        ({"inference_engine_type": "vllm"}, False),
+        ({"inference_engine_type": "sgl", "defer_tokenization": True}, False),
+    ],
+)
+def test_prefill_cache_key_leaves_out_older_vllm_caches_with_long_samples(
+    monkeypatch, settings, changes
+):
+    """vLLM used to keep samples above max_seq_length when it tokenized them itself."""
+    payloads = []
+    dumps = eval_utils.json.dumps
+
+    def record(value, **kwargs):
+        payloads.append(value)
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(eval_utils.json, "dumps", record)
+    eval_utils._build_eval_cache_key(_args(**settings), eval_dataset_size=4)
+
+    assert ("prompts_cut_to_max_seq_length" in payloads[-1]) == changes
+
+
 def test_prefill_cache_key_is_stable_and_tracks_sample_count():
     args = _args()
     key = eval_utils._build_eval_cache_key(args, eval_dataset_size=4)
