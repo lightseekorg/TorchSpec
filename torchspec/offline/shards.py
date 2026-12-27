@@ -213,18 +213,21 @@ def inspect_shard(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
     """Return this node's ``shard.json`` and ``shard_plan.json``, each None if it is missing.
 
-    ``empty_shards`` maps ids to digests. The last value is what is wrong with this node's shard
-    if it is one of them, or None. Replay workers check the other shards.
+    The last value is what is wrong on this node, or None. ``empty_shards`` maps ids to digests:
+    this checks the samples of only those shards, because replay workers check the others.
     """
-    shard = read_shard(root)
-    plan = _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
+    try:
+        shard = read_shard(root)
+        plan = _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
+    except ValueError as exc:  # Not OSError: the path may be unrelated to training on this node.
+        return None, None, f"{SHARD_FILE} or {SHARD_PLAN_FILE} is damaged: {exc}"
     problem = None
     if shard is not None and (empty_shards or {}).get(shard["shard_id"]) == shard["digest"]:
         try:
             if _samples_changed(OfflineDataset(root), shard):
-                problem = "samples were added after the capture finished"
+                problem = f"samples were added to {shard['shard_id']} after the capture finished"
         except Exception as exc:  # Raised, it would look like a node that cannot answer.
-            problem = f"it cannot be read: {exc}"
+            problem = f"{shard['shard_id']} cannot be read: {exc}"
     return shard, plan, problem
 
 

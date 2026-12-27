@@ -410,6 +410,7 @@ def _locate(monkeypatch, index, directories):
 
         def options(self, *, scheduling_strategy, **kwargs):
             assert "runtime_env" not in kwargs  # it has HF_TOKEN, and this runs on every node
+            assert kwargs["num_cpus"] == 0  # the trainers may have reserved every CPU
             directory = directories[scheduling_strategy.node_id]
             return SimpleNamespace(remote=lambda _path, *args: (self.function, directory, args))
 
@@ -561,7 +562,7 @@ def test_samples_added_to_an_empty_shard_are_refused(tmp_path, monkeypatch, stor
     directories = {"x": empty, "y": full}
     assert _locate(monkeypatch, index, directories) == ["y"]
     _dataset(empty, ["x", "y", "z"], storage=storage)
-    with pytest.raises(ValueError, match="shard-00 on node ip-x.* samples were added"):
+    with pytest.raises(ValueError, match="node ip-x, samples were added to shard-00 .*--overwrite"):
         _locate(monkeypatch, index, directories)
 
 
@@ -575,11 +576,28 @@ def test_an_empty_shard_that_cannot_be_read_is_refused(tmp_path, monkeypatch):
     index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
     directories = {"x": empty, "y": full}
     (empty / "dataset.json").write_text("{")
-    with pytest.raises(ValueError, match="shard-00 on node ip-x.* cannot be read"):
+    with pytest.raises(ValueError, match="node ip-x, shard-00 cannot be read.*--overwrite"):
         _locate(monkeypatch, index, directories)
     _write_plan(empty, "shard-00", ["shard-00", "shard-01"], revision="2")
     with pytest.raises(ValueError, match="another revision on node ip-x"):
         _locate(monkeypatch, index, directories)
+
+
+@pytest.mark.parametrize("name", ["shard.json", "shard_plan.json"])
+def test_a_damaged_shard_file_is_refused(tmp_path, monkeypatch, name):
+    """The node could hold new samples, so a warning is not enough."""
+    empty, full = tmp_path / "empty", tmp_path / "full"
+    shards = [
+        write_shard(_dataset(empty, []), "shard-00"),
+        write_shard(_dataset(full, ["a"]), "shard-01"),
+    ]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    (empty / name).write_text("{")
+    with pytest.raises(ValueError, match="node ip-x, shard.json or shard_plan.json is damaged"):
+        _locate(monkeypatch, index, {"x": empty, "y": full})
+    # A path that this user cannot open may have nothing to do with training.
+    denied = {"x": PermissionError("denied"), "y": full}
+    assert _locate(monkeypatch, index, denied) == ["y"]
 
 
 def test_a_shard_of_another_capture_is_refused_without_reading_its_samples(tmp_path, monkeypatch):

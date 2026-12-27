@@ -164,16 +164,17 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
         logger.warning("Could not look for a shard of %s on: %s", data_path, "; ".join(unknown))
     unlisted, changed, other_capture, unusable = {}, [], [], []
     for node, (shard, plan, problem) in found.items():
+        address = addresses[node]
+        if problem is not None:
+            unusable.append(f"On node {address}, {problem}")
         if shard is None:
             continue
-        shard_id, address = shard["shard_id"], addresses[node]
+        shard_id = shard["shard_id"]
         if digests.get(shard_id) != shard["digest"]:
             other_capture.append(f"Node {address} holds {shard_id}")
             continue
         if shard_id in holders:
             holders[shard_id].append(node)
-        if problem is not None:
-            unusable.append(f"{shard_id} on node {address} was empty, but {problem}")
         # Shards that got no new samples still match an old index, so only the plan shows it.
         if plan is not None:
             unlisted.update({other: home for other, home in plan["shards"] if other not in digests})
@@ -195,7 +196,10 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             f"{data_path}/{SHARD_INDEX_FILE} describes"
         )
     if unusable:
-        raise ValueError(f"{'; '.join(unusable)}. Run the sharded capture at {data_path} again.")
+        raise ValueError(
+            f"{'; '.join(unusable)}. Run the sharded capture at {data_path} again with "
+            "--overwrite, or in a new directory."
+        )
 
     missing = [shard_id for shard_id, held_by in holders.items() if not held_by]
     if missing:
