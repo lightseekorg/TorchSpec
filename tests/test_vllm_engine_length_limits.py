@@ -19,9 +19,13 @@ import pytest
 import torch
 
 from torchspec.controller.inference_manager import AsyncInferenceManager
-from torchspec.inference.engine.vllm_engine import VllmEngine
 from torchspec.utils.logging import logger
 from torchspec.utils.types import InferenceInput
+
+# Without the stubs, the native extension cannot load on a machine without CUDA.
+pytest.importorskip("mooncake.store", exc_type=ImportError)
+
+from torchspec.inference.engine.vllm_engine import VllmEngine  # noqa: E402
 
 MAX_SEQ_LENGTH = 8192
 
