@@ -213,6 +213,7 @@ class AsyncInferenceManager:
         self._batch_times: deque[tuple[int, float, float]] = deque(maxlen=50)
 
         self._last_pool_full_log_time = 0.0
+        self._dropped_samples = 0  # Samples the engines returned no output for.
 
         if self._max_pool_size > 0:
             logger.info(f"Flow control enabled: max_pool_size={self._max_pool_size} samples")
@@ -262,6 +263,8 @@ class AsyncInferenceManager:
         metrics = self._metrics.flush()
         if self._enable_perf_metrics:
             metrics.update(self._compute_perf_metrics())
+        if self._dropped_samples:
+            metrics["inference/dropped_samples"] = self._dropped_samples
         return metrics
 
     def _compute_perf_metrics(self) -> dict:
@@ -555,7 +558,9 @@ class AsyncInferenceManager:
                     result = [result] * len(positions)
                 for position, output in zip(positions, result, strict=True):
                     outputs[position] = output
-            succeeded = sum(not isinstance(output, BaseException) for output in outputs)
+            succeeded = sum(
+                output is not None and not isinstance(output, BaseException) for output in outputs
+            )
             if self._enable_perf_metrics and succeeded:
                 self._batch_times.append((succeeded, finished_at - t0, finished_at))
             return list(zip(entries, outputs, strict=True))
@@ -590,6 +595,13 @@ class AsyncInferenceManager:
 
         for entry, result in results:
             if isinstance(result, Exception):
+                continue
+            if result is None:
+                self._dropped_samples += 1
+                logger.warning(
+                    f"Engine returned no output for data_id={entry.data_id}, dropping the sample "
+                    f"({self._dropped_samples} dropped so far)"
+                )
                 continue
 
             inference_result = self._parse_engine_output(entry, result)
