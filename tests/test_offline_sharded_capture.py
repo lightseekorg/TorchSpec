@@ -1,6 +1,7 @@
 """Tests for a capture that writes one shard to the local disk of every node."""
 
 import asyncio
+import json
 import os
 import re
 from argparse import Namespace
@@ -991,6 +992,61 @@ def test_a_shard_that_was_away_after_a_crash_keeps_its_own_id(cluster):
         cluster.capture()
 
 
+def test_parts_of_a_new_capture_cannot_be_completed_separately(cluster):
+    write_plan = sharded_capture._write_plan
+
+    def crash(output_dir, plan):
+        if len(plan["shards"]) == 3:  # Every shard has its first plan by now.
+            raise OSError("crash")
+        write_plan(output_dir, plan)
+
+    with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
+        cluster.capture()
+    nodes = cluster.nodes
+    completed = []
+    for node in nodes:
+        cluster.nodes, cluster.driver, cluster.engines = {node: nodes[node]}, node, [node]
+        try:
+            cluster.capture()
+            completed.append(node)
+        except ValueError as error:
+            assert "cannot resume without shard-00" in str(error)
+    assert len(completed) == 1
+
+    cluster.nodes, cluster.driver, cluster.engines = nodes, "n2", list(nodes)
+    assert cluster.capture() == {"train": 6, "eval": 2}
+
+
+def test_each_shard_checks_only_the_input_of_its_own_samples(cluster):
+    cluster.capture()
+    cluster.train.append(_sample("t6"))
+    check, sent = sharded_capture._check_shard_inputs, []
+
+    def record(output_dir, digests, allow_changed):
+        sent.append({data_id for ids in digests.values() for data_id in ids})
+        return check(output_dir, digests, allow_changed)
+
+    with patch.object(sharded_capture, "_check_shard_inputs", record):
+        assert cluster.capture() == {"train": 7, "eval": 2}
+    assert len(sent) == 3
+    assert sum(map(len, sent)) == len(ALL_IDS) and set.union(*sent) == ALL_IDS
+
+
+def test_every_plan_gets_a_new_revision_when_the_capture_changes(cluster):
+    def revisions():
+        return {
+            json.loads(p.read_text())["revision"] for p in cluster.root.rglob("shard_plan.json")
+        }
+
+    cluster.capture()
+    first = revisions()
+    cluster.capture()  # Only publishes again.
+    assert revisions() == first and len(first) == 1
+    cluster.train.append(_sample("t6"))
+    cluster.capture()
+    assert len(revisions()) == 1 and revisions().isdisjoint(first)
+
+
 def test_the_command_expands_the_home_directory_once(monkeypatch):
     monkeypatch.setenv("HOME", "/home-of-the-driver")
     cli = Namespace(output="~/capture", overwrite=False, allow_changed_input=False)
@@ -1031,34 +1087,59 @@ def test_a_driver_without_a_shard_gets_the_vocab_mapping(cluster):
     assert (cluster.disk("n2") / "capture" / "vocab_mapping.pt").exists()
 
 
+def _locate(cluster, driver):
+    nodes = [
+        {"NodeID": node, "NodeManagerAddress": address, "Alive": True}
+        for node, address in cluster.nodes.items()
+    ]
+    with (
+        cluster.on(driver),
+        patch.object(factory.ray, "nodes", return_value=nodes),
+        patch.object(factory, "try_on_nodes", cluster._try_on_nodes),
+    ):
+        return factory._locate_shards(OUTPUT, load_shard_index(OUTPUT))
+
+
 def test_training_refuses_the_index_from_before_the_capture_grew(cluster):
     _add_storage(cluster)
 
-    def locate(driver):
-        nodes = [
-            {"NodeID": node, "NodeManagerAddress": address, "Alive": True}
-            for node, address in cluster.nodes.items()
-        ]
-        with (
-            cluster.on(driver),
-            patch.object(factory.ray, "nodes", return_value=nodes),
-            patch.object(factory, "try_on_nodes", cluster._try_on_nodes),
-        ):
-            return factory._locate_shards(OUTPUT, load_shard_index(OUTPUT))
-
     cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
-    assert locate("n2") == ["n3"]
+    assert _locate(cluster, "n2") == ["n3"]
     # The driver, which holds only the index, is away while another one adds a sample.
     away, cluster.driver = cluster.nodes.pop("n2"), "n1"
     cluster.engines.remove("n2")
     cluster.train.append(_sample("t6"))
     cluster.capture(args={"offline_storage_node_ips": ["10.0.1.0"]})
-    assert locate("n1") == ["n3", "s0"]
+    assert _locate(cluster, "n1") == ["n3", "s0"]
 
     cluster.nodes["n2"] = away
     del cluster.nodes["s0"]
     with pytest.raises(ValueError, match=r"out of date.*shard-01-\w+ on node 10\.0\.1\.0"):
-        locate("n2")
+        _locate(cluster, "n2")
+
+
+def test_training_refuses_the_index_from_before_an_empty_shard_was_filled(cluster):
+    _add_storage(cluster)
+    cluster.engines.remove("n2")
+    cluster.train, cluster.eval = [_sample("t0")], []  # One sample, so s0 gets none.
+    args = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+    cluster.capture(args=args)
+    assert cluster.ids("s0") == set()
+    empty = cluster.nodes.pop("s0")
+    assert _locate(cluster, "n2") == ["n3"]  # An empty shard may be away.
+    cluster.nodes["s0"] = empty
+
+    away, cluster.driver = cluster.nodes.pop("n2"), "n1"
+    cluster.train.append(_sample("t6"))
+    cluster.capture(args={"offline_storage_node_ips": ["10.0.1.0"]})
+    assert cluster.ids("s0") == {"t6"}
+    cluster.capture()  # Publishing again keeps the revision of the plans.
+    assert _locate(cluster, "n1") == ["n3", "s0"]
+
+    cluster.nodes["n2"] = away
+    del cluster.nodes["s0"]
+    with pytest.raises(ValueError, match="out of date.*another revision on node 10.0.0.3"):
+        _locate(cluster, "n2")
 
 
 def test_training_refuses_an_unfinished_capture_on_a_driver_without_a_shard(cluster):

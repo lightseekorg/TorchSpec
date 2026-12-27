@@ -197,7 +197,8 @@ class ShardedCapture:
         self.storage_nodes = self._in_order(storage_nodes)
         self.capture_id = uuid.uuid4().hex
         self.shard_ids: dict[str, str] = {}  # node id -> shard id
-        self.plans_complete = False  # Whether every plan on disk names every shard.
+        self.revision = uuid.uuid4().hex  # A new one for every run that changes the capture.
+        self.plans_complete = False  # Whether every plan on disk is from the same finished update.
         self.metadata: dict[str, dict[str, Any]] = {}  # node id -> its dataset.json
         # data id -> node, for every sample that is saved or on its way to a saver.
         self.owners: dict[str, str] = {}
@@ -284,8 +285,11 @@ class ShardedCapture:
                 "back the node with its data, capture to a new path, or start over with "
                 "--overwrite."
             )
-        self.plans_complete = self.plans.keys() == {self.driver, *self.shard_ids} and all(
-            len(plan["shards"]) == planned for plan in self.plans.values()
+        revisions = {plan["revision"] for plan in self.plans.values()}
+        self.plans_complete = (
+            self.plans.keys() == {self.driver, *self.shard_ids}
+            and len(revisions) == 1
+            and all(len(plan["shards"]) == planned for plan in self.plans.values())
         )
 
     def _shared_path_error(self) -> ValueError:
@@ -319,9 +323,15 @@ class ShardedCapture:
                 self.tokens[node] += seq_len
 
     def check_inputs(self, digests: dict[str, dict], *, allow_changed: bool = False) -> int:
-        arguments = (self.output_dir, digests, allow_changed)
-        changed = _run_on_nodes(_check_shard_inputs, dict.fromkeys(self.metadata, arguments))
-        return sum(changed.values())
+        # Each shard gets only the digests of its own samples; the whole dataset can be large.
+        parts: dict[str, dict[str, dict]] = {
+            node: {split: {} for split in self.saved} for node in self.metadata
+        }
+        for split, saved in self.saved.items():
+            for data_id in saved & digests[split].keys():
+                parts[self.owners[data_id]][split][data_id] = digests[split][data_id]
+        calls = {node: (self.output_dir, part, allow_changed) for node, part in parts.items()}
+        return sum(_run_on_nodes(_check_shard_inputs, calls).values())
 
     def ids(self, split: str) -> set[str]:
         return set(self.saved[split])
@@ -345,6 +355,7 @@ class ShardedCapture:
             and self.plans_complete
             and self.metadata.keys() == self.shard_ids.keys()
         ):
+            self.revision = next(iter(self.plans.values()))["revision"]
             return
         existing = list(self.shard_ids)
         new_nodes = [node for node in self.storage_nodes if node not in existing]
@@ -369,8 +380,11 @@ class ShardedCapture:
             _run_on_nodes(_withdraw, dict.fromkeys(dropped, (self.output_dir,)))
         # A node's plan comes before its dataset, and only names other new shards once all of them
         # exist. A crash between any two steps then leaves a capture that can resume, but not
-        # without the shards it had before.
-        self._write_plans(new, existing)
+        # without the shards it had before. A new capture has none, so its first shard is written
+        # alone and the others name it. Otherwise two of them could be completed separately.
+        lead = [] if existing else new[:1]
+        self._write_plans(lead, lead)
+        self._write_plans([node for node in new if node not in lead], existing or lead)
         self._open(new)
         self._write_plans(members, list(self.shard_ids))
         logger.info(
@@ -405,6 +419,7 @@ class ShardedCapture:
             ]
             plan = {
                 "capture_id": self.capture_id,
+                "revision": self.revision,
                 "shard_id": self.shard_ids.get(node),
                 "shards": shards,
             }
@@ -418,7 +433,7 @@ class ShardedCapture:
             _run_on_nodes(_publish_shard, calls).values(), key=lambda shard: shard["shard_id"]
         )
         order = [data_id for split in ("train", "eval") for data_id in digests[split]]
-        index = write_shard_index(self.output_dir, shards, order)
+        index = write_shard_index(self.output_dir, shards, order, revision=self.revision)
         return {split: len(index.rows(split)) for split in ("train", "eval")}
 
 
