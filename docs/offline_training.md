@@ -51,15 +51,20 @@ Mooncake. Set `inference.offline.num_engines` to change the number.
   Trainers can be on any node. The starting node needs the memory described below and, with
   RDMA, the device in `mooncake.device_name`. If a CPU-only head node lacks these, start
   training from another node.
+- **A capture that is [split across nodes](#train-from-a-capture-split-across-nodes) has this
+  many workers on each node with data.** Each of these nodes then needs the memory and the
+  RDMA device, and the starting node does not unless it has data too.
 - **They share `mooncake.global_segment_size`.** Each worker after the first adds
   `inference.inference_batch_size` × `training.max_concurrent_batches` × 2.25 times the
   largest saved sample to the total, for the samples it has in progress. With many workers or
-  large batches this can exceed the setting itself.
+  large batches this can exceed the setting itself. For a split capture, count the workers on
+  all nodes; each worker holds an equal part of the total on its own node.
 - **Each worker also allocates its own buffers:** `mooncake.local_buffer_size`, and
   `mooncake.async_put_pool_size` staging buffers of `mooncake.host_buffer_size`. Check that
-  the node has enough memory for these and the shared part together.
+  each node with workers has enough memory for these and the shared part together.
 - **`mooncake.global_segment_size` must hold the samples of one training step,** including
-  gradient accumulation. When Mooncake is full, samples are dropped and training can stall.
+  gradient accumulation, and up to `inference.inference_batch_size` more. When Mooncake is
+  full, samples are dropped and training can stall.
 - **The training order does not depend on the number of workers.** Samples reach the
   trainers in the order they were requested.
 
@@ -176,6 +181,56 @@ which stores a CRC32 for each sample. Set it again for training to verify every 
 on each load. A dataset captured without checksums cannot be verified later, but one
 captured with them can still be trained without verifying. CRC32 detects accidental
 damage, not deliberate changes.
+
+## Train from a capture split across nodes
+
+A capture can be larger than one node's disk. Its samples are then split into shards, each
+on the local disk of one node, at the same path on every node:
+
+| File | Where | Content |
+|---|---|---|
+| `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
+| `shard.json` | Every node with a shard | The shard's name and digest |
+| `shard_plan.json` | Every node with a shard | The names and nodes of all shards, and the revision of the capture |
+| `shards.json` | The node that starts training | All shards, and all samples in dataset order |
+| `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
+
+Start training on the node that has `shards.json`, and set `inference.offline.data_path` to
+the shared path, as for any other capture. That node does not need a shard of its own. Every
+node with a shard must be in the Ray cluster before training starts. Each one runs
+`inference.offline.num_engines` workers, and each sample is read on the node that has it.
+
+Which node a sample is on does not affect the training order. It starts from the order in
+`shards.json`, and then `dataset.shuffle_dataset` and `dataset.length_group_size` apply as for
+any other capture. To train in exactly the order of `shards.json`, set them to `false` and 1.
+
+A node with a shard does not need a GPU, but it does need TorchSpec and a Mooncake build that
+loads without CUDA, such as `mooncake-transfer-engine-non-cuda`.
+
+Training stops before the first step, and names the shard, if:
+
+- no live node has one of the shards.
+- several nodes have the same shard. This also happens when the path is on storage that the
+  nodes share.
+- a node has a shard of another capture, or its samples changed after the capture finished.
+- the node that starts training has a `shard.json` but no `shards.json`. Its directory is then
+  only one piece of the capture.
+- the capture is not finished. Run it again to complete it.
+- the node that starts training has a `shards.json` but no `shard.json`, and the samples of
+  another capture. Move one of the two to another directory. If the draft has a reduced
+  vocabulary, the other capture also replaced `vocab_mapping.pt`, so restore the sharded
+  capture's own file before you train on that one.
+- `inference.offline.checksum=true` is set, and a shard was captured without checksums.
+- another node added samples to the capture, so this node's `shards.json` is out of date. Start
+  training on the node where the capture last ran. If the node with the new samples is offline,
+  only the `shard_plan.json` of the other nodes shows this. If you copy a capture, copy these
+  files too, and use the latest `shards.json`: without a current plan, training leaves out the
+  new samples and does not warn.
+
+A shard's digest covers the split, id, length and input digest of each sample, and the
+capture settings. **It does not cover the tensor data.** Two captures of the same samples with
+the same settings have the same digest, even if the weights at the model path changed in
+between. To detect damaged tensors, use [checksums](#optional-checksums).
 
 ## Use your own data
 

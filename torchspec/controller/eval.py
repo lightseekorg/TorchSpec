@@ -39,6 +39,7 @@ from torchspec.data.renderers.smg import SMG_MIN_BINDING_VERSION, SmgRenderer, e
 from torchspec.data.renderers.smg_k3 import SmgK3Renderer
 from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.models.ops.loss_mask import DYNAMIC_LOSS_MASK_CACHE_VERSION
+from torchspec.offline.shards import SHARD_INDEX_FILE
 from torchspec.training.checkpoint import _read_checkpoint_metadata, _write_checkpoint_metadata
 from torchspec.utils.logging import logger
 
@@ -252,7 +253,7 @@ def _eval_source_fingerprint(data_source: str, *, offline: bool) -> list | None:
         root = Path(expanded)
         if offline:
             entries = []
-            for name in ("dataset.json", "manifest.jsonl", "journal.log"):
+            for name in ("dataset.json", "manifest.jsonl", "journal.log", SHARD_INDEX_FILE):
                 file_path = root / name
                 if file_path.is_file():
                     st = file_path.stat()

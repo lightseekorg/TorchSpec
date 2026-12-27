@@ -24,6 +24,7 @@ from torchspec.offline.dataset import (
     OfflineDataset,
     configure_offline_args,
 )
+from torchspec.offline.shards import write_shard, write_shard_index
 
 
 def _args(tmp_path, **overrides):
@@ -56,21 +57,21 @@ def _tensors(seq_len=4):
     }
 
 
-def _write_dataset(tmp_path, storage="pt"):
+def _write_dataset(tmp_path, storage="pt", *, train_id="train-1", eval_id="eval-1"):
     args = _args(tmp_path)
     writer = OfflineDataset(
         tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
     )
     writer.append(
         "train",
-        data_id="train-1",
+        data_id=train_id,
         tensors=_tensors(),
         packed_loss_mask="2,2",
         metadata={"source": "test"},
     )
     writer.append(
         "eval",
-        data_id="eval-1",
+        data_id=eval_id,
         tensors=_tensors(3),
         packed_loss_mask="1,2",
     )
@@ -853,6 +854,70 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     assert config.global_segment_size == 8 * 1024**3
 
 
+def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path, monkeypatch):
+    args, writer = _write_dataset(tmp_path)
+    _args_obj, other = _write_dataset(tmp_path / "other", eval_id="eval-2", train_id="train-2")
+    shards = [write_shard(writer, "shard-00"), write_shard(other, "shard-01")]
+    index = write_shard_index(tmp_path, shards, ["train-2", "train-1"], revision="1")
+    monkeypatch.setenv("HOME", str(tmp_path.parent))
+    args.offline_data_path = f"~/{tmp_path.name}"
+    args.offline_num_engines = 2
+    args.inference_batch_size = 1
+    args.max_concurrent_batches = 1
+    args.global_batch_size = 1
+    args.offline_max_sample_size = 256 * 1024**2
+    node_ids = ["a" * 56, "b" * 56]
+    actor_class = MagicMock()
+    actor_class.options.return_value.remote.side_effect = [MagicMock() for _ in range(4)]
+
+    with (
+        patch("torchspec.inference.factory.ray.remote", return_value=actor_class),
+        patch("torchspec.inference.factory._locate_shards", return_value=node_ids) as locate,
+        patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
+    ):
+        config = MooncakeConfig(global_segment_size="8GB")
+        engines, refs = _prepare_offline_replay_engines(args, config)
+
+    assert len(engines) == len(refs) == 4
+    # Other nodes have another working directory, and may have another home directory.
+    assert locate.call_args.args[0] == args.offline_data_path == str(tmp_path)
+    used_nodes = [
+        call.kwargs["scheduling_strategy"].node_id for call in actor_class.options.call_args_list
+    ]
+    assert used_nodes == [node_ids[0], node_ids[0], node_ids[1], node_ids[1]]
+    assert args.offline_engine_shards == ["shard-00", "shard-00", "shard-01", "shard-01"]
+    for engine, shard_id in zip(engines, args.offline_engine_shards, strict=True):
+        shard = engine.init.remote.call_args.kwargs["shard"]
+        assert shard == next(s for s in index.shards if s["shard_id"] == shard_id)
+    # Mooncake is one pool, so engines on different nodes share the setting as well.
+    # Each one after the first adds 2.25 times the largest sample.
+    for engine in engines:
+        used = engine.init.remote.call_args.kwargs["mooncake_config"]
+        assert used.global_segment_size == (8 + 3 * 0.25 * 2.25) * 1024**3 / 4
+    for call in actor_class.options.call_args_list:
+        assert call.kwargs["num_cpus"] == 0
+
+
+def test_replay_engine_refuses_a_shard_of_another_capture(tmp_path):
+    from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
+
+    args, writer = _write_dataset(tmp_path)
+    shard = write_shard(writer, "shard-00")
+    module = "torchspec.inference.engine.offline_replay_engine"
+    with (
+        patch(f"{module}.setup_file_logging"),
+        patch(f"{module}.EagleMooncakeStore") as store,
+        patch(f"{module}.check_mooncake_master_available"),
+        patch.object(OfflineReplayEngine, "get_node_ip", return_value="127.0.0.1"),
+    ):
+        engine = OfflineReplayEngine(args, rank=0)
+        with pytest.raises(ValueError, match="another capture"):
+            engine.init(MooncakeConfig(), shard={**shard, "digest": "0" * 64})
+        store.assert_not_called()
+        engine.init(MooncakeConfig(), shard=shard)
+    assert engine.health_check()
+
+
 @pytest.mark.parametrize("engines", [1, 2, 3, 8])
 @pytest.mark.parametrize("samples_per_engine", [1, 4])
 @pytest.mark.parametrize("total", [3000, 3400, 3900, 4125, 4500])
@@ -923,14 +988,27 @@ def test_opening_a_pt_capture_rejects_a_sample_that_is_not_its_file(tmp_path, pr
         OfflineDataset(root)
 
 
-@pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])
-def test_warns_when_a_training_step_may_not_fit_in_mooncake(accumulation_steps, warns):
+@pytest.mark.parametrize(
+    ("accumulation_steps", "inference_batch_size", "warns"),
+    [
+        (1, 1, False),
+        (8, 1, True),
+        (2, 3, False),
+        (3, 2, False),
+        (2, 8, True),  # Whole batches: 8 samples are stored for a step of 2.
+        (2, 4, True),  # With 1 left over, which a partial batch at an epoch's end can cause.
+    ],
+)
+def test_warns_when_a_training_step_may_not_fit_in_mooncake(
+    accumulation_steps, inference_batch_size, warns
+):
     config = MooncakeConfig(global_segment_size="1GB")
     args = Namespace(
         training_num_nodes=1,
         training_num_gpus_per_node=1,
         micro_batch_size=1,
         draft_accumulation_steps=accumulation_steps,
+        inference_batch_size=inference_batch_size,
         offline_max_sample_size=256 * 1024**2,
     )
     resolve_batch_size(args)
@@ -1099,4 +1177,35 @@ def test_mooncake_cpu_client_does_not_create_cuda_stream():
         store.setup(device=torch.device("cpu"))
 
     cuda_stream.assert_not_called()
+    store.close()
+
+
+def test_mooncake_cpu_client_starts_on_a_node_without_a_gpu():
+    from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore
+
+    allocate = torch.empty
+
+    def empty_without_accelerator(*args, pin_memory=False, **kwargs):
+        if pin_memory:
+            raise RuntimeError("Cannot access accelerator device when none is available.")
+        return allocate(*args, **kwargs)
+
+    client = MagicMock()
+    client.setup.return_value = 0
+    client.batch_remove.__doc__ = "batch_remove(keys, force=False)"
+    config = MooncakeConfig(async_put_pool_size=1, host_buffer_size=64, enable_gpu_direct=False)
+    store = MooncakeHiddenStateStore(config)
+    with (
+        patch(
+            "torchspec.transfer.mooncake.store.MooncakeDistributedStore",
+            return_value=client,
+        ),
+        patch("torch.cuda.is_available", return_value=False),
+        patch("torch.empty", empty_without_accelerator),
+    ):
+        store.setup(device=torch.device("cpu"))
+
+    buffer = store._host_buffer_pool.get_buffer()
+    buffer.copy_from_tensor(torch.arange(4))
+    assert buffer.view(32).view(torch.int64).tolist() == [0, 1, 2, 3]
     store.close()

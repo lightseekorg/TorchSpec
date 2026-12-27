@@ -89,6 +89,7 @@ def test_prefill_cache_key_is_stable_and_tracks_sample_count():
         ("eval.jsonl", '{"data_id": "a"}\n', '{"data_id": "changed"}\n'),
         ("manifest.jsonl", '{"data_id": "a"}\n', '{"data_id": "changed"}\n'),
         ("journal.log", "one commit", "one commit and another"),
+        ("shards.json", "one shard", "one shard and another"),
         (
             "dataset.json",
             '{"last_hidden_states_prenorm": false}',

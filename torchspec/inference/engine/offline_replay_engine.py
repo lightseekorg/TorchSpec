@@ -11,6 +11,7 @@ import torch
 
 from torchspec.inference.engine.base import InferenceEngine
 from torchspec.offline.dataset import OfflineDataset, configure_offline_args
+from torchspec.offline.shards import check_local_shard
 from torchspec.ray.ray_actor import RayActor
 from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 from torchspec.transfer.mooncake.utils import check_mooncake_master_available
@@ -35,7 +36,8 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
         self._rows_by_id: dict[str, dict[str, Any]] = {}
         setup_file_logging("offline_replay", rank, group=engine_group)
 
-    def init(self, mooncake_config=None) -> None:
+    def init(self, mooncake_config=None, shard: dict[str, Any] | None = None) -> None:
+        """Open the dataset. ``shard`` is the entry in the shard index that must be on this node."""
         if mooncake_config is None:
             raise ValueError("OfflineReplayEngine requires a Mooncake configuration")
 
@@ -52,6 +54,8 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
         self._dataset = OfflineDataset(
             self.args.offline_data_path, checksum=getattr(self.args, "offline_checksum", False)
         )
+        if shard is not None:
+            check_local_shard(self._dataset, shard)
         configure_offline_args(self._dataset, self.args)
         rows = self._dataset.rows("train") + self._dataset.rows("eval")
         self._rows_by_id = {str(row["data_id"]): row for row in rows}
