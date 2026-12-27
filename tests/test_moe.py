@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from transformers import LlamaConfig
 
 from torchspec.models.draft.auto import AutoDraftModelConfig, AutoEagle3DraftModel
+from torchspec.models.draft.dflash import DFlashDraftModel
 from torchspec.models.draft.moe import (
     LATENT_MOE,
     DraftMoE,
@@ -237,6 +238,13 @@ class TestMoEConfig(unittest.TestCase):
                 config.enable_moe = True
                 with self.assertRaisesRegex(ValueError, "enable_moe is not supported"):
                     AutoEagle3DraftModel.from_config(config)
+
+    def test_a_dflash_draft_built_from_a_llama_config_refuses_enable_moe(self):
+        config = dict(vocab_size=64, intermediate_size=64, num_hidden_layers=1, num_target_layers=1)
+        config.update(num_attention_heads=4, num_key_value_heads=2)
+        DFlashDraftModel(LlamaConfig(**config, hidden_size=32))
+        with self.assertRaisesRegex(ValueError, "enable_moe is not supported"):
+            DFlashDraftModel(LlamaConfig(**config, **_MOE))
 
     def test_invalid_settings_are_refused(self):
         self._load("LlamaForCausalLMEagle4", **_MOE)

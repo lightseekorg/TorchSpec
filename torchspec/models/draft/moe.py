@@ -47,6 +47,13 @@ _PACKED_LATENT = re.compile(r"(.*\.experts)\.(up_proj|down_proj)")
 _PER_EXPERT_LATENT = re.compile(r"(.*\.experts)\.(\d+)\.(up_proj|down_proj)\.weight")
 
 
+def _unsupported(what: str) -> ValueError:
+    return ValueError(
+        f"enable_moe is not supported for {what}, only for Llama-style EAGLE drafts. Earlier "
+        "versions ignored it and trained a dense MLP; remove enable_moe to keep that."
+    )
+
+
 def validate_moe_config(config) -> None:
     """Reject MoE settings the draft would otherwise ignore or misread.
 
@@ -56,11 +63,7 @@ def validate_moe_config(config) -> None:
     if not getattr(config, "enable_moe", False):
         return
     if not isinstance(config, LlamaConfig):
-        raise ValueError(
-            f"enable_moe is not supported for {type(config).__name__} drafts, only for Llama-style "
-            "EAGLE drafts. Earlier versions ignored it and trained a dense MLP; remove enable_moe "
-            "to keep that."
-        )
+        raise _unsupported(f"{type(config).__name__} drafts")
 
     def positive(name):
         value = getattr(config, name, None)
@@ -97,10 +100,18 @@ def validate_moe_config(config) -> None:
         )
 
 
-def build_mlp(config, dense_cls) -> nn.Module:
-    """The MLP of one draft decoder layer: ``dense_cls``, or a MoE when the config enables it."""
+def build_mlp(config, dense_cls, *, supports_moe: bool = False) -> nn.Module:
+    """The MLP of one draft decoder layer: ``dense_cls``, or a MoE when the config enables it.
+
+    A decoder layer opts in with ``supports_moe``. The config class cannot decide this, since a
+    draft can be built directly from another draft's config.
+    """
     validate_moe_config(config)
-    return DraftMoE(config) if getattr(config, "enable_moe", False) else dense_cls(config)
+    if not getattr(config, "enable_moe", False):
+        return dense_cls(config)
+    if not supports_moe:
+        raise _unsupported(f"decoder layers that use {dense_cls.__name__}")
+    return DraftMoE(config)
 
 
 class ExpertRouter(nn.Module):
