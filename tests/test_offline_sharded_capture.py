@@ -760,6 +760,41 @@ def test_a_resume_with_other_input_or_settings_is_refused_before_writing(cluster
     assert cluster.capture(allow_changed_input=True) == {"train": 7, "eval": 2}
 
 
+@pytest.mark.parametrize(
+    ("before", "now"),
+    [("vllm", "vllm"), ("vllm", "sgl"), ("sgl", "vllm"), ("sgl", "sgl"), (None, "sgl")],
+)
+def test_a_resume_notices_samples_above_the_length_limit(cluster, before, now):
+    """vLLM used to save them. The longest sample has 9 tokens."""
+    options = {"args": {"inference_engine_type": before or "sgl", "max_seq_length": 9}}
+    cluster.capture(**options)
+    if before is None:  # As before datasets recorded how they were captured.
+        for path in cluster.root.rglob("dataset.json"):
+            metadata = json.loads(path.read_text())
+            del metadata["capture"]
+            path.write_text(json.dumps(metadata))
+    cluster.train.append(_sample("new", seq_len=3))
+    files = cluster.files()
+    options["args"] = {"inference_engine_type": now, "max_seq_length": 8}
+    if (before, now) != ("sgl", "sgl"):
+        with pytest.raises(ValueError, match="1 samples .* longer than max_seq_length"):
+            cluster.capture(**options)
+        assert cluster.files() == files
+        options["allow_changed_input"] = True
+    assert cluster.capture(**options) == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["new"]
+
+
+def test_a_resume_notices_an_overlong_sample_that_left_the_data(cluster):
+    """Training still reads it. A shard gets only the digests of samples in this run's data."""
+    options = {"args": {"inference_engine_type": "vllm", "max_seq_length": 9}}
+    cluster.capture(**options)
+    cluster.train.pop()  # t5, the only sample with 9 tokens.
+    options["args"]["max_seq_length"] = 8
+    with pytest.raises(ValueError, match="1 samples .* for example 't5'"):
+        cluster.capture(**options)
+
+
 def test_nodes_that_share_the_output_path_are_refused(cluster):
     cluster.disks = {"n3": "shared", "n1": "shared"}
     with pytest.raises(ValueError, match="Several nodes see the same files"):
@@ -1332,9 +1367,9 @@ def test_each_shard_checks_only_the_input_of_its_own_samples(cluster):
     cluster.train.append(_sample("t6"))
     check, sent = sharded_capture._check_shard_inputs, []
 
-    def record(output_dir, digests, allow_changed):
+    def record(output_dir, digests, *options):
         sent.append({data_id for ids in digests.values() for data_id in ids})
-        return check(output_dir, digests, allow_changed)
+        return check(output_dir, digests, *options)
 
     with patch.object(sharded_capture, "_check_shard_inputs", record):
         assert cluster.capture() == {"train": 7, "eval": 2}

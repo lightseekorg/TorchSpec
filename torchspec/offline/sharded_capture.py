@@ -20,7 +20,12 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from torchspec.offline.dataset import OfflineDataset, create_new_dataset, new_segment_layout
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    create_new_dataset,
+    new_segment_layout,
+    recorded_engine,
+)
 from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.offline.segment_store import (
@@ -160,8 +165,12 @@ def _open_shard(
         dataset.close()
 
 
-def _check_shard_inputs(output_dir: str, digests: dict[str, dict], allow_changed: bool) -> int:
-    return OfflineDataset(output_dir).check_inputs(digests, allow_changed=allow_changed)
+def _check_shard_inputs(
+    output_dir: str, digests: dict[str, dict], allow_changed: bool, max_seq_length: int | None
+) -> int:
+    return OfflineDataset(output_dir).check_inputs(
+        digests, allow_changed=allow_changed, max_seq_length=max_seq_length
+    )
 
 
 def _write_probe(output_dir: str, token: str, shard_id: str) -> None:
@@ -467,7 +476,16 @@ class ShardedCapture:
                 self.saved[split].add(data_id)
                 self.tokens[node] += seq_len
 
-    def check_inputs(self, digests: dict[str, dict], *, allow_changed: bool = False) -> int:
+    def engines(self) -> set[str | None]:
+        return {recorded_engine(metadata) for metadata in self.metadata.values()}
+
+    def check_inputs(
+        self,
+        digests: dict[str, dict],
+        *,
+        allow_changed: bool = False,
+        max_seq_length: int | None = None,
+    ) -> int:
         # Each shard gets only the digests of its own samples; the whole dataset can be large.
         parts: dict[str, dict[str, dict]] = {
             node: {split: {} for split in self.saved} for node in self.metadata
@@ -475,7 +493,10 @@ class ShardedCapture:
         for split, saved in self.saved.items():
             for data_id in saved & digests[split].keys():
                 parts[self.owners[data_id]][split][data_id] = digests[split][data_id]
-        calls = {node: (self.output_dir, part, allow_changed) for node, part in parts.items()}
+        calls = {
+            node: (self.output_dir, part, allow_changed, max_seq_length)
+            for node, part in parts.items()
+        }
         return sum(_run_on_nodes(_check_shard_inputs, calls).values())
 
     def ids(self, split: str) -> set[str]:

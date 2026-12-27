@@ -158,6 +158,14 @@ def test_resume_compares_the_input_of_saved_samples(tmp_path, storage, warnings)
         resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}})
     resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}}, allow_changed=True)
     assert "'b'" in warnings.pop() and warnings == []
+    # Both have 4 tokens.
+    resumed.check_inputs({"train": same, "eval": {}}, max_seq_length=4)
+    assert warnings == []
+    with pytest.raises(ValueError, match="2 samples .* longer than max_seq_length"):
+        resumed.check_inputs({"train": same, "eval": {}}, max_seq_length=3)
+    # Training also reads the samples that are not in this run's data.
+    with pytest.raises(ValueError, match="2 samples .* longer than max_seq_length"):
+        resumed.check_inputs({"train": {"a": "digest-a"}, "eval": {}}, max_seq_length=3)
     resumed.check_inputs({"train": {"a": "digest-a"}, "eval": {}})
     assert "1 samples" in warnings[0] and "draft vocabulary" in warnings.pop()
     # Media without a stable encoding has no digest to compare.

@@ -79,14 +79,15 @@ def test_prefill_cache_key_tracks_checksum_verification():
     ("settings", "changes"),
     [
         ({"inference_engine_type": "vllm", "defer_tokenization": True}, True),
-        ({"inference_engine_type": "vllm"}, False),
+        # vLLM also expands the images of a sample that the dataset tokenized.
+        ({"inference_engine_type": "vllm"}, True),
         ({"inference_engine_type": "sgl", "defer_tokenization": True}, False),
     ],
 )
 def test_prefill_cache_key_leaves_out_older_vllm_caches_with_long_samples(
     monkeypatch, settings, changes
 ):
-    """vLLM used to keep samples above max_seq_length when it tokenized them itself."""
+    """vLLM used to keep samples above max_seq_length."""
     payloads = []
     dumps = eval_utils.json.dumps
 

@@ -428,8 +428,9 @@ def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
             args, "prompt_key", "text"
         )
         payload["defer_tokenization"] = bool(getattr(args, "defer_tokenization", False))
-        if payload["defer_tokenization"] and inference_engine_type == "vllm":
-            # Older caches can hold samples longer than max_seq_length.
+        if inference_engine_type == "vllm":
+            # Older caches can hold samples longer than max_seq_length: text that vLLM tokenized,
+            # or images that it expanded. Nothing here tells whether the data has images.
             payload["prompts_cut_to_max_seq_length"] = True
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.md5(serialized.encode()).hexdigest()[:12]

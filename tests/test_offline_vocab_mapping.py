@@ -94,6 +94,16 @@ def test_an_index_that_is_newer_than_the_plan_does_not_match_an_old_mapping(tmp_
         load_vocab_mapping(_opened(tmp_path / "capture"))
 
 
+@pytest.mark.parametrize("plan", ["[]", "null", "{"])
+def test_a_damaged_plan_names_no_capture(tmp_path, plan):
+    """As without a plan. A resume reports the damage."""
+    root = tmp_path / "capture"
+    capture_id = _sharded(root)
+    save_vocab_mapping(root, D2T, T2D, capture_id)
+    (root / "shard_plan.json").write_text(plan)
+    assert torch.equal(load_vocab_mapping(_opened(root))[0], D2T)
+
+
 def test_a_missing_mapping_is_refused(tmp_path):
     _single(tmp_path)
     with pytest.raises(FileNotFoundError, match="vocabulary mapping"):
