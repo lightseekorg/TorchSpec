@@ -123,6 +123,7 @@ def test_an_overwrite_needs_no_directory_sync_on_mounts_without_it(tmp_path, cod
             dataset.close()
 
 
+@patch("torchspec.offline.dataset.get_target_num_hidden_layers", lambda _args: 36)
 @STORAGES
 def test_resume_warns_about_other_engine_options(tmp_path, storage, warnings):
     def args(tokenizer):
@@ -524,7 +525,8 @@ def test_a_layer_mismatch_says_that_the_depth_is_unknown(tmp_path):
         ("trtllm", [-1, 35, 36]),
     ],
 )
-def test_layers_at_the_edge_of_the_model_can_be_captured(tmp_path, engine, layers):
+def test_the_settings_accept_layers_at_the_edge_of_the_model(tmp_path, engine, layers):
+    """This only covers the check of the settings. No engine runs here to capture the layers."""
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
     args = _args(
         target_model_path=str(tmp_path),
@@ -532,6 +534,26 @@ def test_layers_at_the_edge_of_the_model_can_be_captured(tmp_path, engine, layer
         inference_engine_type=engine,
     )
     assert capture_settings(args)["aux_hidden_states_layers"] == layers
+
+
+@pytest.mark.parametrize("engine", ["hf", "sgl", "tokenspeed", "vllm", "trtllm"])
+def test_a_capture_warns_if_it_cannot_check_the_highest_layer(tmp_path, engine, warnings):
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 99],
+        inference_engine_type=engine,
+    )
+    capture_settings(args)
+    if engine in ("vllm", "trtllm"):  # They drop a layer that is too high.
+        assert warnings == []
+    else:
+        (message,) = warnings
+        assert "could not be read" in message and "[1, 99]" in message and engine in message
+
+    warnings.clear()
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 100}))
+    capture_settings(args)
+    assert warnings == []
 
 
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):

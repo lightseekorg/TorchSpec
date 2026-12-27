@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import os
 import time
+import uuid
 from pathlib import Path
 
 import ray
@@ -18,15 +18,24 @@ from torchspec.controller.loop import _safe_training_cleanup
 from torchspec.controller.setup import build_mooncake_config
 from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.inference.factory import create_inference_engines
-from torchspec.offline.dataset import OfflineDataset, capture_settings, check_draft_layers
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    capture_settings,
+    check_draft_layers,
+    create_new_dataset,
+    new_segment_layout,
+    open_old_dataset,
+)
 from torchspec.offline.disk_budget import DiskBudget, DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
+from torchspec.offline.segment_store import OldDataset
 from torchspec.offline.sharded_capture import (
     MissingShardError,
     ShardedCapture,
     ShardSavers,
 )
 from torchspec.offline.shards import SHARD_FILE, SHARD_INDEX_FILE, SHARD_PLAN_FILE
+from torchspec.offline.vocab_mapping import save_vocab_mapping
 from torchspec.ray.placement_group import (
     _ensure_ray_initialized,
     _normalize_node_constraints,
@@ -66,18 +75,24 @@ def _has_reduced_vocab(draft_config) -> bool:
     return getattr(draft_config, "draft_vocab_size", None) not in (None, draft_config.vocab_size)
 
 
-def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
+def _compute_vocab_mapping(controller, draft_config) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not _has_reduced_vocab(draft_config):
-        return
-    path = Path(output_dir).expanduser() / "vocab_mapping.pt"
-    d2t, t2d = ray.get(
+        return None
+    return ray.get(
         controller.compute_vocab_mapping.remote(
             draft_config.vocab_size, draft_config.draft_vocab_size
         )
     )
-    temporary = path.with_suffix(".pt.tmp")
-    torch.save({"d2t": d2t.cpu(), "t2d": t2d.cpu()}, temporary)
-    os.replace(temporary, path)
+
+
+def _save_vocab_mapping(
+    dataset: OfflineDataset | ShardedCapture, mapping: tuple[torch.Tensor, torch.Tensor] | None
+) -> None:
+    if mapping is None:
+        return
+    is_sharded = isinstance(dataset, ShardedCapture)
+    capture_id = dataset.capture_id if is_sharded else dataset.metadata.get("id")
+    save_vocab_mapping(dataset.root, *mapping, capture_id)
 
 
 def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullError:
@@ -93,6 +108,11 @@ def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullErr
 
 
 def _dataset_options(args) -> dict:
+    # OfflineDataset checks this too, but only after an overwrite has deleted the old samples.
+    if args.offline_checksum and args.offline_storage_backend != "segment":
+        raise ValueError(
+            "inference.offline.checksum requires inference.offline.storage_backend=segment"
+        )
     return {
         "last_hidden_states_prenorm": args.last_hidden_states_prenorm,
         "storage": args.offline_storage_backend,
@@ -102,17 +122,67 @@ def _dataset_options(args) -> dict:
     }
 
 
-def _open_dataset(output_dir: str, options: dict, *, overwrite: bool) -> OfflineDataset:
+def _open_dataset(output_dir: str, options: dict) -> OfflineDataset:
     root = Path(output_dir).expanduser()
     # Any one of them: training would open an index that was left behind, not the new samples.
     sharded_files = (SHARD_PLAN_FILE, SHARD_INDEX_FILE, SHARD_FILE)
-    if not overwrite and any((root / name).exists() for name in sharded_files):
+    if any((root / name).exists() for name in sharded_files):
         raise ValueError(
             f"{output_dir} holds part of a sharded capture. Set "
             "inference.offline.shard_across_nodes=true to continue it, or replace this node's "
             "part with --overwrite."
         )
-    return OfflineDataset(output_dir, create=True, overwrite=overwrite, **options)
+    return OfflineDataset(output_dir, create=True, **options)
+
+
+def _check_saver_path(saver, root: Path) -> None:
+    """Refuse a saver on a node with another disk before the old dataset on this one is deleted."""
+    probe = root / f".probe-{uuid.uuid4().hex}"
+    probe.touch()
+    try:
+        if not ray.get(saver.sees.remote(probe.name)):
+            raise RuntimeError(
+                f"The process that saves the samples runs on a node that does not see {root}. Use "
+                "storage that all nodes share, or set inference.offline.shard_across_nodes=true."
+            )
+    finally:
+        probe.unlink()
+
+
+def _replace_old_dataset(old: OldDataset, options: dict, new_bytes: int) -> OfflineDataset:
+    """Delete the old dataset and create the new one. ``old`` stays locked."""
+    old.check(new_bytes)
+    old.clear()
+    old.check_empty()
+    create_new_dataset(old.root, options, is_locked=True)
+    return OfflineDataset(old.root)
+
+
+def _give_up_overwrite(old: OldDataset | ShardedCapture | None, output_dir: str) -> None:
+    """Release the locks of an overwrite that failed, and say what is left of the old data.
+
+    ``old`` is None if it failed before it locked anything.
+    """
+    if old is not None and old.cleared:
+        logger.error(
+            "The old data at %s is deleted. If no other capture uses that path now, run this one "
+            "again without --overwrite, unless that run asks for it.",
+            output_dir,
+        )
+    elif old is not None and old.deleting:
+        logger.error(
+            "This run stopped while it replaced the old data at %s, so part of that may be gone. "
+            "Run it again with --overwrite.",
+            output_dir,
+        )
+    else:
+        logger.error(
+            "This run deleted nothing. To replace the old data at %s, run it again with "
+            "--overwrite. Without that, new samples would be added to the old ones.",
+            output_dir,
+        )
+    if old is not None:
+        old.close()
 
 
 def _open_shards(
@@ -227,9 +297,14 @@ def materialize(
     # Before the whole capture, or an overwrite.
     check_draft_layers(options["capture"], draft_config)
     sharded = getattr(args, "offline_shard_across_nodes", False)
-    inference_pg = None
-    if not sharded:
-        dataset = _open_dataset(output_dir, options, overwrite=overwrite)
+    root = Path(output_dir).expanduser()
+    inference_pg = dataset = None
+    # What an overwrite has not deleted yet. It stays until the first new sample is in memory.
+    old: OldDataset | ShardedCapture | None = None
+    if not sharded and overwrite and root.exists():
+        old = open_old_dataset(root, options["storage"], options["checksum"], options["disk"])
+    elif not sharded:
+        dataset = _open_dataset(output_dir, options)
 
     try:
         _ensure_ray_initialized()
@@ -246,27 +321,32 @@ def materialize(
             dataset, inference_pg = _open_shards(
                 args, output_dir, options, input_digests, listed, overwrite=overwrite
             )
-        # Before anything is written, so a refused resume leaves the dataset as it was.
-        changed = dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
-        if changed and _has_reduced_vocab(draft_config):
-            raise ValueError(
-                "--allow-changed-input does not work with a reduced draft vocabulary. It would be "
-                "chosen from the changed input, not from the saved samples that training uses. "
-                "Restore the input, capture to a new path, or replace the dataset with --overwrite."
-            )
-        if any(ids.keys() - dataset.ids(split) for split, ids in input_digests.items()):
-            try:
-                dataset.check_disk()  # before writing anything or loading the target model
-            except DiskFullError as exc:
-                if sharded and overwrite:  # The old samples are still there.
-                    raise
-                raise _disk_full_report(dataset, input_digests, exc) from exc
+            old = dataset if overwrite else None
+        if old is None:
+            # Before anything is written, so a refused resume leaves the dataset as it was.
+            changed = dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
+            if changed and _has_reduced_vocab(draft_config):
+                raise ValueError(
+                    "--allow-changed-input does not work with a reduced draft vocabulary. It would "
+                    "be chosen from the changed input, not from the saved samples that training "
+                    "uses. Restore the input, capture to a new path, or replace the dataset with "
+                    "--overwrite."
+                )
+            if any(ids.keys() - dataset.ids(split) for split, ids in input_digests.items()):
+                try:
+                    dataset.check_disk()  # before writing anything or loading the target model
+                except DiskFullError as exc:
+                    raise _disk_full_report(dataset, input_digests, exc) from exc
+        elif sharded:
+            dataset.check_disk()
         if sharded:
             dataset.begin(input_digests)
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
-        _save_vocab_mapping(controller, output_dir, draft_config)
+        vocab_mapping = _compute_vocab_mapping(controller, draft_config)
+        if old is None:
+            _save_vocab_mapping(dataset, vocab_mapping)
         # A shard can only drop samples it holds itself, so a sharded resume always skips them.
-        if sharded or dataset.storage == "segment":
+        if old is None and (sharded or dataset.storage == "segment"):
             saved = {split: dataset.ids(split) for split in ("train", "eval")}
             train_size, eval_size = ray.get(controller.skip_saved.remote(saved))
             if not train_size and not eval_size:
@@ -282,8 +362,12 @@ def materialize(
         launch_mooncake_master(args)
         mooncake_config = build_mooncake_config(args)
         engines = create_inference_engines(args, inference_pg, mooncake_config)
+    except BaseException:
+        if old is not None or (sharded and overwrite):
+            _give_up_overwrite(old, output_dir)
+        raise
     finally:
-        if not sharded:
+        if not sharded and dataset is not None:
             dataset.close()  # the saver takes the writer lock next
 
     savers = saver = manager = manager_future = counts = disk_full = None
@@ -307,10 +391,18 @@ def materialize(
                 dataset, mooncake_config, input_digests, queues, max_pending=max_pending
             )
         else:
+            metadata = dataset.metadata if old is None else None
             saver = OfflineSavingActor.remote(
-                output_dir, mooncake_config, dataset.metadata, input_digests, options["disk"]
+                output_dir,
+                mooncake_config,
+                metadata,
+                input_digests,
+                options["disk"],
+                layout=new_segment_layout(options),
             )
             ray.get(saver.set_queues.remote(train_queues[0], eval_queues[0]))
+            if old is not None:
+                _check_saver_path(saver, root)
 
         manager = AsyncInferenceManager.remote(
             args,
@@ -342,7 +434,28 @@ def materialize(
                     # pending ones first.
                     savers.wait_for_slot()
                 if ray.get(method.remote()):
-                    if sharded:
+                    if old is not None:
+                        # The new sample waits in memory, so old and new need not both fit on the
+                        # disk, and a capture that cannot start deletes nothing.
+                        if sharded:
+                            dataset.replace_old(savers.receive_first(split))
+                        else:
+                            new_bytes = ray.get(saver.receive_from_queue.remote(split))
+                            dataset = _replace_old_dataset(old, options, new_bytes)
+                        _save_vocab_mapping(dataset, vocab_mapping)
+                        old.close()  # The savers take the writer locks next.
+                        old = None
+                        logger.info(
+                            "Deleted the old data at %s, because the first new sample has "
+                            "arrived. If this capture stops, run it again without --overwrite.",
+                            output_dir,
+                        )
+                        if sharded:
+                            savers.save_first()
+                        else:
+                            ray.get(saver.open.remote(dataset.metadata))
+                            ray.get(saver.save_received.remote())
+                    elif sharded:
                         savers.save_from_queue(split)
                     else:
                         ray.get(saver.save_from_queue.remote(split))
@@ -380,6 +493,8 @@ def materialize(
     except DiskFullError as exc:
         disk_full = exc
     finally:
+        if old is not None:
+            _give_up_overwrite(old, output_dir)
         try:
             if savers is not None:
                 savers.close()
@@ -394,6 +509,8 @@ def materialize(
             logger.warning("Failed to stop materialization controller: %s", exc)
 
     if disk_full is not None:
+        if old is not None:  # Its samples are not from this run.
+            raise disk_full
         # Reopened after the savers closed it, so this counts what is really on disk.
         dataset = ShardedCapture(output_dir, **options) if sharded else OfflineDataset(output_dir)
         raise _disk_full_report(dataset, input_digests, disk_full)

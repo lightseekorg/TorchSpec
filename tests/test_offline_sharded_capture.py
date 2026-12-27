@@ -7,7 +7,7 @@ import re
 import shutil
 from argparse import Namespace
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -20,8 +20,9 @@ pytest.importorskip("mooncake.store", exc_type=ImportError)
 
 from torchspec.controller import inference_manager, training_controller
 from torchspec.inference import factory
-from torchspec.offline import generate, saving_actor, sharded_capture
-from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline import dataset as offline_dataset
+from torchspec.offline import generate, saving_actor, segment_store, sharded_capture
+from torchspec.offline.dataset import OfflineDataset, create_new_dataset
 from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.shards import (
     check_local_shard,
@@ -29,6 +30,7 @@ from torchspec.offline.shards import (
     open_training_dataset,
     read_shard,
 )
+from torchspec.offline.vocab_mapping import load_vocab_mapping
 from torchspec.utils.types import ENGINE_NODES, InferenceInput, InferenceOutput
 
 STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
@@ -91,6 +93,9 @@ class _Cluster:
         self.full = set()  # Nodes with less free disk space than the reserve.
         self.joining = {}  # Nodes that join while the placement group waits for GPUs.
         self.disks = {}  # Overrides the disk of a node.
+        self.produces = True  # Whether the engines return any sample.
+        self.saver_node = self.driver  # Where Ray starts the only saver of a normal capture.
+        self.tensor_names = {"input_ids", "hidden_states"}
 
     @contextmanager
     def on(self, node):
@@ -171,7 +176,7 @@ class _Cluster:
             samples.update({s["data_id"]: s for s in self.train})
             entries = controller.get_prompts.remote(100)
             self.inferred = [entry.data_id for entry in entries]
-            for index, entry in enumerate(entries):
+            for index, entry in enumerate(entries if self.produces else []):
                 seq_len = samples[entry.data_id]["input_ids"].numel()
                 metadata = {"source": "test"}
                 if engine_nodes:
@@ -227,8 +232,17 @@ class _Cluster:
             self.during_engine_start()
             return engines
 
+        buffers = []
+
+        def reuse_buffers(*_args, **_kwargs):
+            """Mooncake can use the memory of a sample again after the sample is removed."""
+            for tensor in buffers:
+                tensor.fill_(-1)
+
         def get_tensors(key, shapes, **_kwargs):
-            tensors = {name: torch.zeros(shape) for name, shape in shapes.items()}
+            names = shapes.keys() & self.tensor_names
+            tensors = {name: torch.zeros(shapes[name]) for name in names}
+            buffers.extend(tensors.values())
             return MagicMock(to_tensor_dict=lambda: tensors)
 
         ray = MagicMock(get=lambda value: value, put=lambda value: value)
@@ -250,7 +264,9 @@ class _Cluster:
         lock_class.options.side_effect = lambda node: SimpleNamespace(
             remote=lambda *a: self._lock(node, *a)
         )
-        saver_class.remote.side_effect = lambda *a: self._saver(self.driver, *a)
+        saver_class.remote.side_effect = lambda *a, **options: self._saver(
+            self.saver_node, *a, **options
+        )
         draft = Namespace(vocab_size=10, draft_vocab_size=self.draft_vocab_size)
         patches = {
             "ray": ray,
@@ -294,6 +310,7 @@ class _Cluster:
             patch("torchspec.offline.disk_budget.free_disk_bytes", self._free_disk_bytes),
         ):
             connect.return_value.get.side_effect = get_tensors
+            connect.return_value.remove_eagle3_tensors.side_effect = reuse_buffers
             return generate.materialize(Namespace(**{**values, **(args or {})}), output, **kwargs)
 
 
@@ -444,19 +461,19 @@ def test_a_run_beside_another_capture_changes_nothing(cluster, busy, overwrite):
 def test_an_overwrite_keeps_every_node_locked_until_the_last_is_cleared(cluster):
     cluster.capture(storage="segment")
     files = cluster.files()
-    clear, locked = sharded_capture.clear_dataset, []
+    clear, locked = segment_store.clear_dataset, []
 
     def lost(root, fd):
         # A cleared shard cannot be opened, so only look at the journal that carries the lock.
         for node in cluster.nodes:
             with pytest.raises(RuntimeError, match="Another process is writing"):
-                sharded_capture.lock_dataset(cluster.capture_dir(node).resolve())
+                segment_store.lock_dataset(cluster.capture_dir(node).resolve())
         locked.append(root)
         if len(locked) == 3:
             raise OSError("node lost")
         clear(root, fd)
 
-    with patch.object(sharded_capture, "clear_dataset", lost):
+    with patch.object(segment_store, "clear_dataset", lost):
         with pytest.raises(OSError, match="node lost"):
             cluster.capture(storage="segment", overwrite=True)
     assert len(locked) == 3 and cluster.files() != files
@@ -470,21 +487,21 @@ def test_an_overwrite_also_locks_a_shard_without_a_journal(cluster):
     """Another capture has created the shard, but its saver has not started to write."""
     cluster.capture(storage="segment")
     (cluster.capture_dir("n1") / "journal.log").unlink()
-    clear, writer = sharded_capture.clear_dataset, OfflineDataset(cluster.capture_dir("n1"))
+    clear, writer = segment_store.clear_dataset, OfflineDataset(cluster.capture_dir("n1"))
 
     def clear_as_the_saver_starts(root, fd):
         with pytest.raises(RuntimeError, match="Another process is writing"):
             writer.open_writer()
         clear(root, fd)
 
-    with patch.object(sharded_capture, "clear_dataset", clear_as_the_saver_starts):
+    with patch.object(segment_store, "clear_dataset", clear_as_the_saver_starts):
         assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
 
 
 def test_a_node_lost_before_all_are_locked_deletes_nothing(cluster):
     cluster.capture(storage="segment")
     files = cluster.files()
-    lock, calls = sharded_capture.lock_dataset, []
+    lock, calls = segment_store.lock_dataset, []
 
     def lost(root):
         calls.append(root)
@@ -492,7 +509,7 @@ def test_a_node_lost_before_all_are_locked_deletes_nothing(cluster):
             raise OSError("node lost")
         return lock(root)
 
-    with patch.object(sharded_capture, "lock_dataset", lost):
+    with patch.object(segment_store, "lock_dataset", lost):
         with pytest.raises(OSError, match="node lost"):
             cluster.capture(storage="segment", overwrite=True)
     assert cluster.files() == files
@@ -639,9 +656,10 @@ def test_a_busy_saver_does_not_hold_up_the_others():
         addresses={"a": "a", "b": "b"},
         owners={},
         metadata={"a": {}, "b": {}},
-        options={"disk": None},
+        options={"disk": None, "storage": "pt"},
         tokens={"a": 0, "b": 0},
         output_dir="/data",
+        overwrite=False,
         check_unchanged=lambda: None,
     )
     queue = Queue()
@@ -913,11 +931,11 @@ def test_nodes_that_return_during_the_wait_for_gpus_have_their_input_checked(clu
     cluster.nodes["n0"], cluster.driver = "10.0.0.0", "n0"
     write_plan, calls = sharded_capture._write_plan, []
 
-    def crash(output_dir, plan):
+    def crash(output_dir, plan, is_locked):
         if calls:
             raise OSError("crash")
         calls.append(plan)
-        write_plan(output_dir, plan)
+        write_plan(output_dir, plan, is_locked)
 
     with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
         cluster.capture()
@@ -936,11 +954,11 @@ def test_a_new_driver_shard_is_named_in_every_plan_after_a_crash(cluster):
     cluster.train.append(_sample("t6"))
     write_plan, calls = sharded_capture._write_plan, []
 
-    def crash(output_dir, plan):
+    def crash(output_dir, plan, is_locked):
         if len(calls) == 1:
             raise OSError("crash")
         calls.append(plan)
-        write_plan(output_dir, plan)
+        write_plan(output_dir, plan, is_locked)
 
     with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
         cluster.capture()
@@ -1287,10 +1305,10 @@ def test_a_shard_that_was_away_after_a_crash_keeps_its_own_id(cluster):
 def test_parts_of_a_new_capture_cannot_be_completed_separately(cluster):
     write_plan = sharded_capture._write_plan
 
-    def crash(output_dir, plan):
+    def crash(output_dir, plan, is_locked):
         if len(plan["shards"]) == 3:  # Every shard has its first plan by now.
             raise OSError("crash")
-        write_plan(output_dir, plan)
+        write_plan(output_dir, plan, is_locked)
 
     with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
         cluster.capture()
@@ -1551,3 +1569,542 @@ def test_a_complete_capture_needs_no_disk_space(cluster):
     cluster.capture(storage="segment")
     cluster.full = set(cluster.nodes)
     assert cluster.capture(storage="segment") == {"train": 6, "eval": 2}
+
+
+SHARDED = pytest.mark.parametrize("sharded", [True, False])
+
+
+def _old_capture(cluster, storage, sharded, draft_vocab_size=5):
+    """Save samples that no later run has, and a vocabulary mapping; return all files."""
+    mapping = (torch.zeros(5), torch.zeros(10))
+    train = cluster.train
+    cluster.train = [_sample(f"old{i}") for i in range(9)]
+    cluster.draft_vocab_size = draft_vocab_size
+    controller = _local_class(training_controller.AsyncTrainingController)
+    with patch.object(controller, "compute_vocab_mapping", return_value=mapping):
+        cluster.capture(storage=storage, sharded=sharded)
+    cluster.train = train
+    return cluster.files()
+
+
+def _overwrite(cluster, storage, sharded, **kwargs):
+    """Run an overwrite; return its result and the text of its error messages."""
+    mapping = (torch.ones(5), torch.ones(10))
+    controller = _local_class(training_controller.AsyncTrainingController)
+    with (
+        patch.object(controller, "compute_vocab_mapping", return_value=mapping),
+        patch.object(generate, "logger") as logger,
+    ):
+        try:
+            result = cluster.capture(storage=storage, sharded=sharded, overwrite=True, **kwargs)
+        except Exception as error:
+            result = error
+    return result, " ".join(c.args[0] % c.args[1:] for c in logger.error.call_args_list)
+
+
+def _all_ids(cluster):
+    nodes = [n for n in cluster.nodes if (cluster.capture_dir(n) / "dataset.json").exists()]
+    return Counter(data_id for node in nodes for data_id in cluster.ids(node))
+
+
+@STORAGES
+@SHARDED
+@pytest.mark.parametrize(
+    ("broken", "message"),
+    [
+        ("placement", "Timed out waiting for GPUs"),
+        ("engines", "engine failed"),
+        ("saver", "no Mooncake here"),
+        ("samples", "Inference drained early"),
+        ("transfer", "missing tensors"),
+        ("mapping", "no input_ids"),
+    ],
+)
+def test_an_overwrite_that_cannot_start_changes_nothing(cluster, storage, sharded, broken, message):
+    files = _old_capture(cluster, storage, sharded)
+    patches = nullcontext()
+    if broken == "placement":
+        cluster.has_gpus = False
+    elif broken == "engines":
+        cluster.during_engine_start = MagicMock(side_effect=RuntimeError(message))
+    elif broken == "saver":
+        cluster.broken_saver = "n2"
+    elif broken == "samples":
+        cluster.produces = False
+    elif broken == "transfer":
+        cluster.tensor_names = {"input_ids"}
+    else:
+        patches = patch.object(generate, "_compute_vocab_mapping", side_effect=ValueError(message))
+    with patches:
+        error, logged = _overwrite(cluster, storage, sharded)
+    assert re.search(message, str(error))
+    assert "deleted nothing" in logged and "with --overwrite" in logged
+    assert cluster.files() == files  # Also no lock file that was not there before.
+
+    # The locks are free, so the same command works once the cause is gone.
+    cluster.has_gpus = cluster.produces = True
+    cluster.during_engine_start, cluster.broken_saver = lambda: None, None
+    cluster.tensor_names = {"input_ids", "hidden_states"}
+    assert _overwrite(cluster, storage, sharded) == ({"train": 6, "eval": 2}, "")
+    assert _all_ids(cluster) == Counter(ALL_IDS)
+    mapping = torch.load(cluster.capture_dir("n2") / "vocab_mapping.pt")
+    assert mapping["d2t"].tolist() == [1] * 5
+
+
+@STORAGES
+@SHARDED
+def test_an_overwrite_deletes_only_once_the_first_sample_is_in_memory(cluster, storage, sharded):
+    files = _old_capture(cluster, storage, sharded)
+    actor = _local_class(saving_actor.OfflineSavingActor)
+    receive, clear, events = actor.receive, segment_store.clear_dataset, []
+
+    def record_receive(self, *args):
+        now = cluster.files()
+        assert {path: now.get(path) for path in files} == files
+        size = receive(self, *args)
+        events.append("received")
+        assert self.received["tensors"]["hidden_states"].numel()
+        return size
+
+    def record_clear(root, fd):
+        events.append("cleared")
+        clear(root, fd)
+        assert not (root / "vocab_mapping.pt").exists()
+
+    with (
+        patch.object(actor, "receive", record_receive),
+        patch.object(segment_store, "clear_dataset", record_clear),
+    ):
+        assert _overwrite(cluster, storage, sharded) == ({"train": 6, "eval": 2}, "")
+    assert events == ["received"] + ["cleared"] * (3 if sharded else 1)
+    assert _all_ids(cluster) == Counter(ALL_IDS)
+
+
+@STORAGES
+@SHARDED
+def test_old_data_is_locked_on_every_node_while_the_engines_start(cluster, storage, sharded):
+    """Also on a node that gets no new shard."""
+    _old_capture(cluster, storage, sharded)
+    cluster.engines = ["n1"]  # n2 only gets the index, and n3 nothing.
+    held = []
+
+    def look():
+        for node in cluster.nodes if sharded else ["n2"]:
+            with pytest.raises(RuntimeError, match="Another process is writing"):
+                segment_store.lock_dataset(cluster.capture_dir(node).resolve())
+            held.append(node)
+
+    cluster.during_engine_start = look
+    assert _overwrite(cluster, storage, sharded)[0] == {"train": 6, "eval": 2}
+    assert len(held) == (3 if sharded else 1)
+    assert _all_ids(cluster) == Counter(ALL_IDS)
+    if sharded:
+        assert cluster.holders() == {"n1"}
+
+
+@STORAGES
+@SHARDED
+def test_a_crash_after_the_delete_leaves_a_capture_that_can_resume(cluster, storage, sharded):
+    _old_capture(cluster, storage, sharded)
+    actor = _local_class(saving_actor.OfflineSavingActor)
+    with patch.object(actor, "save_received", side_effect=OSError("crash")):
+        error, logged = _overwrite(cluster, storage, sharded)
+    assert (str(error), logged) == ("crash", "")
+    assert _all_ids(cluster) == Counter()
+    # Without --overwrite, which would delete the new samples again.
+    cluster.draft_vocab_size = 10
+    assert cluster.capture(storage=storage, sharded=sharded) == {"train": 6, "eval": 2}
+    assert set(cluster.inferred) == ALL_IDS and _all_ids(cluster) == Counter(ALL_IDS)
+
+
+@STORAGES
+@SHARDED
+@pytest.mark.parametrize("wrote", ["dataset.json", "shard_plan.json"])
+def test_an_overwrite_leaves_a_capture_alone_that_starts_during_the_delete(
+    cluster, storage, sharded, wrote
+):
+    """``shard_plan.json`` alone is what a sharded capture has on a driver without a shard."""
+    _old_capture(cluster, storage, sharded)
+    rival = cluster.capture_dir("n3" if sharded else cluster.driver)
+    clear, lock = segment_store.clear_dataset, segment_store.lock_dataset
+
+    def clear_while_another_starts(root, fd):
+        clear(root, fd)
+        if root == rival.resolve():
+            (root / wrote).write_text("rival")
+
+    with patch.object(segment_store, "clear_dataset", clear_while_another_starts):
+        error, logged = _overwrite(cluster, storage, sharded)
+    assert "Another capture has just started" in str(error)
+    # Another overwrite would delete the capture that started.
+    assert "is deleted" in logged and "again without --overwrite" in logged
+    assert [path.name for path in rival.iterdir() if path.name != "journal.log"] == [wrote]
+    assert (rival / wrote).read_text() == "rival"
+    os.close(lock(rival))
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_a_new_dataset_is_not_created_over_another_one(tmp_path, storage):
+    options = {"last_hidden_states_prenorm": False, "storage": storage, "checksum": False}
+    metadata = create_new_dataset(tmp_path, options | {"capture": None})
+    assert OfflineDataset(tmp_path).metadata == metadata
+    with pytest.raises(RuntimeError, match="Another capture has just started"):
+        create_new_dataset(tmp_path, options | {"capture": None})
+    assert OfflineDataset(tmp_path).metadata == metadata
+
+
+@pytest.mark.parametrize("other", ["pt", "segment"])
+@SHARDED
+def test_an_overwrite_goes_on_if_its_lock_stops_another_capture(cluster, sharded, other):
+    """The other one is refused before it leaves a file that would stop the overwrite as well."""
+    _old_capture(cluster, "segment", sharded)
+    clear, refused = segment_store.clear_dataset, []
+
+    def clear_while_another_tries(root, fd):
+        clear(root, fd)
+        options = {"storage": other, "last_hidden_states_prenorm": False}
+        with pytest.raises(RuntimeError, match="Another process is writing"):
+            OfflineDataset(root, create=True, **options)
+        refused.append(root)
+
+    with patch.object(segment_store, "clear_dataset", clear_while_another_tries):
+        assert _overwrite(cluster, "segment", sharded) == ({"train": 6, "eval": 2}, "")
+    assert len(refused) == (3 if sharded else 1)
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_a_new_node_that_another_capture_has_locked_leaves_the_others_alone(cluster, storage):
+    cluster.driver, cluster.engines = "n2", ["n2", "n3"]
+    cluster.capture(storage=storage)
+    files = {node: _files_of(cluster, node) for node in ("n2", "n3")}
+    cluster.engines = ["n1", "n2", "n3"]
+    cluster.train.append(_sample("new"))
+    cluster.capture_dir("n1").mkdir(parents=True)
+    fd = segment_store.lock_dataset(cluster.capture_dir("n1"))
+    try:
+        with pytest.raises(RuntimeError, match="Another process is writing"):
+            cluster.capture(storage=storage)
+    finally:
+        os.close(fd)
+    assert {node: _files_of(cluster, node) for node in ("n2", "n3")} == files
+    # A plan there would stop the other capture, or make its dataset look like a shard.
+    assert [path.name for path in _files_of(cluster, "n1")] == ["journal.log"]
+    assert cluster.capture(storage=storage) == {"train": 7, "eval": 2}
+
+
+def test_a_failed_capture_does_not_remove_the_dataset_of_another_one(tmp_path):
+    """Without a journal there is no lock, so an overwrite can replace the file during the sync."""
+    options = {"storage": "pt", "checksum": False, "capture": {}}
+    options["last_hidden_states_prenorm"] = False
+    path, sync, other = tmp_path / "dataset.json", MagicMock(), []
+
+    def replaced_and_full(fd):
+        path.unlink()
+        sync.side_effect = None
+        other.append(create_new_dataset(tmp_path, options))
+        raise OSError("disk full")
+
+    sync.side_effect = replaced_and_full
+    full = SimpleNamespace(**{**vars(os), "fsync": sync})
+    with patch.object(offline_dataset, "os", full):
+        with pytest.raises(OSError, match="disk full"):
+            create_new_dataset(tmp_path, options)
+    assert [OfflineDataset(tmp_path).metadata] == other
+
+
+def _files_of(cluster, node):
+    root = cluster.capture_dir(node)
+    return {path: data for path, data in cluster.files().items() if path.is_relative_to(root)}
+
+
+@STORAGES
+@SHARDED
+def test_a_full_disk_right_after_the_delete_leaves_a_directory_that_can_resume(
+    cluster, storage, sharded
+):
+    _old_capture(cluster, storage, sharded)
+    # In this module, the first sync after the delete is the one of the new dataset.json.
+    full = SimpleNamespace(**{**vars(os), "fsync": MagicMock(side_effect=OSError("disk full"))})
+    with patch.object(offline_dataset, "os", full):
+        error, logged = _overwrite(cluster, storage, sharded)
+    assert "disk full" in str(error) and "again without --overwrite" in logged
+    assert not [path for path in cluster.files() if path.name == "dataset.json"]
+    cluster.draft_vocab_size = 10
+    assert cluster.capture(storage=storage, sharded=sharded) == {"train": 6, "eval": 2}
+
+
+@STORAGES
+@SHARDED
+def test_an_overwrite_keeps_its_locks_until_the_new_capture_is_there(cluster, storage, sharded):
+    """In a gap, another overwrite could start, and get the vocabulary mapping of this one."""
+    _old_capture(cluster, storage, sharded)
+    save, saved = generate._save_vocab_mapping, []
+
+    def save_while_locked(dataset, mapping):
+        save(dataset, mapping)
+        for node in cluster.nodes if sharded else [cluster.driver]:
+            root = cluster.capture_dir(node)
+            assert (root / "dataset.json").exists()
+            with pytest.raises(RuntimeError, match="Another process is writing"):
+                segment_store.lock_dataset(root)
+        saved.append(mapping)
+
+    with patch.object(generate, "_save_vocab_mapping", save_while_locked):
+        assert _overwrite(cluster, storage, sharded) == ({"train": 6, "eval": 2}, "")
+    assert len(saved) == 1
+
+
+SAVER = _local_class(saving_actor.OfflineSavingActor)
+# Every step of an overwrite that can fail, in order: what does it, which call of it fails, what is
+# left of the old data, and whether only a capture across nodes has the step. A start of the engines
+# or the savers that fails is in test_an_overwrite_that_cannot_start_changes_nothing.
+OVERWRITE_STEPS = {
+    "lock": (segment_store.OldDataset, "__init__", 0, "all", False),
+    "last lock": (segment_store.OldDataset, "__init__", 2, "all", True),
+    "sample": (SAVER, "receive", 0, "all", False),
+    "check": (segment_store.OldDataset, "check", 0, "all", False),
+    "last check": (segment_store.OldDataset, "check", 2, "all", True),
+    "delete": (segment_store, "clear_dataset", 0, "part", False),
+    "last delete": (segment_store, "clear_dataset", 2, "part", True),
+    "look for others": (segment_store.OldDataset, "check_empty", 0, "none", False),
+    "first plan": (sharded_capture, "_write_plan", 0, "none", True),
+    "second plan": (sharded_capture, "_write_plan", 1, "none", True),
+    "last plan": (sharded_capture, "_write_plan", 5, "none", True),
+    "dataset": (offline_dataset, "_write_metadata", 0, "none", False),
+    "last dataset": (offline_dataset, "_write_metadata", 2, "none", True),
+    "mapping": (generate, "_save_vocab_mapping", 0, "none", False),
+    "open": (SAVER, "open", 0, "none", False),
+    "last open": (SAVER, "open", 2, "none", True),
+    "save": (SAVER, "save_received", 0, "none", False),
+}
+
+
+@pytest.mark.parametrize(
+    ("step", "sharded"),
+    [(step, sharded) for step in OVERWRITE_STEPS for sharded in {True, OVERWRITE_STEPS[step][4]}],
+)
+@STORAGES
+def test_the_advice_works_wherever_an_overwrite_stops(cluster, storage, sharded, step):
+    owner, name, passed, left, _only_sharded = OVERWRITE_STEPS[step]
+    files = _old_capture(cluster, storage, sharded)
+    function, calls = getattr(owner, name), []
+
+    def fail(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == passed + 1:
+            raise RuntimeError("stop here")
+        return function(*args, **kwargs)
+
+    with patch.object(owner, name, fail):
+        error, logged = _overwrite(cluster, storage, sharded)
+    assert "stop here" in str(error)
+
+    if left == "all":
+        assert cluster.files() == files
+    if left == "none":
+        assert not _all_ids(cluster)
+    # An error before the first lock, or after the last one is released, needs no more advice.
+    silent = (step == "lock" and not sharded) or step in ("open", "last open", "save")
+    assert bool(logged) == (not silent)
+    if logged:
+        says, flag = {
+            "all": ("deleted nothing", "again with --overwrite"),
+            "part": ("may be gone", "again with --overwrite"),
+            "none": ("is deleted", "again without --overwrite"),
+        }[left]
+        assert says in logged and flag in logged
+
+    cluster.draft_vocab_size = 5
+    controller = _local_class(training_controller.AsyncTrainingController)
+    mapping = (torch.ones(5), torch.ones(10))
+    with patch.object(controller, "compute_vocab_mapping", return_value=mapping):
+        counts = cluster.capture(storage=storage, sharded=sharded, overwrite=left != "none")
+    assert counts == {"train": 6, "eval": 2} and _all_ids(cluster) == Counter(ALL_IDS)
+    dataset = open_training_dataset(cluster.capture_dir(cluster.driver))
+    assert torch.equal(load_vocab_mapping(dataset)[0], mapping[0])
+
+
+def test_the_advice_also_fits_a_node_that_is_lost_after_the_delete(cluster):
+    """The next run cannot continue without its shard, and may then ask for --overwrite."""
+    cluster.engines, cluster.driver = ["n2", "n3"], "n1"
+    _old_capture(cluster, "segment", True)
+    with patch.object(offline_dataset, "_write_metadata", side_effect=OSError("node lost")):
+        _error, logged = _overwrite(cluster, "segment", True)
+    assert "again without --overwrite, unless that run asks for it" in logged
+    cluster.draft_vocab_size = 10
+    cluster.engines = ["n3"]
+    del cluster.nodes["n2"]
+    with pytest.raises(sharded_capture.MissingShardError, match="start over with --overwrite"):
+        cluster.capture(storage="segment")
+    assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
+
+
+@STORAGES
+@SHARDED
+def test_a_crash_during_the_delete_asks_for_another_overwrite(cluster, storage, sharded):
+    _old_capture(cluster, storage, sharded)
+    clear, cleared = segment_store.clear_dataset, []
+
+    def crash(root, fd):
+        if len(cleared) == (1 if sharded else 0):
+            raise OSError("crash")
+        cleared.append(root)
+        clear(root, fd)
+
+    with patch.object(segment_store, "clear_dataset", crash):
+        error, logged = _overwrite(cluster, storage, sharded)
+    assert str(error) == "crash"
+    assert "may be gone" in logged and "again with --overwrite" in logged
+    assert _overwrite(cluster, storage, sharded) == ({"train": 6, "eval": 2}, "")
+    assert _all_ids(cluster) == Counter(ALL_IDS)
+
+
+@pytest.mark.parametrize("changed", ["n1", "n2", "n3"])
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_node_that_must_not_be_cleared_any_more_stops_the_delete_on_all(cluster, changed, lost):
+    """``pt`` storage has no writer lock, so another capture can add samples meanwhile."""
+    _old_capture(cluster, "pt", True)
+    cluster.engines = ["n1"]
+    files = {}
+
+    def add():
+        tensors = {"input_ids": torch.ones(1, 2), "hidden_states": torch.ones(1, 2, 6)}
+        if not lost:
+            other = OfflineDataset(cluster.capture_dir(changed))
+            other.append("train", data_id="x", tensors=tensors, packed_loss_mask=None)
+        files.update({p: d for p, d in cluster.files().items() if p.name != "journal.log"})
+
+    def check(self):
+        if lost and os.environ["HOME"].endswith(changed):
+            raise OSError("node lost")
+        return check_lock(self)
+
+    check_lock, cluster.during_engine_start = _ShardLock.check, add
+    with patch.object(_ShardLock, "check", check):
+        error, logged = _overwrite(cluster, "pt", True)
+    if lost:
+        assert str(error) == "node lost"
+    else:
+        assert str(error).startswith(f"Node {cluster.nodes[changed]}: Another process changed")
+    assert "deleted nothing" in logged
+    assert {p: d for p, d in cluster.files().items() if p.name != "journal.log"} == files
+
+
+def test_an_overwrite_on_one_node_notices_samples_that_another_capture_added(cluster):
+    _old_capture(cluster, "pt", False)
+    tensors = {"input_ids": torch.ones(1, 2), "hidden_states": torch.ones(1, 2, 6)}
+    cluster.during_engine_start = lambda: OfflineDataset(cluster.capture_dir("n2")).append(
+        "train", data_id="x", tensors=tensors, packed_loss_mask=None
+    )
+    error, logged = _overwrite(cluster, "pt", False)
+    assert "Another process changed" in str(error) and "deleted nothing" in logged
+    assert "x" in cluster.ids("n2") and "old0" in cluster.ids("n2")
+
+
+@SHARDED
+def test_a_disk_that_fills_up_while_the_engines_start_keeps_the_old_data(cluster, sharded):
+    files = _old_capture(cluster, "segment", sharded)
+
+    def fill():
+        cluster.full = {"n2"}
+
+    cluster.during_engine_start = fill
+    error, logged = _overwrite(cluster, "segment", sharded)
+    assert isinstance(error, DiskFullError) and "Not overwriting" in str(error)
+    # The old samples are not from this run, and the same command is the right one.
+    assert "are saved" not in str(error) and "without --overwrite" not in str(error)
+    assert "deleted nothing" in logged
+    assert cluster.files() == files
+
+
+@SHARDED
+def test_a_first_sample_that_cannot_fit_keeps_the_old_data(cluster, sharded):
+    files = _old_capture(cluster, "segment", sharded)
+    actor = _local_class(saving_actor.OfflineSavingActor)
+    limit = {"offline_disk_limit_gb": 1.5}
+    with patch.object(actor, "receive", return_value=2 << 30):
+        error, _logged = _overwrite(cluster, "segment", sharded, args=limit)
+    assert isinstance(error, DiskFullError) and "needs up to 2.0 GiB" in str(error)
+    assert cluster.files() == files
+
+
+@pytest.mark.parametrize("small", ["n1", "n3"])
+def test_every_node_needs_room_for_a_sample_like_the_first(cluster, small):
+    """The first one goes to n3, but the others will get samples of about its size."""
+    files = _old_capture(cluster, "segment", True)
+    cluster.engines = ["n3", "n1", "n2"]
+    disk = cluster.disk(small).resolve()
+    # Room for a normal segment above the reserve of 10 GiB, but not for this sample.
+    cluster._free_disk_bytes = lambda path: 23 << 29 if path.is_relative_to(disk) else 1 << 40
+    with patch.object(
+        _local_class(saving_actor.OfflineSavingActor), "receive", return_value=2 << 30
+    ):
+        error, _logged = _overwrite(cluster, "segment", True)
+    assert isinstance(error, DiskFullError) and cluster.nodes[small] in str(error)
+    assert cluster.files() == files
+
+
+@SHARDED
+def test_a_disk_that_fills_up_after_the_delete_counts_only_new_samples(cluster, sharded):
+    _old_capture(cluster, "segment", sharded)
+    actor = _local_class(saving_actor.OfflineSavingActor)
+    save_received = actor.save_received
+
+    def fill(self):
+        cluster.full = set(cluster.nodes)
+        return save_received(self)
+
+    with patch.object(actor, "save_received", fill):
+        error, logged = _overwrite(cluster, "segment", sharded)
+    assert isinstance(error, DiskFullError) and logged == ""
+    assert "0 of 8 samples are saved" in str(error) and "without --overwrite" in str(error)
+
+
+def test_a_saver_that_does_not_see_the_old_data_deletes_nothing(cluster):
+    files = _old_capture(cluster, "segment", False)
+    cluster.saver_node = "n3"
+    error, logged = _overwrite(cluster, "segment", False)
+    assert "a node that does not see" in str(error) and "deleted nothing" in logged
+    assert cluster.files() == files
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@STORAGES
+def test_an_overwrite_keeps_its_own_copy_of_the_first_sample(cluster, storage, sharded):
+    _old_capture(cluster, storage, sharded)
+    _overwrite(cluster, storage, sharded)
+    for node in cluster.nodes:
+        if (cluster.capture_dir(node) / "dataset.json").exists():
+            dataset = OfflineDataset(cluster.capture_dir(node))
+            for data_id in dataset.ids("train") | dataset.ids("eval"):
+                assert not dataset.load(data_id)["hidden_states"].any(), data_id
+
+
+def test_an_overwrite_saves_samples_that_share_the_first_id_once(cluster):
+    _old_capture(cluster, "pt", True)
+    cluster.train, cluster.eval = [_sample("same", fill=i) for i in range(4)], []
+    assert _overwrite(cluster, "pt", True) == ({"train": 1, "eval": 0}, "")
+    assert _all_ids(cluster) == Counter(["same"])
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_training_only_accepts_the_vocab_mapping_of_the_capture(cluster, storage, sharded):
+    """The one of the capture before an overwrite is refused, and a rerun writes the file again."""
+    cluster.draft_vocab_size = 5
+    options = {"storage": storage, "sharded": sharded}
+    controller = _local_class(training_controller.AsyncTrainingController)
+    path = cluster.capture_dir(cluster.driver) / "vocab_mapping.pt"
+    with patch.object(
+        controller, "compute_vocab_mapping", return_value=(torch.zeros(5), torch.zeros(10))
+    ):
+        cluster.capture(**options)
+        load_vocab_mapping(open_training_dataset(path.parent))
+        old = path.read_bytes()
+        cluster.capture(overwrite=True, **options)
+        load_vocab_mapping(open_training_dataset(path.parent))
+        path.write_bytes(old)
+        with pytest.raises(ValueError, match="another capture"):
+            load_vocab_mapping(open_training_dataset(path.parent))
+        cluster.capture(**options)
+        load_vocab_mapping(open_training_dataset(path.parent))

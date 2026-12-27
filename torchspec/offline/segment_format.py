@@ -53,7 +53,7 @@ FRAME_MARKER = struct.Struct(">4sQ32s")
 
 
 class SegmentFormatError(ValueError):
-    """Segment data failed validation."""
+    """Segment data failed validation, or a sample of any storage backend cannot be read."""
 
 
 def align_up(value: int, alignment: int) -> int:
@@ -72,17 +72,14 @@ def _tensor_bytes(tensor: torch.Tensor) -> memoryview:
     return memoryview(flat.view(torch.uint8).numpy())
 
 
-def encode_record(
-    *,
+def _lay_out(
     data_id: str,
     split: str,
     tensors: dict[str, torch.Tensor],
     packed_loss_mask: str | None,
     metadata: dict[str, Any],
-    alignment: int,
-    checksum: str,
-) -> EncodedRecord:
-    """Lay out one sample; the chunks reference the tensors' memory instead of copying it."""
+) -> tuple[bytes, list[Any], int]:
+    """Return the descriptor of a sample, the chunks of its tensor data, and their total size."""
     specs = []
     data: list[Any] = []
     data_len = 0
@@ -115,7 +112,36 @@ def encode_record(
         ).encode()
     except TypeError as exc:
         raise ValueError(f"Metadata of sample {data_id!r} is not JSON-serializable: {exc}") from exc
+    return descriptor, data, data_len
 
+
+def record_extent(
+    *,
+    data_id: str,
+    split: str,
+    tensors: dict[str, torch.Tensor],
+    packed_loss_mask: str | None,
+    metadata: dict[str, Any],
+    alignment: int,
+) -> int:
+    """Bytes that :func:`encode_record` would take in a segment, padding included."""
+    descriptor, _data, data_len = _lay_out(data_id, split, tensors, packed_loss_mask, metadata)
+    length = RECORD_HEADER.size + align_up(len(descriptor), _TENSOR_ALIGN) + data_len
+    return align_up(length, alignment)
+
+
+def encode_record(
+    *,
+    data_id: str,
+    split: str,
+    tensors: dict[str, torch.Tensor],
+    packed_loss_mask: str | None,
+    metadata: dict[str, Any],
+    alignment: int,
+    checksum: str,
+) -> EncodedRecord:
+    """Lay out one sample; the chunks reference the tensors' memory instead of copying it."""
+    descriptor, data, data_len = _lay_out(data_id, split, tensors, packed_loss_mask, metadata)
     descriptor_crc = crc = zlib.crc32(descriptor)
     if checksum == "crc32":
         for chunk in data:

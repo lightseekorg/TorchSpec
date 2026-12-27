@@ -24,6 +24,8 @@ from torchspec.offline.dataset import (
     OfflineDataset,
     configure_offline_args,
 )
+from torchspec.offline.segment_format import SegmentFormatError
+from torchspec.offline.segment_store import segment_layout
 from torchspec.offline.shards import write_shard, write_shard_index
 
 
@@ -202,6 +204,36 @@ def test_replay_engine_returns_live_engine_contract(tmp_path, storage):
     assert output["tensor_shapes"]["input_ids"] == (1, 4)
     assert len(engine._mooncake_store.put_calls) == 1
     assert engine._mooncake_store.flush_count == 1
+
+
+@pytest.mark.parametrize("damage", ["empty", "truncated", "garbage", "dict", "other", "tensors"])
+def test_a_damaged_pt_sample_stops_training(tmp_path, damage):
+    """The inference manager stops for this error, and drops the sample for any other one."""
+    args, writer = _write_dataset(tmp_path, "pt")
+    engine = _make_replay_engine(tmp_path, args)
+    path = tmp_path / writer.rows("train")[0]["file"]
+    data, record = path.read_bytes(), torch.load(path)
+    if damage == "dict":
+        torch.save([record], path)
+    elif damage == "other":
+        torch.save({**record, "data_id": "train-2"}, path)
+    elif damage == "tensors":
+        torch.save({**record, "hidden_states": None}, path)
+    else:
+        path.write_bytes(
+            {"empty": b"", "truncated": data[: len(data) // 2], "garbage": b"x"}[damage]
+        )
+
+    with pytest.raises(SegmentFormatError, match=f"'train-1' at .*{path.name} cannot be read"):
+        engine.generate(data_id=["eval-1", "train-1"])
+
+
+def test_a_pt_sample_lost_during_training_stops_it(tmp_path):
+    args, writer = _write_dataset(tmp_path, "pt")
+    engine = _make_replay_engine(tmp_path, args)
+    (tmp_path / writer.rows("train")[0]["file"]).unlink()
+    with pytest.raises(SegmentFormatError, match="'train-1' at .* No such file"):
+        engine.generate(data_id=["train-1"])
 
 
 def test_replay_engine_rejects_unknown_data_id(tmp_path):
@@ -470,22 +502,34 @@ def _make_saving_actor(dataset, store, sample):
     return actor
 
 
+@pytest.mark.parametrize("first", [False, True])
 @pytest.mark.parametrize("storage", ["pt", "segment"])
-def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, storage):
+def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, storage, first):
+    """``first`` is the sample that waits in memory while an overwrite deletes the old data."""
     from torchspec.training.data_fetcher import MooncakeDataset
 
     sample, fragments = _vllm_sample()
+    sample.metadata["source"] = "x" * 10_000  # More than the alignment of a segment hides.
     dataset = OfflineDataset(
         tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage
     )
     actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
 
-    assert actor.save_from_queue("train") == 1
+    if first:
+        actor.layout = segment_layout(checksum=False) if storage == "segment" else None
+        size = actor.receive_from_queue("train")
+        assert sorted(actor.store.removed) == sorted(fragments) and dataset.count("train") == 0
+        assert actor.save_received()
+        dataset.flush()
+        segments = [path.stat().st_size for path in tmp_path.glob("segments/*")]
+        assert segments == ([size] if storage == "segment" else [])
+    else:
+        assert actor.save_from_queue("train") == 1
     assert sorted(actor.store.removed) == sorted(fragments)
     dataset.close()
 
     record = OfflineDataset(tmp_path).load("train-1")
-    assert record["metadata"] == {"source": "test"}
+    assert record["metadata"] == {"source": "x" * 10_000}
     assert record["packed_loss_mask"] == "2,3"
 
     trainer = MooncakeDataset(Queue(), _FragmentStore(fragments), torch.device("cpu"))
@@ -639,7 +683,7 @@ def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, stor
     controller.input_digests.remote.return_value = {"train": {}, "eval": {}}
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups")
+    names += ("_compute_vocab_mapping", "AsyncTrainingController", "create_placement_groups")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
@@ -681,7 +725,7 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
     controller.skip_saved.remote.return_value = (1, 0)
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups")
+    names += ("_compute_vocab_mapping", "AsyncTrainingController", "create_placement_groups")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
@@ -751,13 +795,18 @@ def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
     controller.skip_saved.remote.side_effect = lambda saved: (7 - len(saved["train"]), 0)
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups", "launch_mooncake_master")
+    names += (
+        "_compute_vocab_mapping",
+        "AsyncTrainingController",
+        "create_placement_groups",
+        "launch_mooncake_master",
+    )
     names += ("build_mooncake_config", "create_inference_engines", "AsyncInferenceManager")
     names += ("_safe_training_cleanup", "OfflineSavingActor", "_parse_args")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
-        generate.OfflineSavingActor.remote = lambda *actor: _DirectSaver(samples, *actor)
+        generate.OfflineSavingActor.remote = lambda *actor, **_: _DirectSaver(samples, *actor)
         cli = Namespace(output=str(tmp_path), overwrite=False, allow_changed_input=False)
         generate._parse_args.return_value = (cli, args)
 

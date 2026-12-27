@@ -255,6 +255,8 @@ def _run_mock_training_loop(
     num_steps: int,
     steps_per_epoch: int,
     dispatch_results=None,
+    start_step: int = 0,
+    inference=None,
 ):
     args = SimpleNamespace(
         training_num_nodes=1,
@@ -293,8 +295,16 @@ def _run_mock_training_loop(
         "avg_training_speed": 0.0,
     }
 
+    inference_manager = mock.MagicMock()
+    if inference is not None:
+        controller.submit_training_dataset.remote.side_effect = inference.submit
+        controller.reload_dataset.remote.side_effect = inference.submit
+        controller.try_dispatch_batch.remote.side_effect = inference.dispatch
+        controller.get_full_status.remote.side_effect = inference.controller_status
+        inference_manager.get_status.remote.side_effect = inference.manager_status
+
     actor = mock.MagicMock()
-    actor.get_global_step.remote.return_value = 0
+    actor.get_global_step.remote.return_value = start_step
 
     def train(*, step, num_batches):
         assert num_batches == 1
@@ -325,7 +335,7 @@ def _run_mock_training_loop(
         loop.training_loop(
             args,
             controller,
-            mock.MagicMock(),
+            inference_manager,
             train_group,
             dataset_size=max(num_steps, 1),
             eval_dataset_size=0,
@@ -664,3 +674,109 @@ def test_setup_eval_cache_key_includes_rendering_and_mask_versions(settings, ver
         updated = eval_utils.setup_eval(mock.MagicMock(), train_group, args, eval_dataset_size=1)
 
     assert updated.eval_cache_path != cached.eval_cache_path
+
+
+class _Inference:
+    """Inference that produces ``produced[i]`` samples in pass ``i`` over the dataset.
+
+    A pass takes ``duration`` attempts to dispatch a batch of four samples. ``where`` says where
+    its prompts are meanwhile: in the queue of the controller, or taken by the manager.
+    """
+
+    def __init__(self, produced, duration=0, where="taken"):
+        self.produced, self.duration, self.where = list(produced), duration, where
+        self.passes = self.finished = self.pool = self.waiting = self.attempts = 0
+
+    def submit(self, **_):
+        self.passes += 1
+        self.waiting = self.duration
+
+    def dispatch(self):
+        self.attempts += 1
+        assert self.attempts < 20_000, "training hangs"
+        if self.waiting:
+            self.waiting -= 1
+        elif self.passes > self.finished:
+            self.finished = self.passes
+            self.pool += self.produced.pop(0)
+        if self.pool < 4:
+            return False
+        self.pool -= 4
+        return True
+
+    def _is_queued(self):
+        return self.waiting > 0 and self.where == "queue"
+
+    def controller_status(self):
+        return {
+            "prompt_buffer_size": 3 if self._is_queued() else 0,
+            "prompts_taken": 3 * (self.passes - self._is_queued()),
+            "sample_pool_size": self.pool,
+            "dispatch_batch_size": 4,
+            "inference_speed": 0.0,
+            "elapsed_seconds": 0.0,
+            "avg_inference_speed": 0.0,
+            "avg_training_speed": 0.0,
+        }
+
+    def manager_status(self):
+        return {"prompts_done": 3 * (self.passes - (self.waiting > 0))}
+
+
+def _train_with(inference, start_step=0):
+    return _run_mock_training_loop(
+        prefetch_depth=0,
+        num_steps=start_step + 1,
+        steps_per_epoch=start_step + 1,
+        start_step=start_step,
+        inference=inference,
+    )[0]
+
+
+def test_training_stops_if_all_first_samples_fail():
+    inference = _Inference([0])
+    with pytest.raises(RuntimeError, match="produced no new samples.*Engine dispatch failed"):
+        _train_with(inference)
+    assert inference.passes == 1
+
+
+@pytest.mark.parametrize("where", ["queue", "taken"])
+def test_training_waits_for_slow_first_samples(where):
+    inference = _Inference([4], duration=5000, where=where)
+    assert _train_with(inference) == ["train:0"]
+    assert inference.passes == 1
+
+
+def test_training_sees_a_sample_that_arrives_between_two_status_calls():
+    inference = _Inference([0], duration=0)
+    status = inference.manager_status
+
+    def last_samples_arrive():
+        inference.pool += 4
+        return status()
+
+    inference.manager_status = last_samples_arrive
+    assert _train_with(inference) == ["train:0"]
+    assert inference.passes == 1
+
+
+def test_a_first_batch_can_need_several_passes():
+    inference = _Inference([1, 3])
+    assert _train_with(inference) == ["train:0"]
+    assert inference.passes == 2
+
+
+def test_training_stops_if_the_first_batch_stays_incomplete():
+    inference = _Inference([1, 0])
+    with pytest.raises(RuntimeError, match="produced no new samples"):
+        _train_with(inference)
+    assert inference.passes == 2
+
+
+def test_a_resumed_run_tries_the_whole_dataset_before_it_stops():
+    """The rest of an epoch can be a few samples that all fail."""
+    assert _train_with(_Inference([0, 4]), start_step=3) == ["train:3"]
+    inference = _Inference([0, 0])
+    with pytest.raises(RuntimeError, match="produced no new samples"):
+        _train_with(inference, start_step=3)
+    assert inference.passes == 2

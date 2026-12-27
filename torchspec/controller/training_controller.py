@@ -140,6 +140,7 @@ class AsyncTrainingController:
 
         self.prompt_buffer: deque[InferenceInput] = deque()
         self._prompt_lock = threading.Lock()
+        self._prompts_taken = 0
 
         self.sample_pool: deque[InferenceOutput] = deque()
         self._pool_lock = threading.Lock()
@@ -416,6 +417,7 @@ class AsyncTrainingController:
             entries = []
             for _ in range(min(num_prompts, len(self.prompt_buffer))):
                 entries.append(self.prompt_buffer.popleft())
+            self._prompts_taken += len(entries)
             return entries
 
     def push_inference_results(self, results: list[InferenceOutput]) -> int:
@@ -733,6 +735,7 @@ class AsyncTrainingController:
         """Get current status of controller."""
         return {
             "prompt_buffer_size": len(self.prompt_buffer),
+            "prompts_taken": self._prompts_taken,
             "sample_pool_size": len(self.sample_pool),
             "batches_dispatched": self.batch_id,
             "dispatch_batch_size": self.dispatch_batch_size,

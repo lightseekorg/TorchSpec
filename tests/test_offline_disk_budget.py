@@ -239,7 +239,8 @@ def test_an_overwrite_needs_room_for_samples_as_large_as_the_old_ones(tmp_path, 
     assert OfflineDataset(tmp_path).count("train") == 1
     # A large file that is no sample does not matter.
     (tmp_path / "checkpoints").mkdir()
-    (tmp_path / "checkpoints" / "model.pt").write_bytes(bytes(2 * size))
+    for name in ("checkpoints/model.pt", "segments/copy.dat"):
+        (tmp_path / name).write_bytes(bytes(2 * size))
     _open(tmp_path, DiskBudget(limit_gb=size / GIB), overwrite=True).close()
     assert OfflineDataset(tmp_path).count("train") == 0
 

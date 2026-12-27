@@ -175,6 +175,18 @@ def _safe_training_cleanup(
             logger.warning(f"Failed to shutdown mooncake master actor: {exc}")
 
 
+def _inference_is_idle(inference_manager, controller_status: dict) -> bool:
+    """Whether every prompt has failed or has its sample in the pool.
+
+    Queue sizes would not show this: a prompt or a sample on its way between the two actors is in
+    no queue, and can take long to arrive.
+    """
+    if controller_status["prompt_buffer_size"] > 0:
+        return False
+    manager_status = ray.get(inference_manager.get_status.remote())
+    return manager_status["prompts_done"] == controller_status["prompts_taken"]
+
+
 def training_loop(
     args,
     controller,
@@ -264,6 +276,11 @@ def training_loop(
     dispatch_attempts = 0
     consecutive_failures = 0
     queued_batches = 0
+    # Until this run has its first batch, it is not known whether inference produces any samples.
+    has_dispatched = False
+    idle_checks = 0
+    pool_size_before_pass = 0
+    is_full_pass = resume_skip == 0
     last_saved_step: int | None = None
     previous_dispatch_wait: float | None = None
     progress = tqdm(total=num_steps, desc="Training", unit="step", initial=start_step)
@@ -286,6 +303,7 @@ def training_loop(
             if dispatched:
                 queued_batches += 1
                 consecutive_failures = 0
+                has_dispatched = True
             else:
                 consecutive_failures += 1
                 if queued_batches >= accumulation_steps:
@@ -310,9 +328,30 @@ def training_loop(
                 should_reload = False
                 if steps_in_current_epoch >= steps_per_epoch:
                     should_reload = True
+                elif not has_dispatched:
+                    # The first samples can take long, for example while an engine compiles. The
+                    # last one can also reach the pool just after its size was read, so inference
+                    # must be idle in two checks.
+                    if consecutive_failures >= 500 and consecutive_failures % 100 == 0:
+                        idle = _inference_is_idle(inference_manager, status)
+                        idle_checks = idle_checks + 1 if idle else 0
+                    pool_size = status["sample_pool_size"] if status is not None else 0
+                    if idle_checks >= 2 and pool_size < status["dispatch_batch_size"]:
+                        if is_full_pass and pool_size <= pool_size_before_pass:
+                            raise RuntimeError(
+                                "Training cannot start: inference has processed the whole "
+                                "training dataset and produced no new samples. Look for 'Engine "
+                                "dispatch failed' in the log."
+                            )
+                        logger.warning(
+                            f"Inference is done, but the first batch needs "
+                            f"{status['dispatch_batch_size']} samples and only {pool_size} are "
+                            f"there. Reloading dataset."
+                        )
+                        idle_checks, pool_size_before_pass, is_full_pass = 0, pool_size, True
+                        should_reload = True
                 elif (
                     consecutive_failures >= 500
-                    and (completed_steps > 0 or queued_batches > 0)
                     and status is not None
                     and status["sample_pool_size"] < status["dispatch_batch_size"]
                     and status.get("prompt_buffer_size", 0) == 0

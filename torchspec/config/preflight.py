@@ -60,6 +60,7 @@ from torchspec.offline.shards import (
     ShardIndex,
     open_training_dataset,
 )
+from torchspec.offline.vocab_mapping import load_vocab_mapping
 from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import resolve_target_num_hidden_layers
@@ -1334,12 +1335,7 @@ def validate_offline_dataset_config(
             and draft_vocab_size != vocab_size
             and not getattr(args, "keep_initial_vocab_mapping", False)
         ):
-            mapping_path = Path(args.offline_data_path).expanduser() / "vocab_mapping.pt"
-            if not mapping_path.is_file():
-                raise FileNotFoundError(
-                    "Offline replay requires the vocabulary mapping produced during "
-                    f"materialization: {mapping_path}"
-                )
+            load_vocab_mapping(offline_dataset)
 
     return derived_sources
 

@@ -7,11 +7,13 @@ reopens to its last commit.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import os
 import shutil
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +82,8 @@ def _lock_journal(fd: int, root: Path) -> None:
         )
 
 
-def _is_current_file(fd: int, path: Path) -> bool:
+def is_current_file(fd: int, path: Path) -> bool:
+    """Whether ``path`` is still the open file ``fd``, and not deleted or replaced."""
     try:
         return os.path.samestat(os.fstat(fd), os.stat(path))
     except FileNotFoundError:
@@ -100,7 +103,7 @@ def _open_locked_journal(root: Path, *, create: bool) -> int:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             raise RuntimeError(f"{path} has another hard link or is not a regular file")
         _lock_journal(fd, root)
-        if not _is_current_file(fd, path):
+        if not is_current_file(fd, path):
             raise RuntimeError(f"{root} changed after it was opened; reopen it")
     except BaseException:
         os.close(fd)
@@ -132,6 +135,21 @@ def lock_dataset(root: Path) -> int:
     return _open_locked_journal(root, create=True)
 
 
+@contextlib.contextmanager
+def not_locked_by_others(root: Path, *, is_locked: bool = False) -> Iterator[None]:
+    """Refuse a directory whose writer lock another process has, for example for an overwrite.
+
+    For the first files of a capture, which would stop that overwrite as well. ``is_locked`` says
+    that this run has the lock itself. This creates no journal, so without one there is no check.
+    """
+    fd = None if is_locked or not (root / JOURNAL_FILE).exists() else lock_dataset(root)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def clear_dataset(root: Path, fd: int | None = None) -> None:
     """Delete the contents of a dataset unless another process is writing segments to it.
 
@@ -161,6 +179,80 @@ def clear_dataset(root: Path, fd: int | None = None) -> None:
     finally:
         if own_fd is not None:
             os.close(own_fd)
+
+
+class OldDataset:
+    """What an overwrite replaces. It stays locked and complete until :meth:`clear`.
+
+    Any storage backend, and any other content of the directory. Call :meth:`check` right before
+    :meth:`clear`: a lot can happen while the engines start, and not every filesystem has locks.
+    ``disk`` is the budget of the new capture, or None if that has no limits.
+    """
+
+    # Every capture that adds samples changes one of these.
+    _FILES = ("dataset.json", "manifest.jsonl", JOURNAL_FILE, "shard_plan.json")
+
+    def __init__(
+        self, root: Path, *, disk: DiskBudget | None = None, segment_bytes: int = 0
+    ) -> None:
+        self.root = root
+        self.disk = disk
+        self.segment_bytes = segment_bytes
+        self.deleting = self.cleared = False
+        self._check_disk()
+        self._had_journal = os.path.lexists(root / JOURNAL_FILE)
+        self._fd: int | None = lock_dataset(root)
+        self._state = self._read_state()
+
+    def _read_state(self) -> dict[str, tuple[int, int, int]]:
+        state = {}
+        for name in self._FILES:
+            with contextlib.suppress(FileNotFoundError):
+                info = os.stat(self.root / name)
+                state[name] = (info.st_ino, info.st_size, info.st_mtime_ns)
+        return state
+
+    def _check_disk(self, new_bytes: int = 0) -> None:
+        if self.disk is not None:
+            self.disk.check_overwrite(self.root, max(new_bytes, self.segment_bytes))
+
+    def check(self, new_bytes: int = 0) -> None:
+        """Raise an error if something else changed the data, or a new sample would not fit."""
+        if self._read_state() != self._state:
+            raise RuntimeError(
+                f"Another process changed {self.root} after this run started. This run has not "
+                "deleted anything there. Check that no other capture is running."
+            )
+        self._check_disk(new_bytes)
+
+    def clear(self) -> None:
+        self.deleting = True
+        clear_dataset(self.root, self._fd)
+        self.cleared = True
+
+    def check_empty(self) -> None:
+        """Raise an error if another capture has created files since :meth:`clear`.
+
+        A capture can look for the lock before there is one, or write a shard plan without a look.
+        """
+        names = ("dataset.json", "manifest.jsonl", "shard.json", "shards.json", "shard_plan.json")
+        if any(os.path.lexists(self.root / name) for name in names):
+            raise RuntimeError(
+                f"Another capture has just started in {self.root}. This run has deleted the old "
+                "data and saved nothing there. Check that no other capture is running."
+            )
+
+    def close(self) -> None:
+        """Release the lock. Keep it after :meth:`clear` until the new dataset is there. Without :meth:`clear`, the directory is as it was before."""
+        if self._fd is None:
+            return
+        try:
+            # Safe while it is locked: whoever opened this file notices that it is gone.
+            if not self._had_journal and not self.deleting and self._read_state() == self._state:
+                (self.root / JOURNAL_FILE).unlink()
+        finally:
+            os.close(self._fd)
+            self._fd = None
 
 
 class SegmentStore:
@@ -373,10 +465,10 @@ class SegmentStore:
         """Catch a second writer or an overwrite where the filesystem has no locks."""
         if (
             os.fstat(self._journal_fd).st_size != self._journal_end
-            or not _is_current_file(self._journal_fd, self.journal_path)
+            or not is_current_file(self._journal_fd, self.journal_path)
             # An overwrite keeps the journal but replaces this directory.
-            or not _is_current_file(self._segments_dir_fd, self.segments_dir)
-            or not _is_current_file(self._segment_fd, self.segments_dir / self._segment_name)
+            or not is_current_file(self._segments_dir_fd, self.segments_dir)
+            or not is_current_file(self._segment_fd, self.segments_dir / self._segment_name)
         ):
             raise RuntimeError(f"Another process changed {self.root} during this capture")
 
