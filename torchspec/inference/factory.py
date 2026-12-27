@@ -154,15 +154,16 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     addresses = {
         node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes() if node["Alive"]
     }
-    found, errors = try_on_nodes(inspect_shard, addresses, data_path)
+    holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
+    empty = [shard["shard_id"] for shard in index.shards if shard["shard_id"] not in holders]
+    found, errors = try_on_nodes(inspect_shard, addresses, data_path, empty)
     # A node that has nothing to do with training may be unable to answer.
     unknown = [f"{addresses[node]} ({error})" for node, error in errors.items()]
     if unknown:
         logger.warning("Could not look for a shard of %s on: %s", data_path, "; ".join(unknown))
     digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
-    holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
-    unlisted, changed, other_capture = {}, [], []
-    for node, (shard, plan) in found.items():
+    unlisted, changed, other_capture, grown = {}, [], [], []
+    for node, (shard, plan, added) in found.items():
         if shard is None:
             continue
         shard_id, address = shard["shard_id"], addresses[node]
@@ -171,6 +172,8 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             continue
         if shard_id in holders:
             holders[shard_id].append(node)
+        if added:
+            grown.append(f"{shard_id} on node {address}")
         # Shards that got no new samples still match an old index, so only the plan shows it.
         if plan is not None:
             unlisted.update({other: home for other, home in plan["shards"] if other not in digests})
@@ -190,6 +193,11 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
         raise ValueError(
             f"{'; '.join(other_capture)} of another capture than the one that "
             f"{data_path}/{SHARD_INDEX_FILE} describes"
+        )
+    if grown:
+        raise ValueError(
+            f"Samples were added to {', '.join(grown)} after the sharded capture at {data_path} "
+            "finished. Run that capture again."
         )
 
     missing = [shard_id for shard_id, held_by in holders.items() if not held_by]

@@ -411,15 +411,15 @@ def _locate(monkeypatch, index, directories):
         def options(self, *, scheduling_strategy, **kwargs):
             assert "runtime_env" not in kwargs  # it has HF_TOKEN, and this runs on every node
             directory = directories[scheduling_strategy.node_id]
-            return SimpleNamespace(remote=lambda _path: (self.function, directory))
+            return SimpleNamespace(remote=lambda _path, *args: (self.function, directory, args))
 
     def get(refs, timeout):
         if isinstance(refs, list):
             return [get(ref, timeout) for ref in refs]
-        function, directory = refs
+        function, directory, args = refs
         if isinstance(directory, Exception):
             raise directory
-        return function(directory)
+        return function(directory, *args)
 
     nodes = [
         {"NodeID": name, "NodeManagerAddress": f"ip-{name}", "Alive": True} for name in directories
@@ -550,26 +550,28 @@ def test_an_ordinary_capture_beside_an_index_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("storage", ["pt", "segment"])
-def test_samples_added_to_an_empty_shard_of_the_starting_node_are_refused(tmp_path, storage):
+def test_samples_added_to_an_empty_shard_are_refused(tmp_path, monkeypatch, storage):
     """An empty shard gets no replay worker, so no worker would notice them."""
-    driver = tmp_path / "driver"
+    empty, full = tmp_path / "empty", tmp_path / "full"
     shards = [
-        write_shard(_dataset(driver, [], storage=storage), "shard-00"),
-        write_shard(_dataset(tmp_path / "node1", ["a", "b"], storage=storage), "shard-01"),
+        write_shard(_dataset(empty, [], storage=storage), "shard-00"),
+        write_shard(_dataset(full, ["a", "b"], storage=storage), "shard-01"),
     ]
-    write_shard_index(driver, shards, ["a", "b"], revision="1")
-    assert [row["data_id"] for row in open_training_dataset(driver).rows("train")] == ["a", "b"]
-    _dataset(driver, ["x", "y", "z"], storage=storage)
-    with pytest.raises(ValueError, match="samples in .* changed"):
-        open_training_dataset(driver)
+    index = write_shard_index(tmp_path / "driver", shards, ["a", "b"], revision="1")
+    directories = {"x": empty, "y": full}
+    assert _locate(monkeypatch, index, directories) == ["y"]
+    _dataset(empty, ["x", "y", "z"], storage=storage)
+    with pytest.raises(ValueError, match="added to shard-00 on node ip-x"):
+        _locate(monkeypatch, index, directories)
 
 
-def test_opening_an_index_does_not_scan_the_samples_a_replay_worker_checks(tmp_path, monkeypatch):
-    """Training opens the capture several times, and a scan visits every sample file."""
-    driver, _ = _sharded(tmp_path)
-    scan = MagicMock(side_effect=AssertionError("scanned the local samples"))
+def test_finding_shards_does_not_scan_the_samples_that_replay_workers_check(tmp_path, monkeypatch):
+    """A scan visits every sample file."""
+    nodes = _sharded(tmp_path)
+    index = load_shard_index(nodes[0])
+    scan = MagicMock(side_effect=AssertionError("scanned the samples"))
     monkeypatch.setattr("torchspec.offline.shards.OfflineDataset", scan)
-    assert len(open_training_dataset(driver).rows("train")) == 4
+    assert _locate(monkeypatch, index, {"x": nodes[0], "y": nodes[1]}) == ["x", "y"]
 
 
 def test_checksums_that_a_shard_lacks_are_refused_before_launch(tmp_path):
@@ -583,7 +585,9 @@ def test_checksums_that_a_shard_lacks_are_refused_before_launch(tmp_path):
     validate_offline_dataset_config(_training_args(driver, offline_checksum=True))
     write_shard_index(driver, shards, ["a", "b"], revision="1")
     validate_offline_dataset_config(_training_args(driver))
-    with pytest.raises(ValueError, match="shard-01 .*without checksums.*storage_backend=segment"):
+    with pytest.raises(
+        ValueError, match="shard-01 .*without checksums.*storage_backend=segment.*--overwrite"
+    ):
         validate_offline_dataset_config(_training_args(driver, offline_checksum=True))
 
 

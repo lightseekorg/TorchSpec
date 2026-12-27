@@ -170,25 +170,20 @@ def open_training_dataset(
     """Open what training replays: the index of a sharded capture, or a single dataset."""
     index, shard = load_shard_index(root), read_shard(root)
     if index is not None:
-        if (index.root / "dataset.json").exists():
-            if shard is None:
-                raise ValueError(
-                    f"{root} has the {SHARD_INDEX_FILE} of a sharded capture, and also the samples "
-                    f"of another capture. Remove {SHARD_INDEX_FILE} to train on those samples. To "
-                    "train on the sharded capture, move them to another directory, and restore "
-                    "the vocab_mapping.pt of the sharded capture if the draft has a reduced "
-                    "vocabulary, because the other capture replaced it."
-                )
-            served = {(s["shard_id"], s["digest"]) for s in index.shards_with_samples()}
-            # A shard with samples has replay workers, which check them. An empty one has none.
-            if (shard["shard_id"], shard["digest"]) not in served:
-                _check_samples(OfflineDataset(root), shard)
+        if shard is None and (index.root / "dataset.json").exists():
+            raise ValueError(
+                f"{root} has the {SHARD_INDEX_FILE} of a sharded capture, and also the samples of "
+                f"another capture. Remove {SHARD_INDEX_FILE} to train on those samples. To train "
+                "on the sharded capture, move them to another directory, and restore the "
+                "vocab_mapping.pt of the sharded capture if the draft has a reduced vocabulary, "
+                "because the other capture replaced it."
+            )
         unchecked = [s["shard_id"] for s in index.shards_with_samples() if s["checksum"] == "none"]
         if checksum and unchecked:
             raise ValueError(
                 f"{', '.join(unchecked)} of {root} was captured without checksums. Unset "
                 "inference.offline.checksum, or capture again with it set and "
-                "inference.offline.storage_backend=segment."
+                "inference.offline.storage_backend=segment, using --overwrite or a new directory."
             )
         return index
     if shard is not None:
@@ -214,10 +209,20 @@ def read_shard(root: str | os.PathLike[str]) -> dict[str, Any] | None:
 
 
 def inspect_shard(
-    root: str | os.PathLike[str],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Return this node's ``shard.json`` and ``shard_plan.json``, each None if it is missing."""
-    return read_shard(root), _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
+    root: str | os.PathLike[str], empty_shards: Iterable[str] = ()
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+    """Return this node's ``shard.json`` and ``shard_plan.json``, each None if it is missing.
+
+    The last value tells whether samples were added to a shard in ``empty_shards``. Replay
+    workers check the other shards.
+    """
+    shard = read_shard(root)
+    added = (
+        shard is not None
+        and shard["shard_id"] in empty_shards
+        and _samples_changed(OfflineDataset(root), shard)
+    )
+    return shard, _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE), added
 
 
 def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None:
@@ -230,13 +235,13 @@ def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None
             f"{dataset.root} holds {shard['shard_id']} of another capture than the one in "
             f"{SHARD_INDEX_FILE}, which expects {expected['shard_id']} here"
         )
-    _check_samples(dataset, shard)
-
-
-def _check_samples(dataset: OfflineDataset, shard: dict[str, Any]) -> None:
-    rows = dataset.rows("train") + dataset.rows("eval")
-    if shard_digest(dataset.metadata, rows) != shard["digest"]:
+    if _samples_changed(dataset, shard):
         raise ValueError(f"The samples in {dataset.root} changed after {SHARD_FILE} was written")
+
+
+def _samples_changed(dataset: OfflineDataset, shard: dict[str, Any]) -> bool:
+    rows = dataset.rows("train") + dataset.rows("eval")
+    return shard_digest(dataset.metadata, rows) != shard["digest"]
 
 
 def _parse_index(path: Path, payload: dict[str, Any]) -> ShardIndex:
