@@ -93,10 +93,11 @@ class DiskBudget:
         """Like :meth:`check`, for the state after everything in ``root`` is deleted."""
         # A larger file holds one sample, and the new samples may be as large as the old ones.
         # The margin covers the padding that the same sample gets in a segment file.
+        segments = [path for path in _list(root / "segments") if SEGMENT_NAME.fullmatch(path.name)]
+        samples = [path for path in _list(root / "samples") if path.suffix == ".pt"]
         largest = 0
-        for name, suffix, margin in (("segments", ".dat", 0), ("samples", ".pt", 1 << 20)):
+        for files, margin in ((segments, 0), (samples, 1 << 20)):
             # A linked sample counts with the size of its target.
-            files = [path for path in _list(root / name) if path.suffix == suffix]
             sizes = [path.stat().st_size for path in files if path.is_file()]
             largest = max([largest, *(size + margin for size in sizes)])
         free = free_disk_bytes(root)
