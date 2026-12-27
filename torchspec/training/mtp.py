@@ -27,6 +27,7 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ def compute_mtp_objective(
     loss_mask: torch.Tensor,
     normalizer: Optional[float] = None,
     keep_logits: bool = False,
+    logits_chunk_size: Optional[int] = None,
 ) -> MTPObjective:
     """Score MTP row ``t`` (inputs ``h_t`` and ``x[t+1]``) against the hard label ``x[t+2]``.
 
@@ -52,13 +54,41 @@ def compute_mtp_objective(
     The loss is the mean CE over valid targets, or the summed CE divided by
     ``normalizer`` (e.g. the global batch's valid-target count when
     accumulating gradients over micro-batches).
+
+    With ``logits_chunk_size``, project that many valid rows at a time and
+    recompute the projection and CE during backward. Requires ``keep_logits=False``.
     """
+    if logits_chunk_size is not None:
+        if logits_chunk_size <= 0:
+            raise ValueError("logits_chunk_size must be positive")
+        if keep_logits:
+            raise ValueError("logits_chunk_size requires keep_logits=False")
 
     valid = loss_mask[:, 2:].bool()
     targets = input_ids[:, 2:][valid]
     if targets.numel() == 0:
         return MTPObjective(loss=hidden_states.sum() * 0.0, num_targets=0)
-    logits = model.compute_logits(hidden_states[:, :-2][valid])
+    rows = hidden_states[:, :-2][valid]
+    if logits_chunk_size is not None and targets.numel() > logits_chunk_size:
+
+        def score(chunk, labels):
+            return F.cross_entropy(model.compute_logits(chunk).float(), labels, reduction="sum")
+
+        # Forward-only chunking still saves the whole token-by-vocabulary
+        # activation across pieces. Recompute just the head and CE per chunk.
+        pieces = [
+            torch_checkpoint(score, chunk, labels, use_reentrant=False)
+            if torch.is_grad_enabled()
+            else score(chunk, labels)
+            for chunk, labels in zip(
+                rows.split(logits_chunk_size), targets.split(logits_chunk_size), strict=True
+            )
+        ]
+        # Match cross_entropy's default ignore_index for mean reduction.
+        divisor = targets.ne(-100).sum() if normalizer is None else normalizer
+        return MTPObjective(loss=torch.stack(pieces).sum() / divisor, num_targets=targets.numel())
+
+    logits = model.compute_logits(rows)
     if normalizer is None:
         loss = F.cross_entropy(logits.float(), targets)
     else:
