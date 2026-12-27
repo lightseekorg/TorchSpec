@@ -761,16 +761,22 @@ def test_a_resume_with_other_input_or_settings_is_refused_before_writing(cluster
 
 
 @pytest.mark.parametrize(
-    ("before", "now"), [("vllm", "vllm"), ("vllm", "sgl"), ("sgl", "vllm"), ("sgl", "sgl")]
+    ("before", "now"),
+    [("vllm", "vllm"), ("vllm", "sgl"), ("sgl", "vllm"), ("sgl", "sgl"), (None, "sgl")],
 )
 def test_a_resume_notices_samples_above_the_length_limit(cluster, before, now):
     """vLLM used to save them. The longest sample has 9 tokens."""
-    options = {"args": {"inference_engine_type": before, "max_seq_length": 9}}
+    options = {"args": {"inference_engine_type": before or "sgl", "max_seq_length": 9}}
     cluster.capture(**options)
+    if before is None:  # As before datasets recorded how they were captured.
+        for path in cluster.root.rglob("dataset.json"):
+            metadata = json.loads(path.read_text())
+            del metadata["capture"]
+            path.write_text(json.dumps(metadata))
     cluster.train.append(_sample("new", seq_len=3))
     files = cluster.files()
     options["args"] = {"inference_engine_type": now, "max_seq_length": 8}
-    if "vllm" in (before, now):
+    if (before, now) != ("sgl", "sgl"):
         with pytest.raises(ValueError, match="1 samples .* longer than max_seq_length"):
             cluster.capture(**options)
         assert cluster.files() == files
