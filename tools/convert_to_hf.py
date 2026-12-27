@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import pickle
+import tempfile
 import time
 from collections import Counter
 from typing import Optional
@@ -182,9 +183,7 @@ def _detect_model_dir(input_dir: str) -> str:
     return model_dir if os.path.isdir(model_dir) else input_dir
 
 
-def _generate_config_from_target(
-    target_model_path: str, output_path: str, trust_remote_code: bool = False
-) -> str:
+def _generate_config_from_target(target_model_path: str, trust_remote_code: bool = False) -> str:
     from torchspec.config.utils import generate_draft_model_config
 
     logger.info("Auto-generating draft model config from %s", target_model_path)
@@ -197,7 +196,8 @@ def _generate_config_from_target(
     if not config_dict.get("draft_vocab_size"):
         config_dict["draft_vocab_size"] = config_dict.get("vocab_size")
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    # Not in the checkpoint, where later runs would take this guess for the draft's own config.
+    output_path = os.path.join(tempfile.mkdtemp(prefix="draft_config_"), "config.json")
     with open(output_path, "w") as f:
         json.dump(config_dict, f, indent=2)
     logger.info("Saved generated config to %s", output_path)
@@ -216,7 +216,7 @@ def _resolve_config_path(
     if os.path.isfile(config_path):
         return config_path
     if target_model_path:
-        return _generate_config_from_target(target_model_path, config_path, trust_remote_code)
+        return _generate_config_from_target(target_model_path, trust_remote_code)
     raise FileNotFoundError(
         f"config.json not found in {input_dir}. "
         "Provide --config or --target-model-path to auto-generate one."
@@ -534,6 +534,10 @@ def _convert_fsdp_to_hf(
                 f"{trained_vocab_size} of {vocab_size}), and its head cannot be pruned "
                 "again. Drop --prune-vocab: the export keeps the head and its token mapping"
             )
+        if raw_config.get("efficient_lm_head_config"):
+            raise ValueError(
+                "efficient_lm_head_config needs the full-vocab lm_head; drop --prune-vocab"
+            )
 
     logger.info("Loading FSDP model from %s", input_dir)
     t = time.time()
@@ -623,11 +627,6 @@ def _convert_fsdp_to_hf(
             export_for_vllm=export_for_vllm,
         )
         return
-
-    if raw_config.get("efficient_lm_head_config"):
-        raise ValueError(
-            "efficient_lm_head_config needs the full-vocab lm_head; drop --prune-vocab"
-        )
 
     # ── Vocab pruning ────────────────────────────────────────────────────
     assert dataset_path is not None and draft_vocab_size is not None

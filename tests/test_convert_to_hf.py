@@ -151,14 +151,31 @@ def test_pruned_head_without_a_mapping_is_refused(tmp_path: Path):
     assert not output_dir.exists()
 
 
-def test_pruned_head_is_not_pruned_again(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"draft_vocab_size": 4}, "already pruned during training"),
+        ({"efficient_lm_head_config": {"type": "weighted_low_rank"}}, "needs the full-vocab"),
+    ],
+    ids=["pruned", "efficient"],
+)
+def test_head_that_cannot_be_pruned_is_refused_early(tmp_path: Path, monkeypatch, change, error):
     config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps({**_LLAMA, "draft_vocab_size": 4}))
+    config_path.write_text(json.dumps({**_LLAMA, **change}))
     monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", None)  # refused before the load
-    with pytest.raises(ValueError, match="Drop --prune-vocab"):
+    with pytest.raises(ValueError, match=error):
         convert_to_hf._convert_fsdp_to_hf(
             str(config_path), "checkpoint", str(tmp_path / "output"), prune_vocab=True
         )
+
+
+def test_generated_config_stays_out_of_the_checkpoint(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "torchspec.config.utils.generate_draft_model_config", lambda **_: dict(_LLAMA)
+    )
+    path = convert_to_hf._resolve_config_path(str(tmp_path), None, "target")
+    assert json.loads(Path(path).read_text()) == _LLAMA
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(
