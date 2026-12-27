@@ -55,5 +55,7 @@ def _belongs(dataset: OfflineDataset | ShardIndex, capture_id: str) -> bool:
         plan = json.loads((dataset.root / SHARD_PLAN_FILE).read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):  # Other checks report a damaged file.
         return True  # Nothing else names a sharded capture.
+    if not isinstance(plan, dict):
+        return True  # Damaged as well.
     # An index that was copied here can be newer than the plan.
     return (plan.get("revision"), plan.get("capture_id")) == (dataset.revision, capture_id)
