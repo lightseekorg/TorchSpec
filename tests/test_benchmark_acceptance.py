@@ -460,6 +460,7 @@ def test_failed_run_removes_only_its_own_export(
 def test_engine_args_cannot_change_the_measurement(draft, prompt_file, tmp_path, capsys, flag):
     err = fails(capsys, draft, prompt_file, tmp_path / "out", f"--engine-args={flag}")
     assert "the benchmark controls it" in err
+    assert ("--target-revision" in err) == ("rev" in flag)
 
 
 def test_ordinary_engine_args_are_allowed():

@@ -935,7 +935,10 @@ def check_engine_args(engine: Engine, extra_args: list[str]) -> None:
             # argparse also accepts a shortened flag. --tokenizer is a flag of its own.
             shortened = len(name) > 3 and reserved.startswith(name) and name != "--tokenizer"
             if name.startswith(reserved) or shortened:
-                raise BenchmarkError(f"--engine-args cannot set {arg}: the benchmark controls it")
+                hint = ". Use --target-revision" if "revision" in reserved else ""
+                raise BenchmarkError(
+                    f"--engine-args cannot set {arg}: the benchmark controls it{hint}"
+                )
 
 
 def training_config(source: Path, convert_args: list[str]) -> Path:
