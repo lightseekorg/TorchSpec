@@ -351,8 +351,6 @@ class VllmEngine(InferenceEngine, RayActor):
         if max_seq_length:
             engine_kwargs["max_model_len"] = self._max_model_len(max_seq_length)
             self._fit_token_budget(engine_kwargs, max_seq_length)
-            # Stock vLLM rejects a prompt that fills max_model_len.
-            self._prompt_limit = min(max_seq_length, engine_kwargs["max_model_len"] - 1)
 
         if dist_init_addr:
             host, port_str = dist_init_addr.rsplit(":", 1)
@@ -384,6 +382,10 @@ class VllmEngine(InferenceEngine, RayActor):
             from vllm import LLM  # noqa: PLC0415
 
             self._engine = LLM(**engine_kwargs)
+            if max_seq_length:
+                self._prompt_limit = self._fit_prompt_limit(
+                    max_seq_length, engine_kwargs["max_model_len"]
+                )
             logger.info(
                 f"VllmEngine rank {self.rank}: initialized extract_hidden_states mode "
                 f"with layers={self.aux_hidden_state_layer_ids}"
@@ -402,11 +404,11 @@ class VllmEngine(InferenceEngine, RayActor):
         """
         limit = getattr(self, "_context_limit", None)
         if isinstance(limit, int) and max_seq_length >= limit:
-            logger.warning(
-                f"max_seq_length={max_seq_length} reaches the target's context limit "
-                f"({limit}); prompts are cut to {max_seq_length - 1} tokens, because stock vLLM "
-                "rejects a prompt that fills the limit"
-            )
+            if max_seq_length > limit:
+                logger.warning(
+                    f"max_seq_length={max_seq_length} is above the target's context limit "
+                    f"({limit}), so vLLM may refuse to start"
+                )
             return max_seq_length
         rounded = (max_seq_length // 1024 + 1) * 1024
         return min(rounded, limit) if isinstance(limit, int) else rounded
@@ -427,6 +429,22 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"VllmEngine rank {self.rank}: raised max_num_batched_tokens from {budget} to "
                 f"{max_model_len}, the padded max_model_len, because chunked prefill is off"
             )
+
+    def _fit_prompt_limit(self, max_seq_length: int, max_model_len: int) -> int:
+        """Return the longest prompt to send, which vLLM must accept.
+
+        Stock vLLM rejects a prompt that fills ``max_model_len``. With the prefill-only
+        patch it does not, because no token is generated.
+        """
+        if max_seq_length < max_model_len:
+            return max_seq_length
+        if getattr(self._engine.llm_engine.vllm_config, "is_prefill_only", False):
+            return max_model_len
+        logger.warning(
+            f"max_seq_length={max_seq_length} leaves no room for the token that stock vLLM "
+            f"generates; prompts are cut to {max_model_len - 1} tokens"
+        )
+        return max_model_len - 1
 
     def _init_headless_executor(self, engine_kwargs: dict) -> None:
         """Start the vLLM MP follower protocol without creating an LLM front end.
@@ -518,7 +536,8 @@ class VllmEngine(InferenceEngine, RayActor):
 
         ``max_model_len`` is padded, so vLLM alone would accept prompts longer than
         ``max_seq_length``. They are cut at the end, as the dataset does when it
-        tokenizes, and one token shorter if there is no room for padding. vLLM rejects a prompt whose cut would split an image or video.
+        tokenizes, to the length from ``_fit_prompt_limit``. vLLM rejects a prompt
+        whose cut would split or remove an image or video.
 
         Prompts are added one at a time because ``LLM.generate`` drops the whole call
         for one bad prompt, when earlier ones may already have written to Mooncake.

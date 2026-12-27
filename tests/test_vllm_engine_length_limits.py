@@ -46,6 +46,7 @@ class FakeLLM:
     """
 
     IMAGE_TOKENS = 100
+    PREFILL_ONLY = False  # Whether vLLM has the prefill-only patch.
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -54,7 +55,9 @@ class FakeLLM:
         self.queue = {}  # Tokens of the unfinished requests by id, in order.
         self.dead = False
         self.image_cache_is_stale = False
-        self.llm_engine = SimpleNamespace(abort_request=self._abort)
+        self.llm_engine = SimpleNamespace(abort_request=self._abort, vllm_config=SimpleNamespace())
+        if self.PREFILL_ONLY:
+            self.llm_engine.vllm_config.is_prefill_only = True
         budget = kwargs.get("max_num_batched_tokens")
         # SchedulerConfig.verify_max_model_len
         if (
@@ -88,7 +91,7 @@ class FakeLLM:
                 raise VLLMValidationError("would split or drop an image")
             tokens = tokens[:limit]
         # InputProcessor._validate_prompt_len
-        if len(tokens) >= self.max_model_len:
+        if len(tokens) > self.max_model_len - (not self.PREFILL_ONLY):
             raise VLLMValidationError(f"{len(tokens)} tokens, limit {self.max_model_len}")
         assert not (self.image_cache_is_stale and -1 in tokens), "expected a cached image"
         return tokens
@@ -223,17 +226,19 @@ def test_a_sample_that_fits_is_unchanged(start_engine, length, tokenized):
 
 
 @pytest.mark.parametrize(
-    ("context_limit", "expected"),
+    ("context_limit", "prefill_only", "expected"),
     [
-        pytest.param(MAX_SEQ_LENGTH, MAX_SEQ_LENGTH - 1, id="no-room-for-padding"),
-        pytest.param(MAX_SEQ_LENGTH + 1, MAX_SEQ_LENGTH, id="room-for-one-token"),
+        pytest.param(MAX_SEQ_LENGTH, False, MAX_SEQ_LENGTH - 1, id="no-room-for-padding"),
+        pytest.param(MAX_SEQ_LENGTH, True, MAX_SEQ_LENGTH, id="no-room-but-prefill-only"),
+        pytest.param(MAX_SEQ_LENGTH + 1, False, MAX_SEQ_LENGTH, id="room-for-one-token"),
     ],
 )
 @pytest.mark.parametrize("tokenized", [False, True])
 def test_a_full_length_sample_survives_at_the_context_limit(
-    start_engine, context_limit, expected, tokenized
+    start_engine, monkeypatch, logs, context_limit, prefill_only, expected, tokenized
 ):
     """Stock vLLM rejects a prompt that fills ``max_model_len``, which cannot be padded here."""
+    monkeypatch.setattr(FakeLLM, "PREFILL_ONLY", prefill_only)
     if tokenized:
         inputs = {"input_ids_ref": [torch.arange(MAX_SEQ_LENGTH)]}
         tokens = list(range(MAX_SEQ_LENGTH))
@@ -248,6 +253,7 @@ def test_a_full_length_sample_survives_at_the_context_limit(
     )
 
     assert result["input_ids_list"] == tokens[:expected]
+    assert ("prompts are cut to" in logs.text) == (expected < MAX_SEQ_LENGTH)
     # The trainer fits the mask to the tokens it receives.
     loss_mask = resolve_loss_mask(
         {
@@ -256,6 +262,13 @@ def test_a_full_length_sample_survives_at_the_context_limit(
         }
     )
     assert loss_mask.nonzero().flatten().tolist() == list(range(MAX_SEQ_LENGTH - 3, expected))
+
+
+@pytest.mark.parametrize("above", [0, 1])
+def test_a_limit_above_the_context_says_that_vllm_may_not_start(start_engine, logs, above):
+    start_engine(context_limit=MAX_SEQ_LENGTH - above)
+
+    assert ("vLLM may refuse to start" in logs.text) == bool(above)
 
 
 @pytest.mark.parametrize("extra_tokens", [1, 1023, 1024, 5000])
