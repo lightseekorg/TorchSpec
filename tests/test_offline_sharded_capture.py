@@ -20,6 +20,7 @@ pytest.importorskip("mooncake.store", exc_type=ImportError)
 
 from torchspec.controller import inference_manager, training_controller
 from torchspec.inference import factory
+from torchspec.offline import dataset as offline_dataset
 from torchspec.offline import generate, saving_actor, segment_store, sharded_capture
 from torchspec.offline.dataset import OfflineDataset, create_new_dataset
 from torchspec.offline.disk_budget import DiskFullError
@@ -1829,6 +1830,91 @@ def test_an_overwrite_keeps_its_locks_until_the_new_capture_is_there(cluster, st
     with patch.object(generate, "_save_vocab_mapping", save_while_locked):
         assert _overwrite(cluster, storage, sharded) == ({"train": 6, "eval": 2}, "")
     assert len(saved) == 1
+
+
+SAVER = _local_class(saving_actor.OfflineSavingActor)
+# Every step of an overwrite that can fail, in order: what does it, which call of it fails, what is
+# left of the old data, and whether only a capture across nodes has the step. A start of the engines
+# or the savers that fails is in test_an_overwrite_that_cannot_start_changes_nothing.
+OVERWRITE_STEPS = {
+    "lock": (segment_store.OldDataset, "__init__", 0, "all", False),
+    "last lock": (segment_store.OldDataset, "__init__", 2, "all", True),
+    "sample": (SAVER, "receive", 0, "all", False),
+    "check": (segment_store.OldDataset, "check", 0, "all", False),
+    "last check": (segment_store.OldDataset, "check", 2, "all", True),
+    "delete": (segment_store, "clear_dataset", 0, "part", False),
+    "last delete": (segment_store, "clear_dataset", 2, "part", True),
+    "look for others": (segment_store.OldDataset, "check_empty", 0, "none", False),
+    "first plan": (sharded_capture, "_write_plan", 0, "none", True),
+    "second plan": (sharded_capture, "_write_plan", 1, "none", True),
+    "last plan": (sharded_capture, "_write_plan", 5, "none", True),
+    "dataset": (offline_dataset, "_write_metadata", 0, "none", False),
+    "last dataset": (offline_dataset, "_write_metadata", 2, "none", True),
+    "mapping": (generate, "_save_vocab_mapping", 0, "none", False),
+    "open": (SAVER, "open", 0, "none", False),
+    "last open": (SAVER, "open", 2, "none", True),
+    "save": (SAVER, "save_received", 0, "none", False),
+}
+
+
+@pytest.mark.parametrize(
+    ("step", "sharded"),
+    [(step, sharded) for step in OVERWRITE_STEPS for sharded in {True, OVERWRITE_STEPS[step][4]}],
+)
+@STORAGES
+def test_the_advice_works_wherever_an_overwrite_stops(cluster, storage, sharded, step):
+    owner, name, passed, left, _only_sharded = OVERWRITE_STEPS[step]
+    files = _old_capture(cluster, storage, sharded)
+    function, calls = getattr(owner, name), []
+
+    def fail(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == passed + 1:
+            raise RuntimeError("stop here")
+        return function(*args, **kwargs)
+
+    with patch.object(owner, name, fail):
+        error, logged = _overwrite(cluster, storage, sharded)
+    assert "stop here" in str(error)
+
+    if left == "all":
+        assert cluster.files() == files
+    if left == "none":
+        assert not _all_ids(cluster)
+    # An error before the first lock, or after the last one is released, needs no more advice.
+    silent = (step == "lock" and not sharded) or step in ("open", "last open", "save")
+    assert bool(logged) == (not silent)
+    if logged:
+        says, flag = {
+            "all": ("deleted nothing", "again with --overwrite"),
+            "part": ("may be gone", "again with --overwrite"),
+            "none": ("is deleted", "again without --overwrite"),
+        }[left]
+        assert says in logged and flag in logged
+
+    cluster.draft_vocab_size = 5
+    controller = _local_class(training_controller.AsyncTrainingController)
+    mapping = (torch.ones(5), torch.ones(10))
+    with patch.object(controller, "compute_vocab_mapping", return_value=mapping):
+        counts = cluster.capture(storage=storage, sharded=sharded, overwrite=left != "none")
+    assert counts == {"train": 6, "eval": 2} and _all_ids(cluster) == Counter(ALL_IDS)
+    dataset = open_training_dataset(cluster.capture_dir(cluster.driver))
+    assert torch.equal(load_vocab_mapping(dataset)[0], mapping[0])
+
+
+def test_the_advice_also_fits_a_node_that_is_lost_after_the_delete(cluster):
+    """The next run cannot continue without its shard, and may then ask for --overwrite."""
+    cluster.engines, cluster.driver = ["n2", "n3"], "n1"
+    _old_capture(cluster, "segment", True)
+    with patch.object(offline_dataset, "_write_metadata", side_effect=OSError("node lost")):
+        _error, logged = _overwrite(cluster, "segment", True)
+    assert "again without --overwrite, unless that run asks for it" in logged
+    cluster.draft_vocab_size = 10
+    cluster.engines = ["n3"]
+    del cluster.nodes["n2"]
+    with pytest.raises(sharded_capture.MissingShardError, match="start over with --overwrite"):
+        cluster.capture(storage="segment")
+    assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
 
 
 @STORAGES
