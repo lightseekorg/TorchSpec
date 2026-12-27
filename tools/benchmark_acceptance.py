@@ -335,10 +335,13 @@ class VllmEngine(Engine):
     reserved_args = (
         "--host",
         "--port",
-        "--spec",  # --speculative-config, --spec-model and the like
+        "--spec-",  # --spec-model and the like
+        "--speculative",
         "-sc",
         "--enable-prefix-caching",
         "--per-request-spec-decode-metrics",
+        "--revision",  # --target-revision sets both
+        "--tokenizer-revision",
     )
 
     METHODS = {
@@ -929,8 +932,8 @@ def check_engine_args(engine: Engine, extra_args: list[str]) -> None:
     for arg in extra_args:
         name = arg.split("=")[0].replace("_", "-")
         for reserved in engine.reserved_args:
-            # argparse also accepts a shortened flag.
-            shortened = len(name) > 3 and reserved.startswith(name)
+            # argparse also accepts a shortened flag. --tokenizer is a flag of its own.
+            shortened = len(name) > 3 and reserved.startswith(name) and name != "--tokenizer"
             if name.startswith(reserved) or shortened:
                 raise BenchmarkError(f"--engine-args cannot set {arg}: the benchmark controls it")
 
@@ -941,7 +944,7 @@ def training_config(source: Path, convert_args: list[str]) -> Path:
     for flag in ("--config", "--input-dir", "--output-dir"):
         parser.add_argument(flag)
     given, _ = parser.parse_known_args(convert_args)
-    if given.input_dir or given.output_dir:
+    if given.input_dir is not None or given.output_dir is not None:
         raise BenchmarkError("--convert-args cannot set --input-dir or --output-dir")
     path = Path(given.config) if given.config else source / "config.json"
     if not path.is_file():
@@ -1121,6 +1124,7 @@ def _run(args: argparse.Namespace, exports: list[Path]) -> dict:
         "requests": records,
     }
     write_json(result_path, result)
+    exports.clear()  # the saved result refers to the export
     print(f"\n{format_run(result)}\n\nwrote {result_path}")
     return result
 

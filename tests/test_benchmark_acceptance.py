@@ -392,10 +392,10 @@ def test_training_checkpoint_needs_its_config(prompt_file, tmp_path, capsys):
             capsys, checkpoint, prompt_file, tmp_path / "out", "--convert-args", convert_args
         )
         assert '--convert-args "--config' in err
-    err = fails(
-        capsys, checkpoint, prompt_file, tmp_path / "out", "--convert-args", "--output-dir x"
-    )
-    assert "cannot set --input-dir or --output-dir" in err
+    # With an empty --output-dir the converter would write next to the checkpoint.
+    for option in ("--output-dir x", "--output-dir=", "--input-dir="):
+        err = fails(capsys, checkpoint, prompt_file, tmp_path / "out", f"--convert-args={option}")
+        assert "cannot set --input-dir or --output-dir" in err
 
 
 def test_unsupported_training_checkpoint_is_not_converted(
@@ -431,6 +431,16 @@ def test_failed_run_removes_only_its_own_export(
     assert list((tmp_path / "out").glob("draft_hf_*")) == [earlier]
     assert checkpoint.exists()
 
+    # A saved result keeps its draft, even if printing the table fails.
+    def broken_table(result):
+        raise UnicodeEncodeError("ascii", "é", 0, 1, "not in the terminal's encoding")
+
+    monkeypatch.setattr(bench, "format_run", broken_table)
+    with pytest.raises(UnicodeEncodeError):
+        run(checkpoint, prompt_file, tmp_path / "out", "--base-url", serve().url)
+    assert (tmp_path / "out" / "result.json").is_file()
+    assert len(list((tmp_path / "out").glob("draft_hf_*"))) == 2
+
 
 @pytest.mark.parametrize(
     "flag",
@@ -442,6 +452,9 @@ def test_failed_run_removes_only_its_own_export(
         "--enable-prefix-caching",
         "--enable-prefix",
         "--port 1",
+        "--revision main",
+        "--tokenizer-revision main",
+        "--tokenizer-rev main",
     ],
 )
 def test_engine_args_cannot_change_the_measurement(draft, prompt_file, tmp_path, capsys, flag):
@@ -452,6 +465,7 @@ def test_engine_args_cannot_change_the_measurement(draft, prompt_file, tmp_path,
 def test_ordinary_engine_args_are_allowed():
     args = (
         "--tensor-parallel-size 4 --gpu-memory-utilization=0.8 --enforce-eager --max-model-len -1"
+        " --tokenizer x --tokenizer-mode auto --specialize-active-lora"
     )
     bench.check_engine_args(bench.VllmEngine(), args.split())
 
