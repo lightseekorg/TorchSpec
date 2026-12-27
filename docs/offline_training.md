@@ -63,7 +63,8 @@ Mooncake. Set `inference.offline.num_engines` to change the number.
   `mooncake.async_put_pool_size` staging buffers of `mooncake.host_buffer_size`. Check that
   each node with workers has enough memory for these and the shared part together.
 - **`mooncake.global_segment_size` must hold the samples of one training step,** including
-  gradient accumulation. When Mooncake is full, samples are dropped and training can stall.
+  gradient accumulation, rounded up to a multiple of `inference.inference_batch_size`. When
+  Mooncake is full, samples are dropped and training can stall.
 - **The training order does not depend on the number of workers.** Samples reach the
   trainers in the order they were requested.
 

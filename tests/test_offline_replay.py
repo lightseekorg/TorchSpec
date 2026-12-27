@@ -984,14 +984,27 @@ def test_opening_a_pt_capture_rejects_a_sample_that_is_not_its_file(tmp_path, pr
         OfflineDataset(root)
 
 
-@pytest.mark.parametrize(("accumulation_steps", "warns"), [(1, False), (8, True)])
-def test_warns_when_a_training_step_may_not_fit_in_mooncake(accumulation_steps, warns):
+@pytest.mark.parametrize(
+    ("accumulation_steps", "inference_batch_size", "warns"),
+    [
+        (1, 1, False),
+        (8, 1, True),
+        (2, 4, False),
+        (2, 8, True),  # Whole batches: 8 samples are stored for a step of 2.
+        (3, 2, False),
+        (4, 3, True),  # 6 samples for a step of 4, which alone would fit.
+    ],
+)
+def test_warns_when_a_training_step_may_not_fit_in_mooncake(
+    accumulation_steps, inference_batch_size, warns
+):
     config = MooncakeConfig(global_segment_size="1GB")
     args = Namespace(
         training_num_nodes=1,
         training_num_gpus_per_node=1,
         micro_batch_size=1,
         draft_accumulation_steps=accumulation_steps,
+        inference_batch_size=inference_batch_size,
         offline_max_sample_size=256 * 1024**2,
     )
     resolve_batch_size(args)
