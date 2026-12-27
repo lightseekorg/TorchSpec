@@ -498,6 +498,14 @@ def _convert_fsdp_to_hf(
             "DFlash2 vocabulary pruning is not supported because selector codebooks "
             "use target-vocabulary token IDs."
         )
+    if prune_vocab:
+        with torch.device("meta"):
+            draft = AutoEagle3DraftModel.from_config(config)
+        if not any(name.startswith("lm_head.") for name, _ in draft.named_parameters()):
+            raise ValueError(
+                f"{type(draft).__name__} has no lm_head of its own to prune: it uses the "
+                "target's. Drop --prune-vocab"
+            )
 
     logger.info("Loading FSDP model from %s", input_dir)
     t = time.time()
@@ -595,12 +603,6 @@ def _convert_fsdp_to_hf(
     if raw_config.get("efficient_lm_head_config"):
         raise ValueError(
             "efficient_lm_head_config needs the full-vocab lm_head; drop --prune-vocab"
-        )
-
-    if not any(name.startswith("lm_head.") for name, _ in hf_model.named_parameters()):
-        raise ValueError(
-            f"{type(hf_model).__name__} has no lm_head of its own to prune: it uses the target's. "
-            "Drop --prune-vocab"
         )
 
     # ── Vocab pruning ────────────────────────────────────────────────────

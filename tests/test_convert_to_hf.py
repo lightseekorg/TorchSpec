@@ -138,6 +138,7 @@ def test_dflash_export_loads_in_transformers(tmp_path: Path, monkeypatch):
 
 def test_pruning_refuses_a_draft_without_a_head(tmp_path: Path, monkeypatch):
     config_path = _dflash_checkpoint(tmp_path, monkeypatch)
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", None)  # refused before the load
     output_dir = tmp_path / "output"
     with pytest.raises(ValueError, match="no lm_head of its own"):
         convert_to_hf._convert_fsdp_to_hf(
@@ -150,4 +151,4 @@ def test_pruning_refuses_a_draft_without_a_head(tmp_path: Path, monkeypatch):
             tokenizer="tokenizer",
             chat_template="template",
         )
-    assert not (output_dir / "model.safetensors").exists()
+    assert not output_dir.exists()
