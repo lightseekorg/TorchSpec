@@ -202,6 +202,7 @@ class AsyncInferenceManager:
         # Replaying a capture with the same seed must train in the same order.
         self._keep_order = getattr(args, "inference_engine_type", None) == "offline"
         self._source_dry = False
+        self._prompts_done = 0  # Failed, or their samples are in the pool of the controller.
 
         self._defer_tokenization = getattr(args, "defer_tokenization", False)
         self._return_hidden_states = getattr(args, "compute_logits_in_trainer", True)
@@ -296,6 +297,7 @@ class AsyncInferenceManager:
             "prompt_buffer_size": len(self._prompt_buffer),
             "running": self._running,
             "pending_tasks": len(self._pending_tasks),
+            "prompts_done": self._prompts_done,
             "engine_semaphore_available": getattr(self._engines.semaphore, "_value", None),
         }
         status.update(await self.get_pool_status())
@@ -600,4 +602,5 @@ class AsyncInferenceManager:
             await self.controller.push_inference_results.remote(inference_results)
             logger.debug(f"Forwarded {len(inference_results)} results to controller")
 
+        self._prompts_done += len(results)
         return len(inference_results)

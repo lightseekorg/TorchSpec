@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from torchspec.controller.inference_manager import AsyncInferenceManager
+from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.utils.types import InferenceInput
 
 
@@ -121,3 +122,53 @@ def test_only_offline_replay_forwards_samples_in_dispatch_order(engine_type, exp
         return forwarded
 
     assert asyncio.run(run()) == expected
+
+
+def test_prompts_only_count_as_done_when_their_samples_have_arrived():
+    """Training compares both counts to see whether inference is idle."""
+    args = Namespace(inference_batch_size=1, inference_buffer_threshold=8, per_dp_rank_batch_size=1)
+
+    async def run():
+        controller_class = getattr(AsyncTrainingController, "__ray_metadata__", None)
+        controller_class = (
+            controller_class.modified_class if controller_class else AsyncTrainingController
+        )
+        controller = controller_class(args, 1)
+        controller.prompt_buffer.extend(InferenceInput(data_id=f"p{i}") for i in range(3))
+        arrive = asyncio.Event()
+
+        async def get_prompts(count):
+            return controller.get_prompts(count)
+
+        async def push(results):
+            await arrive.wait()
+            controller.push_inference_results(results)
+
+        remote = SimpleNamespace(
+            get_prompts=SimpleNamespace(remote=get_prompts),
+            get_pool_size=SimpleNamespace(remote=asyncio.sleep),
+            push_inference_results=SimpleNamespace(remote=push),
+        )
+        manager_class = AsyncInferenceManager.__ray_metadata__.modified_class
+        manager = manager_class(args, remote, inference_engines=[object()])
+
+        async def done():
+            return (await manager.get_status())["prompts_done"]
+
+        await manager._refill_buffer()
+        assert controller.get_full_status()["prompts_taken"] == 3
+        entries = manager._take_batch(3)
+        results = [
+            (entries[0], {"mooncake_key": "k"}),
+            (entries[1], RuntimeError()),
+            (entries[2], None),
+        ]
+        forwarding = asyncio.create_task(manager._forward_results(results))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert await done() == 0
+        arrive.set()
+        await forwarding
+        assert await done() == 3 and len(controller.sample_pool) == 1
+
+    asyncio.run(run())
