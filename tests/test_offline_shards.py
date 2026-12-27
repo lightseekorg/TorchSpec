@@ -63,7 +63,7 @@ def _sharded(tmp_path, storage="pt"):
         write_shard(_dataset(nodes[0], ["b", "d", "eval_0"], storage=storage), "shard-00"),
         write_shard(_dataset(nodes[1], ["a", "c"], storage=storage), "shard-01"),
     ]
-    write_shard_index(nodes[0], shards, ["a", "b", "c", "d", "eval_0"])
+    write_shard_index(nodes[0], shards, ["a", "b", "c", "d", "eval_0"], revision="1")
     return nodes
 
 
@@ -96,7 +96,14 @@ def test_files_match_the_documented_layout(tmp_path):
         "shard_id": "shard-00",
         "digest": index["shards"][0]["digest"],
     }
-    assert index.keys() == {"version", "last_hidden_states_prenorm", "capture", "shards", "rows"}
+    assert index.keys() == {
+        "revision",
+        "version",
+        "last_hidden_states_prenorm",
+        "capture",
+        "shards",
+        "rows",
+    }
     assert index["shards"][0].keys() == {
         "shard_id",
         "train",
@@ -179,7 +186,7 @@ def test_index_is_not_written_for_shards_that_do_not_fit(tmp_path):
         ([first], ["a", "b"], "No shard holds 1 samples"),
     ]:
         with pytest.raises(ValueError, match=message):
-            write_shard_index(tmp_path / "0", shards, order)
+            write_shard_index(tmp_path / "0", shards, order, revision="1")
     assert not (tmp_path / "0" / "shards.json").exists()
 
 
@@ -318,7 +325,7 @@ def test_the_driver_needs_no_samples_of_its_own(tmp_path, monkeypatch):
         write_shard(_dataset(nodes[0], ["b"]), "shard-00"),
         write_shard(_dataset(nodes[1], ["a", "eval_0"], seq_len=5000), "shard-01"),
     ]
-    write_shard_index(driver, shards, ["a", "b", "eval_0"])
+    write_shard_index(driver, shards, ["a", "b", "eval_0"], revision="1")
     assert [path.name for path in driver.iterdir()] == ["shards.json"]
 
     args = _training_args(driver)
@@ -435,7 +442,7 @@ def test_an_empty_shard_needs_no_worker_and_no_live_node(tmp_path, monkeypatch):
         write_shard(_dataset(empty, []), "shard-00"),
         write_shard(_dataset(full, ["a"]), "shard-01"),
     ]
-    index = write_shard_index(empty, shards, ["a"])
+    index = write_shard_index(empty, shards, ["a"], revision="1")
     assert [shard["shard_id"] for shard in index.shards_with_samples()] == ["shard-01"]
     assert _locate(monkeypatch, index, {"x": empty, "y": full}) == ["y"]
     assert _locate(monkeypatch, index, {"y": full}) == ["y"]
@@ -470,8 +477,13 @@ def test_a_node_that_cannot_answer_matters_only_if_a_shard_is_missing(tmp_path, 
         _locate(monkeypatch, index, {"x": broken, "y": nodes[0]})
 
 
-def _write_plan(node, shard_id, shards):
-    plan = {"capture_id": "c", "shard_id": shard_id, "shards": [[s, f"ip-{s}"] for s in shards]}
+def _write_plan(node, shard_id, shards, revision="1"):
+    plan = {
+        "capture_id": "c",
+        "revision": revision,
+        "shard_id": shard_id,
+        "shards": [[s, f"ip-{s}"] for s in shards],
+    }
     (node / "shard_plan.json").write_text(json.dumps(plan))
 
 
@@ -498,3 +510,17 @@ def test_an_index_from_before_the_capture_grew_is_refused(tmp_path, monkeypatch)
     _write_plan(added, "shard-02", ["shard-00", "shard-01", "shard-02"])
     with pytest.raises(ValueError, match="out of date.* shard-02 on node ip-shard-02"):
         _locate(monkeypatch, index, {"w": added, **directories})
+
+
+def test_an_index_from_before_an_empty_shard_was_filled_is_refused(tmp_path, monkeypatch):
+    """No shard was added, and the node that got the new samples is offline."""
+    full, empty = tmp_path / "full", tmp_path / "empty"
+    shards = [write_shard(_dataset(full, ["a"]), "shard-00"), write_shard(_dataset(empty, []), "b")]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    assert index.revision == load_shard_index(tmp_path / "driver").revision == "1"
+    _write_plan(full, "shard-00", ["shard-00", "b"])
+    assert _locate(monkeypatch, index, {"x": full}) == ["x"]
+
+    _write_plan(full, "shard-00", ["shard-00", "b"], revision="2")
+    with pytest.raises(ValueError, match="out of date.* another revision on node ip-x"):
+        _locate(monkeypatch, index, {"x": full})

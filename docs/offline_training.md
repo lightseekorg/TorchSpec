@@ -190,7 +190,7 @@ on the local disk of one node, at the same path on every node:
 |---|---|---|
 | `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
 | `shard.json` | Every node with a shard | The shard's name and digest |
-| `shard_plan.json` | Every node with a shard | The names and nodes of all shards |
+| `shard_plan.json` | Every node with a shard | The names and nodes of all shards, and the revision of the capture |
 | `shards.json` | The node that starts training | All shards, and all samples in dataset order |
 | `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
 
@@ -215,8 +215,8 @@ Training stops before the first step, and names the shard, if:
 - the node that starts training has a `shard.json` but no `shards.json`. Its directory is then
   only one piece of the capture.
 - the capture is not finished. Run it again to complete it.
-- the capture was extended from another node, so this node's `shards.json` is out of date. Start
-  training on the node where the capture last ran. If the node with the new shard is offline,
+- another node added samples to the capture, so this node's `shards.json` is out of date. Start
+  training on the node where the capture last ran. If the node with the new samples is offline,
   only the `shard_plan.json` of the other nodes shows this. If you copy a capture, copy these
   files too, and use the latest `shards.json`: without a current plan, training leaves out the
   new samples and does not warn.

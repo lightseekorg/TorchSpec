@@ -858,7 +858,7 @@ def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path):
     args, writer = _write_dataset(tmp_path)
     _args_obj, other = _write_dataset(tmp_path / "other", eval_id="eval-2", train_id="train-2")
     shards = [write_shard(writer, "shard-00"), write_shard(other, "shard-01")]
-    index = write_shard_index(tmp_path, shards, ["train-2", "train-1"])
+    index = write_shard_index(tmp_path, shards, ["train-2", "train-1"], revision="1")
     args.offline_num_engines = 2
     args.inference_batch_size = 1
     args.max_concurrent_batches = 1

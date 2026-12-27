@@ -5,14 +5,16 @@ plus ``shard.json``, which names the shard. The node that starts training has ``
 which lists every shard and every sample, and may hold no samples itself::
 
     shard.json   {"version": 1, "shard_id": "shard-00", "digest": "<sha256>"}
-    shards.json  {"version": 1, "last_hidden_states_prenorm": bool, "capture": {...},
+    shards.json  {"version": 1, "revision": "...", "last_hidden_states_prenorm": bool,
+                  "capture": {...},
                   "shards": [{"shard_id": "shard-00", "train": n, "eval": n, "digest": "...",
                               "max_sample_size": n}],
                   "rows": [{"split": "train", "data_id": "...", "seq_len": n,
                             "shard_id": "shard-00"}]}
 
-``max_sample_size`` is the stored size of the shard's largest sample in bytes. Rows are in
-dataset order, before any shuffling. They also have ``input_digest`` when the dataset records it.
+``revision`` is new for every run that changes the capture. ``max_sample_size`` is the stored
+size of the shard's largest sample in bytes. Rows are in dataset order, before any shuffling.
+They also have ``input_digest`` when the dataset records it.
 """
 
 from __future__ import annotations
@@ -32,7 +34,8 @@ SHARD_VERSION = 1
 SHARD_FILE = "shard.json"
 SHARD_INDEX_FILE = "shards.json"
 # On every node from the start of a sharded capture, so an unfinished one can be told apart. It
-# lists all shards: {"shards": [[shard_id, node_address], ...], ...}.
+# lists all shards, and has the revision that shards.json must have:
+# {"revision": "...", "shards": [[shard_id, node_address], ...], ...}.
 SHARD_PLAN_FILE = "shard_plan.json"
 _SPLITS = ("train", "eval")
 # The part of dataset.json that all shards of a capture share.
@@ -48,6 +51,7 @@ class ShardIndex:
     """
 
     root: Path
+    revision: str
     metadata: dict[str, Any]
     shards: list[dict[str, Any]]
     entries: list[dict[str, Any]]
@@ -103,11 +107,16 @@ def write_shard(dataset: OfflineDataset, shard_id: str) -> dict[str, Any]:
 
 
 def write_shard_index(
-    root: str | os.PathLike[str], shards: list[dict[str, Any]], order: Iterable[str]
+    root: str | os.PathLike[str],
+    shards: list[dict[str, Any]],
+    order: Iterable[str],
+    *,
+    revision: str,
 ) -> ShardIndex:
     """Write ``shards.json`` from the results of :func:`write_shard`.
 
     ``order`` lists data ids in dataset order. Saved samples it leaves out go last.
+    ``revision`` must be the one in the plans of the shards.
     """
     if not shards:
         raise ValueError("A sharded capture needs at least one shard")
@@ -126,6 +135,7 @@ def write_shard_index(
     rows.sort(key=lambda row: position.get(row["data_id"], len(position)))
     payload = {
         "version": SHARD_VERSION,
+        "revision": revision,
         **settings,
         "shards": [
             {
@@ -184,10 +194,9 @@ def read_shard(root: str | os.PathLike[str]) -> dict[str, Any] | None:
 
 def inspect_shard(
     root: str | os.PathLike[str],
-) -> tuple[dict[str, Any] | None, list[list[str]]]:
-    """Return this node's ``shard.json``, and the id and node of every shard its plan lists."""
-    plan = _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
-    return read_shard(root), plan["shards"] if plan else []
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return this node's ``shard.json`` and ``shard_plan.json``, each None if it is missing."""
+    return read_shard(root), _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
 
 
 def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None:
@@ -229,7 +238,9 @@ def _parse_index(path: Path, payload: dict[str, Any]) -> ShardIndex:
             raise ValueError(f"Sample counts of {shard['shard_id']} do not match its rows: {path}")
         if shard["digest"] != shard_digest(metadata, rows):
             raise ValueError(f"Digest of {shard['shard_id']} does not match its rows: {path}")
-    return ShardIndex(path.parent, metadata, payload["shards"], payload["rows"])
+    return ShardIndex(
+        path.parent, payload["revision"], metadata, payload["shards"], payload["rows"]
+    )
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:

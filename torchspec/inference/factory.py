@@ -157,8 +157,8 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
         logger.warning("Could not look for a shard of %s on: %s", data_path, "; ".join(unknown))
     digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
     holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
-    unlisted, other_capture = {}, []
-    for node, (shard, planned) in found.items():
+    unlisted, changed, other_capture = {}, [], []
+    for node, (shard, plan) in found.items():
         if shard is None:
             continue
         shard_id, address = shard["shard_id"], addresses[node]
@@ -167,13 +167,20 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             continue
         if shard_id in holders:
             holders[shard_id].append(node)
-        unlisted.update({other: home for other, home in planned if other not in digests})
-    if unlisted:
-        # Shards that got no new samples still match the old index, so only the plan shows it.
+        # Shards that got no new samples still match an old index, so only the plan shows it.
+        if plan is not None:
+            unlisted.update({other: home for other, home in plan["shards"] if other not in digests})
+            if plan.get("revision") != index.revision:
+                changed.append(address)
+    if unlisted or changed:
+        change = (
+            "also has " + ", ".join(f"{other} on node {home}" for other, home in unlisted.items())
+            if unlisted
+            else f"has another revision on node {', '.join(changed)}"
+        )
         raise ValueError(
-            f"{data_path}/{SHARD_INDEX_FILE} on this node is out of date. The capture also has "
-            f"{', '.join(f'{other} on node {home}' for other, home in unlisted.items())}. Start "
-            "training on the node where the capture last ran."
+            f"{data_path}/{SHARD_INDEX_FILE} on this node is out of date. The capture "
+            f"{change}. Start training on the node where the capture last ran."
         )
     if other_capture:
         raise ValueError(
