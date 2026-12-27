@@ -146,6 +146,7 @@ def _remap_weight_keys(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tens
 
 
 _MODEL_TYPE_REMAP = {
+    "dflash": "qwen3",
     "qwen3_dflash2": "qwen3",
     "qwen3_dspark": "qwen3",
 }

@@ -1,4 +1,4 @@
-"""CPU tests for the vocabulary-pruned export of tools/convert_to_hf.py."""
+"""CPU tests for the exports of tools/convert_to_hf.py."""
 
 import json
 from pathlib import Path
@@ -6,9 +6,11 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors.torch import load_file
+from transformers import AutoConfig
 
 from tools import convert_to_hf
 from torchspec.models.draft.auto import AutoDraftModelConfig, AutoEagle3DraftModel
+from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 
 _VOCAB_SIZE = 32
 _LLAMA = {
@@ -100,3 +102,31 @@ def test_pruned_export(tmp_path: Path, monkeypatch, draft_config, export_for_vll
         # vLLM numbers kimi_k2 layers from one.
         expected_config["eagle_config"] = {"eagle_aux_hidden_state_layer_ids": [3, 31, 59]}
     assert json.loads((output_dir / "config.json").read_text()) == expected_config
+
+
+def test_dflash_export_loads_in_transformers(tmp_path: Path, monkeypatch):
+    config = DFlashConfig(
+        architectures=["DFlashDraftModel"],
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=_VOCAB_SIZE,
+        num_target_layers=1,
+        target_hidden_size=16,
+        target_num_hidden_layers=4,
+    )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config.to_dict()))
+    state = DFlashDraftModel(config).state_dict()
+    monkeypatch.setattr(
+        convert_to_hf,
+        "_load_fsdp_state_dict",
+        lambda _: {f"model_state.model.draft_model.{k}": v for k, v in state.items()},
+    )
+
+    output_dir = tmp_path / "output"
+    convert_to_hf._convert_fsdp_to_hf(str(config_path), "checkpoint", str(output_dir))
+    assert AutoConfig.from_pretrained(output_dir).model_type == "qwen3"
