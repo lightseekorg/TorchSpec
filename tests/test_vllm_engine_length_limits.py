@@ -34,6 +34,10 @@ class VLLMValidationError(Exception):
     """Like the real one, not a ``ValueError``."""
 
 
+class EngineDeadError(Exception):
+    """What vLLM raises once its engine core process is gone."""
+
+
 class FakeLLM:
     """Applies the length rules of vLLM 0.35.
 
@@ -46,8 +50,10 @@ class FakeLLM:
         self.kwargs = kwargs
         self.max_model_len = kwargs["max_model_len"]
         self.stored = []  # Lengths of the samples whose hidden states reached Mooncake.
-        self.queue = []
+        self.queue = {}  # Tokens of the unfinished requests by id, in order.
+        self.dead = False
         self.image_cache_is_stale = False
+        self.llm_engine = SimpleNamespace(abort_request=self._abort)
         budget = kwargs.get("max_num_batched_tokens")
         # SchedulerConfig.verify_max_model_len
         if (
@@ -81,25 +87,33 @@ class FakeLLM:
         assert not (self.image_cache_is_stale and -1 in tokens), "expected a cached image"
         return tokens
 
+    def _abort(self, request_ids, internal):
+        for request_id in request_ids:
+            self.queue.pop(request_id, None)
+
     def enqueue(self, prompts, sampling_params, use_tqdm=True, tokenization_kwargs=None):
         added = []
         try:
             for prompt in prompts:
-                added.append(self._tokenize(prompt, tokenization_kwargs))
+                tokens = self._tokenize(prompt, tokenization_kwargs)
+                if self.dead:
+                    raise EngineDeadError("EngineCore encountered an issue")
                 # The engine core runs in its own process and does not wait for the rest.
-                self.stored.append(len(added[-1]))
-        except VLLMValidationError:
-            added.clear()  # The call aborts what it added, but that is already stored.
+                self.stored.append(len(tokens))
+                added.append(str(len(self.stored)))
+                self.queue[added[-1]] = tokens
+        except Exception:
+            self._abort(added, internal=True)
             raise
-        self.queue += added
+        return added
 
     def wait_for_completion(self, use_tqdm=True):
-        queue, self.queue = self.queue, []
+        queue, self.queue = self.queue, {}
         return [
             SimpleNamespace(
                 prompt_token_ids=tokens, kv_transfer_params={"mooncake_key": f"key_{len(tokens)}"}
             )
-            for tokens in queue
+            for tokens in queue.values()
         ]
 
     def generate(self, prompts, sampling_params, use_tqdm=True, tokenization_kwargs=None):
@@ -116,9 +130,12 @@ def start_engine(monkeypatch):
     vllm = ModuleType("vllm")
     vllm.LLM = FakeLLM
     vllm.SamplingParams = lambda **kwargs: kwargs
+    exceptions = ModuleType("vllm.exceptions")
+    exceptions.VLLMValidationError = VLLMValidationError
     media = ModuleType("vllm.multimodal.utils")
     media.fetch_image = media.fetch_video = None
     monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.exceptions", exceptions)
     monkeypatch.setitem(sys.modules, "vllm.multimodal", ModuleType("vllm.multimodal"))
     monkeypatch.setitem(sys.modules, "vllm.multimodal.utils", media)
 
@@ -242,6 +259,39 @@ def test_a_batch_without_usable_prompts_returns_placeholders(start_engine):
     assert engine._engine.stored == []
 
 
+def test_a_dead_engine_raises_instead_of_dropping_samples(start_engine):
+    engine = start_engine()
+    engine._engine.dead = True
+
+    with pytest.raises(EngineDeadError):
+        engine.generate(["a", "b"], formatted_prompts=["x", "x"])
+
+
+@pytest.mark.parametrize("failing_call", ["enqueue", "wait_for_completion", "reset_mm_cache"])
+def test_a_failed_batch_leaves_nothing_for_the_next(start_engine, monkeypatch, failing_call):
+    """An error that is not about the prompt fails the batch, but only that batch."""
+    engine = start_engine()
+    llm = engine._engine
+    prompts = {"formatted_prompts": ["x" * 10, "x" * MAX_SEQ_LENGTH + "I"]}
+    prompts["multimodal_inputs"] = [None, {"images": [object()]}]
+    original = getattr(llm, failing_call)
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(args)
+        if failing_call == "enqueue" and len(calls) == 1:
+            return original(*args, **kwargs)
+        raise RuntimeError("not about the prompt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(llm, failing_call, fail)
+        with pytest.raises(RuntimeError, match="not about the prompt"):
+            engine.generate(["a", "b"], **prompts)
+
+    results = engine.generate(["c", "d"], formatted_prompts=["x" * 3, "x" * 4])
+    assert [(result["data_id"], result["seq_len"]) for result in results] == [("c", 3), ("d", 4)]
+
+
 def test_the_manager_forwards_the_rest_of_the_batch(start_engine, monkeypatch, logs):
     """Two engines each return a batch in which one sample has no hidden states."""
     engines = [start_engine(), start_engine()]
@@ -267,7 +317,7 @@ def test_the_manager_forwards_the_rest_of_the_batch(start_engine, monkeypatch, l
 
     async def run():
         manager = manager_class(
-            SimpleNamespace(defer_tokenization=True, enable_perf_metrics=False),
+            SimpleNamespace(defer_tokenization=True),
             SimpleNamespace(push_inference_results=remote(pushed.extend)),
             inference_engines=[
                 SimpleNamespace(generate=remote(engine.generate)) for engine in engines
@@ -276,11 +326,14 @@ def test_the_manager_forwards_the_rest_of_the_batch(start_engine, monkeypatch, l
         for batch in ("ab", "cd"):
             entries = [InferenceInput(data_id=i, formatted_prompt="x" * 10) for i in batch]
             await manager._forward_results(await manager._dispatch_batch(entries))
-        return manager.flush_metrics()
+        return manager
 
-    metrics = asyncio.run(run())
+    manager = asyncio.run(run())
+    metrics = manager.flush_metrics()
 
     assert [result.data_id for result in pushed] == ["a", "c"]
     assert [len(engine._engine.stored) for engine in engines] == [2, 2]
     assert metrics["inference/dropped_samples"] == 2
+    # A dropped sample does not count as throughput.
+    assert [samples for samples, _, _ in manager._batch_times] == [1, 1]
     assert "data_id=d, dropping the sample (2 dropped so far)" in logs.text

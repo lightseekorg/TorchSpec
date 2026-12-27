@@ -519,6 +519,9 @@ class VllmEngine(InferenceEngine, RayActor):
         Prompts are added one at a time because ``LLM.generate`` drops the whole call
         for one bad prompt, when earlier ones may already have written to Mooncake.
         """
+        # Optional package.
+        from vllm.exceptions import VLLMValidationError  # noqa: PLC0415
+
         options: dict[str, Any] = {"use_tqdm": False}
         max_seq_length = getattr(self.args, "max_seq_length", None)
         if max_seq_length:
@@ -529,29 +532,36 @@ class VllmEngine(InferenceEngine, RayActor):
 
         outputs: list = [None] * len(prompts)
         accepted: list[int] = []
+        request_ids: list[str] = []
 
         def finish_accepted() -> None:
             finished = self._engine.wait_for_completion(use_tqdm=False)
             for i, output in zip(accepted, finished, strict=True):
                 outputs[i] = output
             accepted.clear()
+            request_ids.clear()
 
-        for i, prompt in enumerate(prompts):
-            try:
-                self._engine.enqueue([prompt], sampling_params, **options)
-            except Exception as exc:
-                logger.error(
-                    f"VllmEngine rank {self.rank}: dropping data_id={data_ids[i]}, "
-                    f"rejected by vLLM: {exc!r}"
-                )
-                if "multi_modal_data" in prompt:
-                    # vLLM 0.35 has already marked the media as sent to its engine core, so a
-                    # later prompt with the same image would fail. A reset needs an idle engine.
-                    finish_accepted()
-                    self._engine.reset_mm_cache()
-            else:
-                accepted.append(i)
-        finish_accepted()
+        try:
+            for i, prompt in enumerate(prompts):
+                try:
+                    request_ids += self._engine.enqueue([prompt], sampling_params, **options)
+                except VLLMValidationError as exc:
+                    logger.error(
+                        f"VllmEngine rank {self.rank}: dropping data_id={data_ids[i]}, "
+                        f"rejected by vLLM: {exc}"
+                    )
+                    if "multi_modal_data" in prompt:
+                        # vLLM 0.35 has already marked the media as sent to its engine core, so a
+                        # later prompt with the same image would fail. A reset needs an idle engine.
+                        finish_accepted()
+                        self._engine.reset_mm_cache()
+                else:
+                    accepted.append(i)
+            finish_accepted()
+        except Exception:
+            # Otherwise the next batch would get the outputs of these requests as well.
+            self._engine.llm_engine.abort_request(request_ids, internal=True)
+            raise
         return outputs
 
     def generate(

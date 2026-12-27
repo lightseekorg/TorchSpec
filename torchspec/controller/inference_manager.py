@@ -558,7 +558,9 @@ class AsyncInferenceManager:
                     result = [result] * len(positions)
                 for position, output in zip(positions, result, strict=True):
                     outputs[position] = output
-            succeeded = sum(not isinstance(output, BaseException) for output in outputs)
+            succeeded = sum(
+                output is not None and not isinstance(output, BaseException) for output in outputs
+            )
             if self._enable_perf_metrics and succeeded:
                 self._batch_times.append((succeeded, finished_at - t0, finished_at))
             return list(zip(entries, outputs, strict=True))
