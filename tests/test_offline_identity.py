@@ -524,7 +524,8 @@ def test_a_layer_mismatch_says_that_the_depth_is_unknown(tmp_path):
         ("trtllm", [-1, 35, 36]),
     ],
 )
-def test_layers_at_the_edge_of_the_model_can_be_captured(tmp_path, engine, layers):
+def test_the_settings_accept_layers_at_the_edge_of_the_model(tmp_path, engine, layers):
+    """This only covers the check of the settings. No engine runs here to capture the layers."""
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
     args = _args(
         target_model_path=str(tmp_path),

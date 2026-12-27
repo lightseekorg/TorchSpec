@@ -1,6 +1,7 @@
 """Tests for captures split over the local disks of several nodes."""
 
 import asyncio
+import errno
 import json
 from argparse import Namespace
 from pathlib import Path
@@ -20,6 +21,7 @@ from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.shards import (
     ShardIndex,
     check_local_shard,
+    inspect_shard,
     load_shard_index,
     open_training_dataset,
     shard_digest,
@@ -607,9 +609,28 @@ def test_a_damaged_shard_file_is_refused(tmp_path, monkeypatch, name):
     (empty / name).write_text("{")
     with pytest.raises(ValueError, match="node ip-x, shard.json or shard_plan.json is damaged"):
         _locate(monkeypatch, index, {"x": empty, "y": full})
-    # A path that this user cannot open may have nothing to do with training.
-    denied = {"x": PermissionError("denied"), "y": full}
-    assert _locate(monkeypatch, index, denied) == ["y"]
+
+
+def test_a_shard_path_that_this_user_cannot_open_only_gives_a_warning(tmp_path, monkeypatch):
+    """The path on that node may have nothing to do with training."""
+    denied, full = tmp_path / "denied", tmp_path / "full"
+    shards = [write_shard(_dataset(full, ["a"]), "shard-00")]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    read_text = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if denied in path.parents:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return read_text(path, *args, **kwargs)
+
+    # Not chmod, which does not stop root.
+    monkeypatch.setattr(Path, "read_text", read)
+    with pytest.raises(PermissionError):
+        inspect_shard(denied)
+    with patch.object(factory.logger, "warning") as warning:
+        assert _locate(monkeypatch, index, {"x": denied, "y": full}) == ["y"]
+    (message,) = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert "ip-x" in message and "Permission denied" in message
 
 
 def test_a_shard_of_another_capture_is_refused_without_reading_its_samples(tmp_path, monkeypatch):
