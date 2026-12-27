@@ -25,6 +25,7 @@ from torchspec.offline.dataset import (
     configure_offline_args,
 )
 from torchspec.offline.segment_format import SegmentFormatError
+from torchspec.offline.segment_store import segment_layout
 from torchspec.offline.shards import write_shard, write_shard_index
 
 
@@ -508,23 +509,27 @@ def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, s
     from torchspec.training.data_fetcher import MooncakeDataset
 
     sample, fragments = _vllm_sample()
+    sample.metadata["source"] = "x" * 10_000  # More than the alignment of a segment hides.
     dataset = OfflineDataset(
         tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage
     )
     actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
 
     if first:
-        stored = sum(tensor.nbytes for part in fragments.values() for tensor in part.values())
-        assert actor.receive_from_queue("train") > stored
+        actor.layout = segment_layout(checksum=False) if storage == "segment" else None
+        size = actor.receive_from_queue("train")
         assert sorted(actor.store.removed) == sorted(fragments) and dataset.count("train") == 0
         assert actor.save_received()
+        dataset.flush()
+        segments = [path.stat().st_size for path in tmp_path.glob("segments/*")]
+        assert segments == ([size] if storage == "segment" else [])
     else:
         assert actor.save_from_queue("train") == 1
     assert sorted(actor.store.removed) == sorted(fragments)
     dataset.close()
 
     record = OfflineDataset(tmp_path).load("train-1")
-    assert record["metadata"] == {"source": "test"}
+    assert record["metadata"] == {"source": "x" * 10_000}
     assert record["packed_loss_mask"] == "2,3"
 
     trainer = MooncakeDataset(Queue(), _FragmentStore(fragments), torch.device("cpu"))
@@ -801,7 +806,7 @@ def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
-        generate.OfflineSavingActor.remote = lambda *actor: _DirectSaver(samples, *actor)
+        generate.OfflineSavingActor.remote = lambda *actor, **_: _DirectSaver(samples, *actor)
         cli = Namespace(output=str(tmp_path), overwrite=False, allow_changed_input=False)
         generate._parse_args.return_value = (cli, args)
 

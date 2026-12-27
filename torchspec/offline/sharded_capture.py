@@ -20,7 +20,7 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from torchspec.offline.dataset import OfflineDataset, create_new_dataset
+from torchspec.offline.dataset import OfflineDataset, create_new_dataset, new_segment_layout
 from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.offline.segment_store import SEGMENTS_DIR, OldDataset, segment_layout
@@ -132,7 +132,8 @@ def _inspect(output_dir: str) -> dict[str, Any]:
 def _open_shard(output_dir: str, options: dict[str, Any], is_new: bool) -> dict[str, Any]:
     """Create the dataset of a new shard, or check that an existing one fits this capture."""
     if is_new:
-        dataset = create_new_dataset(output_dir, options)
+        create_new_dataset(output_dir, options)
+        dataset = OfflineDataset(output_dir)
     else:
         dataset = OfflineDataset(output_dir, create=True, **options)
     try:
@@ -249,6 +250,14 @@ class _ShardLock:
     def clear(self) -> None:
         self.old.clear()
 
+    def check_empty(self) -> str | None:
+        """Say why the new shard must not be created, or return None."""
+        try:
+            self.old.check_empty()
+        except RuntimeError as exc:
+            return str(exc)
+        return None
+
     def release(self) -> None:
         if self.old is not None:
             self.old.close()
@@ -303,7 +312,7 @@ class ShardedCapture:
             )
         self.output_dir = self.root = output_dir
         self.overwrite = overwrite  # Whether old data is still to be deleted.
-        self.deleting = False
+        self.deleting = self.cleared = False
         self.locks: dict[str, Any] = {}  # node id -> its _ShardLock, until an overwrite is done
         self.options = options
         self.driver = ray.get_runtime_context().get_node_id()
@@ -464,10 +473,16 @@ class ShardedCapture:
     def holds_all(self, digests: dict[str, dict]) -> bool:
         return all(digests[split].keys() <= self.saved[split] for split in digests)
 
-    def check_disk(self, new_bytes: int = 0) -> None:
-        """Raise ``DiskFullError`` that names every storage node without room for new samples."""
-        arguments = (self.output_dir, self.options, self.overwrite, new_bytes)
-        problems = _run_on_nodes(_disk_problem, dict.fromkeys(self.storage_nodes, arguments))
+    def check_disk(self, next_bytes: dict[str, int] | None = None) -> None:
+        """Raise ``DiskFullError`` that names every storage node without room for new samples.
+
+        ``next_bytes`` maps nodes to the size of their next sample, where that is known.
+        """
+        calls = {
+            node: (self.output_dir, self.options, self.overwrite, (next_bytes or {}).get(node, 0))
+            for node in self.storage_nodes
+        }
+        problems = _run_on_nodes(_disk_problem, calls)
         full = [f"Node {self.addresses[node]}: {text}" for node, text in problems.items() if text]
         if full:
             raise DiskFullError(" ".join(full))
@@ -544,19 +559,21 @@ class ShardedCapture:
             if problem:
                 raise RuntimeError(f"Node {self.addresses[node]}: {problem}")
 
-    def replace_old(self, new_bytes: int) -> None:
+    def replace_old(self, first_node: str, new_bytes: int) -> None:
         """Delete the old data on all nodes and create the new shards.
 
-        ``new_bytes`` is the size of the first new sample. Nothing is deleted before every node
+        ``new_bytes`` is the size of the first new sample, which goes to ``first_node``. Nothing is deleted before every node
         has answered that it still can. Otherwise an overwrite that one node refuses, or that
         lost a node while the engines started, would already have deleted the shards on the
-        others. All stay locked until the last one is cleared.
+        others. All stay locked until :meth:`close`.
         """
-        self.check_disk(new_bytes)
+        self.check_disk({first_node: new_bytes})
         self._ask_locks("check")
         self.deleting = True
         ray.get([lock.clear.remote() for lock in self.locks.values()])
-        self.close()
+        self.cleared = True
+        # On all nodes before the first plan, which would replace the one of another capture.
+        self._ask_locks("check_empty")
         # What follows is the same as for a new capture.
         self.overwrite, self.holders = False, []
         self._create_shards()
@@ -652,6 +669,7 @@ class ShardSavers:
                 capture.metadata.get(node),  # None before an overwrite deletes the old data.
                 disk=capture.options["disk"],
                 node=capture.addresses[node],
+                layout=new_segment_layout(capture.options),
             )
             for node in capture.storage_nodes
         }
@@ -706,11 +724,11 @@ class ShardSavers:
         self._assign(node, str(sample.data_id), sample.tensor_shapes["input_ids"][-1])
         self.pending.append(self.savers[node].save.remote(split, sample, digest))
 
-    def receive_first(self, split: str) -> int:
-        """Load the next sample into the memory of its saver; return the space it needs."""
+    def receive_first(self, split: str) -> tuple[str, int]:
+        """Load the next sample into the memory of its saver; return its node and its size."""
         node, sample, digest = self._next_sample(split)
         self.first = node, str(sample.data_id), sample.tensor_shapes["input_ids"][-1]
-        return ray.get(self.savers[node].receive.remote(split, sample, digest))
+        return node, ray.get(self.savers[node].receive.remote(split, sample, digest))
 
     def save_first(self) -> None:
         """Let all savers open the new shards, and save the sample from :meth:`receive_first`."""

@@ -14,6 +14,7 @@ import torch
 
 from torchspec.offline.dataset import OfflineDataset, tensors_to_save
 from torchspec.offline.disk_budget import DiskFullError
+from torchspec.offline.segment_format import record_extent
 from torchspec.ray.ray_actor import RayActor
 from torchspec.training.data_fetcher import (
     TrainSample,
@@ -43,7 +44,8 @@ class OfflineSavingActor:
     """Consume the normal training queues and persist their tensors.
 
     ``dataset_metadata`` is what the driver found in the dataset. Without it, the actor starts
-    beside old data that an overwrite has yet to delete, and :meth:`open` comes later.
+    beside old data that an overwrite has yet to delete, and :meth:`open` comes later. ``layout``
+    is then the segment layout of the new dataset, or None for ``pt`` storage.
     """
 
     node = None  # Address of the node, if it is one of several that save a capture.
@@ -56,7 +58,9 @@ class OfflineSavingActor:
         input_digests=None,
         disk=None,
         node=None,
+        layout=None,
     ) -> None:
+        self.layout = layout
         self.node = node
         self.output_dir = output_dir
         self.disk = disk
@@ -121,7 +125,7 @@ class OfflineSavingActor:
             return self.dataset.append(**record)
 
     def receive(self, split: str, sample: TrainSample, input_digest: str | None) -> int:
-        """Keep one sample in memory for :meth:`save_received`; return the space it needs at most.
+        """Keep one sample in memory for :meth:`save_received`; return the space it takes in a segment.
 
         An overwrite deletes the old samples between the two calls.
         """
@@ -130,8 +134,16 @@ class OfflineSavingActor:
             # Mooncake reuses the buffer behind them after the sample is removed there.
             tensors = {name: tensor.clone() for name, tensor in tensors.items()}
             self.received = {**record, "tensors": tensors}
-        padding = 1 << 20  # More than the description and the alignment of a sample take.
-        return padding + sum(tensor.nbytes for tensor in tensors.values())
+        if self.layout is None:
+            return 0  # Nothing limits what pt storage writes.
+        return record_extent(
+            data_id=str(sample.data_id),
+            split=split,
+            tensors=tensors,
+            packed_loss_mask=sample.packed_loss_mask,
+            metadata=record["metadata"],
+            alignment=self.layout["alignment"],
+        )
 
     def receive_from_queue(self, split: str) -> int:
         """Like :meth:`receive`, for the next item in the queue."""

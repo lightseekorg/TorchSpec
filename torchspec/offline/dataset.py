@@ -66,26 +66,17 @@ class OfflineDataset:
                 old.clear()
 
         metadata_path = self.root / "dataset.json"
-        self.is_new = False  # Whether this call created the dataset.
         if create and not metadata_path.exists():
-            self.root.mkdir(parents=True, exist_ok=True)
-            metadata = {
-                "version": _SCHEMA_VERSIONS[storage],
-                "last_hidden_states_prenorm": last_hidden_states_prenorm,
-            }
-            if capture is not None:
-                metadata["capture"] = capture
-            if capture is not None or storage == "segment":
-                # Tells a dataset from a replacement with the same settings.
-                metadata["id"] = uuid.uuid4().hex
-            if storage == "segment":
-                metadata.update(storage=storage, segment=segment_layout(checksum=checksum))
             # Another capture may have created the file since the check; its settings win.
-            with contextlib.suppress(FileExistsError), metadata_path.open("x") as stream:
-                stream.write(json.dumps(metadata, indent=2) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-                self.is_new = True
+            _write_metadata(
+                self.root,
+                _new_metadata(
+                    last_hidden_states_prenorm=last_hidden_states_prenorm,
+                    storage=storage,
+                    checksum=checksum,
+                    capture=capture,
+                ),
+            )
         if not metadata_path.is_file():
             raise FileNotFoundError(f"Offline dataset not found: {metadata_path}")
 
@@ -438,20 +429,62 @@ class OfflineDataset:
             self._segments.close()
 
 
-def create_new_dataset(root: str | os.PathLike[str], options: dict[str, Any]) -> OfflineDataset:
-    """Create a dataset where none was a moment ago, for example right after an overwrite.
+def new_segment_layout(options: dict[str, Any]) -> dict[str, Any] | None:
+    """The segment layout of a dataset created with ``options``, or None for ``pt`` storage."""
+    if options["storage"] != "segment":
+        return None
+    return segment_layout(checksum=options["checksum"])
 
-    With ``create=True`` alone, this run would add its samples to a dataset that another capture
-    with the same settings has created in that moment.
+
+def create_new_dataset(root: str | os.PathLike[str], options: dict[str, Any]) -> dict[str, Any]:
+    """Create a dataset where there must be none, and return its metadata.
+
+    ``OfflineDataset(create=True)`` would add this run's samples to a dataset that another capture
+    with the same settings has just created. This does not take the writer lock, so an overwrite
+    can hold it from before the delete until the new dataset is complete.
     """
-    dataset = OfflineDataset(root, create=True, **options)
-    if not dataset.is_new:
-        dataset.close()
+    metadata = _new_metadata(**options)
+    if not _write_metadata(Path(root).expanduser().resolve(), metadata):
         raise RuntimeError(
-            f"Another capture has just started in {dataset.root}. This run has not saved anything "
-            "there. Check that no other capture is running."
+            f"Another capture has just started in {root}. This run has not saved anything there. "
+            "Check that no other capture is running."
         )
-    return dataset
+    return metadata
+
+
+def _new_metadata(
+    *,
+    last_hidden_states_prenorm: bool | None,
+    storage: str,
+    checksum: bool,
+    capture: dict[str, Any] | None,
+    **_unused: Any,
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "version": _SCHEMA_VERSIONS[storage],
+        "last_hidden_states_prenorm": last_hidden_states_prenorm,
+    }
+    if capture is not None:
+        metadata["capture"] = capture
+    if capture is not None or storage == "segment":
+        # Tells a dataset from a replacement with the same settings.
+        metadata["id"] = uuid.uuid4().hex
+    if storage == "segment":
+        metadata.update(storage=storage, segment=segment_layout(checksum=checksum))
+    return metadata
+
+
+def _write_metadata(root: Path, metadata: dict[str, Any]) -> bool:
+    """Create ``dataset.json``; return False if there is one already."""
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        with (root / "dataset.json").open("x") as stream:
+            stream.write(json.dumps(metadata, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        return False
+    return True
 
 
 def open_old_dataset(

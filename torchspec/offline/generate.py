@@ -23,6 +23,7 @@ from torchspec.offline.dataset import (
     capture_settings,
     check_draft_layers,
     create_new_dataset,
+    new_segment_layout,
     open_old_dataset,
 )
 from torchspec.offline.disk_budget import DiskBudget, DiskFullError
@@ -149,12 +150,12 @@ def _check_saver_path(saver, root: Path) -> None:
 
 
 def _replace_old_dataset(old: OldDataset, options: dict, new_bytes: int) -> OfflineDataset:
+    """Delete the old dataset and create the new one. ``old`` stays locked."""
     old.check(new_bytes)
     old.clear()
-    old.close()
-    dataset = create_new_dataset(old.root, options)
-    dataset.close()  # The saver takes the writer lock next.
-    return dataset
+    old.check_empty()
+    create_new_dataset(old.root, options)
+    return OfflineDataset(old.root)
 
 
 def _give_up_overwrite(old: OldDataset | ShardedCapture | None, output_dir: str) -> None:
@@ -162,7 +163,13 @@ def _give_up_overwrite(old: OldDataset | ShardedCapture | None, output_dir: str)
 
     ``old`` is None if it failed before it locked anything.
     """
-    if old is not None and old.deleting:
+    if old is not None and old.cleared:
+        logger.error(
+            "The old data at %s is deleted. If no other capture uses that path now, run this one "
+            "again without --overwrite.",
+            output_dir,
+        )
+    elif old is not None and old.deleting:
         logger.error(
             "This run stopped while it replaced the old data at %s, so part of that may be gone. "
             "Run it again with --overwrite.",
@@ -386,7 +393,12 @@ def materialize(
         else:
             metadata = dataset.metadata if old is None else None
             saver = OfflineSavingActor.remote(
-                output_dir, mooncake_config, metadata, input_digests, options["disk"]
+                output_dir,
+                mooncake_config,
+                metadata,
+                input_digests,
+                options["disk"],
+                layout=new_segment_layout(options),
             )
             ray.get(saver.set_queues.remote(train_queues[0], eval_queues[0]))
             if old is not None:
@@ -426,17 +438,18 @@ def materialize(
                         # The new sample waits in memory, so old and new need not both fit on the
                         # disk, and a capture that cannot start deletes nothing.
                         if sharded:
-                            dataset.replace_old(savers.receive_first(split))
+                            dataset.replace_old(*savers.receive_first(split))
                         else:
                             new_bytes = ray.get(saver.receive_from_queue.remote(split))
                             dataset = _replace_old_dataset(old, options, new_bytes)
+                        _save_vocab_mapping(dataset, vocab_mapping)
+                        old.close()  # The savers take the writer locks next.
                         old = None
                         logger.info(
                             "Deleted the old data at %s, because the first new sample has "
                             "arrived. If this capture stops, run it again without --overwrite.",
                             output_dir,
                         )
-                        _save_vocab_mapping(dataset, vocab_mapping)
                         if sharded:
                             savers.save_first()
                         else:

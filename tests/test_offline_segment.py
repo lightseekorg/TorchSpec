@@ -23,6 +23,8 @@ from torchspec.offline.segment_format import (
     FRAME_MARKER,
     SegmentFormatError,
     encode_frame,
+    encode_record,
+    record_extent,
     scan_journal,
 )
 
@@ -789,3 +791,17 @@ def test_skip_saved_leaves_only_samples_without_a_record():
     assert controller.skip_saved({"train": {"b"}, "eval": {"eval_a"}}) == (2, 1)
     assert [sample["data_id"] for sample in controller._stored_dataset] == ["a", "c"]
     assert [sample["data_id"] for sample in controller._stored_eval_dataset] == ["b"]
+
+
+def test_the_size_of_a_record_includes_its_metadata():
+    record = {
+        "data_id": "a",
+        "split": "train",
+        "tensors": {"input_ids": torch.arange(5), "hidden_states": torch.zeros(5, 7)},
+        "packed_loss_mask": "1,4",
+        "metadata": {"text": "x" * (2 << 20)},
+        "alignment": 64,  # Small, so that no part can hide in the padding.
+    }
+    encoded = encode_record(**record, checksum="none")
+    assert record_extent(**record) == sum(memoryview(chunk).nbytes for chunk in encoded.chunks)
+    assert record_extent(**record) > 2 << 20

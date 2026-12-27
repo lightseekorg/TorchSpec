@@ -181,7 +181,7 @@ class OldDataset:
         self.root = root
         self.disk = disk
         self.segment_bytes = segment_bytes
-        self.deleting = False
+        self.deleting = self.cleared = False
         self._check_disk()
         self._had_journal = os.path.lexists(root / JOURNAL_FILE)
         self._fd: int | None = lock_dataset(root)
@@ -211,9 +211,23 @@ class OldDataset:
     def clear(self) -> None:
         self.deleting = True
         clear_dataset(self.root, self._fd)
+        self.cleared = True
+
+    def check_empty(self) -> None:
+        """Raise an error if another capture has created files since :meth:`clear`.
+
+        Not every capture looks at the lock before it writes its first files. One that the lock
+        refused can leave an empty directory, which does not matter.
+        """
+        names = ("dataset.json", "manifest.jsonl", "shard.json", "shards.json", "shard_plan.json")
+        if any(os.path.lexists(self.root / name) for name in names):
+            raise RuntimeError(
+                f"Another capture has just started in {self.root}. This run has deleted the old "
+                "data and saved nothing there. Check that no other capture is running."
+            )
 
     def close(self) -> None:
-        """Release the lock. Without :meth:`clear`, the directory is as it was before."""
+        """Release the lock. Keep it after :meth:`clear` until the new dataset is there. Without :meth:`clear`, the directory is as it was before."""
         if self._fd is None:
             return
         try:
