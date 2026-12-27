@@ -760,15 +760,17 @@ def test_a_resume_with_other_input_or_settings_is_refused_before_writing(cluster
     assert cluster.capture(allow_changed_input=True) == {"train": 7, "eval": 2}
 
 
-@pytest.mark.parametrize("engine", ["vllm", "sgl"])
-def test_a_resume_notices_samples_above_the_length_limit(cluster, engine):
+@pytest.mark.parametrize(
+    ("before", "now"), [("vllm", "vllm"), ("vllm", "sgl"), ("sgl", "vllm"), ("sgl", "sgl")]
+)
+def test_a_resume_notices_samples_above_the_length_limit(cluster, before, now):
     """vLLM used to save them. The samples have 4 tokens."""
-    options = {"args": {"inference_engine_type": engine, "max_seq_length": 4}}
+    options = {"args": {"inference_engine_type": before, "max_seq_length": 4}}
     cluster.capture(**options)
     cluster.train.append(_sample("new", seq_len=3))
     files = cluster.files()
-    options["args"]["max_seq_length"] = 3
-    if engine == "vllm":
+    options["args"] = {"inference_engine_type": now, "max_seq_length": 3}
+    if "vllm" in (before, now):
         with pytest.raises(ValueError, match="longer than max_seq_length"):
             cluster.capture(**options)
         assert cluster.files() == files

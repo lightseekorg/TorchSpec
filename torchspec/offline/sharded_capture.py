@@ -20,7 +20,12 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from torchspec.offline.dataset import OfflineDataset, create_new_dataset, new_segment_layout
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    create_new_dataset,
+    new_segment_layout,
+    recorded_engine,
+)
 from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.offline.segment_store import (
@@ -470,6 +475,9 @@ class ShardedCapture:
                 self.owners[data_id] = node
                 self.saved[split].add(data_id)
                 self.tokens[node] += seq_len
+
+    def engines(self) -> set[str | None]:
+        return {recorded_engine(metadata) for metadata in self.metadata.values()}
 
     def check_inputs(
         self,

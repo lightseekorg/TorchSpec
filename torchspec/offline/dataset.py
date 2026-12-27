@@ -240,6 +240,9 @@ class OfflineDataset:
                 ", ".join(different),
             )
 
+    def engines(self) -> set[str | None]:
+        return {recorded_engine(self.metadata)}
+
     def check_inputs(
         self,
         digests: dict[str, dict[str, str | None]],
@@ -257,10 +260,12 @@ class OfflineDataset:
         for split, rows in self._rows.items():
             for row in rows:
                 current = digests[split].get(row["data_id"])
-                if row["data_id"] not in digests[split]:
-                    absent += 1
-                elif max_seq_length and row["seq_len"] > max_seq_length:
-                    changed.append(row["data_id"])
+                present = row["data_id"] in digests[split]
+                absent += not present
+                if max_seq_length and row["seq_len"] > max_seq_length:
+                    changed.append(row["data_id"])  # Training reads it even if it is absent.
+                elif not present:
+                    continue
                 elif current is None or "input_digest" not in row:
                     unchecked += 1
                 elif row["input_digest"] != current:
@@ -555,6 +560,11 @@ _LAYER_LIMIT_OFFSETS = {"vllm": -1, "trtllm": 0}
 # The lowest layer id that an engine takes. -1 is the input of the first layer. TensorRT-LLM drops
 # all negative ids.
 _LOWEST_LAYERS = {"hf": 0, "tokenspeed": 0, "sgl": -1, "vllm": -1}
+
+
+def recorded_engine(metadata: dict[str, Any]) -> str | None:
+    """The engine a dataset was first captured with, or None if it does not say."""
+    return ((metadata.get("capture") or {}).get("engine") or {}).get("type")
 
 
 def capture_settings(args) -> dict[str, Any]:

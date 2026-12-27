@@ -325,11 +325,11 @@ def materialize(
         if old is None:
             # Before anything is written, so a refused resume leaves the dataset as it was.
             # vLLM used to save samples longer than max_seq_length. Other engines are not checked.
-            vllm = getattr(args, "inference_engine_type", None) == "vllm"
+            engines = dataset.engines() | {getattr(args, "inference_engine_type", None)}
             changed = dataset.check_inputs(
                 input_digests,
                 allow_changed=allow_changed_input,
-                max_seq_length=getattr(args, "max_seq_length", None) if vllm else None,
+                max_seq_length=getattr(args, "max_seq_length", None) if "vllm" in engines else None,
             )
             if changed and _has_reduced_vocab(draft_config):
                 raise ValueError(
