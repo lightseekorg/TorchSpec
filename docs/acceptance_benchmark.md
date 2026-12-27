@@ -12,18 +12,21 @@ target's recorded tokens, so it ranks checkpoints of one run but differs from th
 ```bash
 python tools/benchmark_acceptance.py run \
     --checkpoint outputs/my_run/checkpoints/iter_0010000 \
+    --convert-args "--config path/to/draft_config.json" \
     --target Qwen/Qwen3-8B \
     --output-dir results/iter_0010000
 ```
 
 This converts the checkpoint with `tools/convert_to_hf.py`, starts `vllm serve`, runs the prompts
-greedily, checks the engine's counters, and writes `results/iter_0010000/result.json`. An exported
-draft directory or a Hub repo skips the conversion. It needs vLLM 0.35 or later.
+greedily, checks the engine's counters, and writes `results/iter_0010000/result.json`. Training
+checkpoints do not contain the draft's config, so pass the one from the training run. An exported
+draft directory or a Hub repo needs no conversion. Each run converts into a new `draft_hf_*`
+directory under the output directory. Delete it when you no longer need it. It needs vLLM 0.35 or later.
 
 | Need | Flag |
 |---|---|
 | Tensor parallelism, memory limits, other server flags | `--engine-args "--tensor-parallel-size 4"` |
-| Conversion flags | `--convert-args "--target-model-path Qwen/Qwen3-8B"` |
+| Other conversion flags | `--convert-args "--config draft.json --dtype bfloat16"` |
 | Draft tokens per step | `--num-speculative-tokens` |
 | Sampling | `--temperature 0.8 --samples-per-prompt 4` |
 | A quick look | `--limit-per-source 10` |
@@ -67,7 +70,8 @@ step. A draft that is never accepted scores 1. With `k` draft tokens per step th
 - **if all before are**: the same, among the steps that accepted every earlier position.
 - **95% CI**: a bootstrap over prompts within each source. All samples of a prompt move together,
   because tokens from one prompt are not independent. `compare` draws the same prompts for both
-  results. The interval covers the choice of prompts. It does not cover differences between
+  results. The share of each source stays fixed, so a source with one prompt adds no spread, and
+  there is no interval if every source has only one. The interval covers the choice of prompts. It does not cover differences between
   repeated server runs.
 
 Engines define their own averages differently, so the tool computes this value from raw counts.
@@ -100,9 +104,10 @@ The run fails, and writes no result, if:
 - the server drafts a different number of tokens per step than requested
 
 `--check-parity` also runs the target without speculation, twice, and counts identical greedy
-outputs. Greedy speculation gives the same output in exact arithmetic, but batching and
+outputs. It fails if the baseline tokenizes the prompts differently. Greedy speculation gives the same output in exact arithmetic, but batching and
 floating-point rounding can flip a near tie. Compare the first count with the second one, which
-shows how often the server disagrees with itself. The counts are reported and never fail the run.
+shows how often the server disagrees with itself. Different outputs are reported and never fail
+the run.
 
 ## Supported drafts
 

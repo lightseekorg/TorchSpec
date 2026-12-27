@@ -23,6 +23,7 @@
 
     python tools/benchmark_acceptance.py run \
         --checkpoint outputs/my_run/checkpoints/iter_0010000 \
+        --convert-args "--config path/to/draft_config.json" \
         --target Qwen/Qwen3-8B --output-dir results/iter_0010000
 
     python tools/benchmark_acceptance.py compare results/a/result.json results/b/result.json
@@ -42,6 +43,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -209,14 +211,13 @@ def resolve_checkpoint(checkpoint: str) -> Path:
 
 
 def convert_checkpoint(source: Path, output: Path, engine_args: list[str], extra: list[str]) -> str:
-    """Run tools/convert_to_hf.py, always from scratch so a stale export is never measured."""
+    """Run tools/convert_to_hf.py into the new, empty directory ``output``."""
     command = [sys.executable, str(ROOT / "tools" / "convert_to_hf.py")]
     command += ["--input-dir", str(source), "--output-dir", str(output), "--force"]
     command += [*engine_args, *extra]
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ROOT), env.get("PYTHONPATH")]))
     print(f"converting {source}", flush=True)
-    shutil.rmtree(output, ignore_errors=True)
     if subprocess.run(command, env=env, check=False).returncode:
         raise BenchmarkError(f"checkpoint conversion failed: {shlex.join(command)}")
     return shlex.join(command)
@@ -620,11 +621,12 @@ def _by_prompt(records: list[dict]) -> dict[str, tuple[str, float, float]]:
 
 
 def _bootstrap_sums(values: np.ndarray, strata: list[str]) -> np.ndarray:
-    """Column sums of ``values`` with its rows, the prompts, resampled within each stratum."""
+    """Column sums of ``values`` with its rows, the prompts, resampled within each stratum.
+
+    The mix of strata stays fixed, so the only prompt of a stratum is in every resample.
+    """
     labels = np.array(strata)
     groups = [np.flatnonzero(labels == s) for s in dict.fromkeys(strata)]
-    if min(len(g) for g in groups) < 2:
-        groups = [np.arange(len(labels))]  # a stratum of one prompt would have no variance
     rng = np.random.default_rng(0)
     total = np.zeros((BOOTSTRAP_RESAMPLES, values.shape[1]))
     for group in groups:
@@ -634,6 +636,10 @@ def _bootstrap_sums(values: np.ndarray, strata: list[str]) -> np.ndarray:
             draws = rng.multinomial(n, np.full(n, 1 / n), size=size)
             total[start : start + size] += draws @ values[group]
     return total
+
+
+def _can_resample(strata: list[str]) -> bool:
+    return len(set(strata)) < len(strata)
 
 
 def _interval(samples: np.ndarray) -> Optional[list[float]]:
@@ -673,8 +679,9 @@ def summarize(records: list[dict]) -> dict:
             "counters do not cover the run"
         )
     interval = None
-    if len(prompts) > 1:
-        sums = _bootstrap_sums(np.array([p[1:] for p in prompts], float), [p[0] for p in prompts])
+    strata = [p[0] for p in prompts]
+    if _can_resample(strata):
+        sums = _bootstrap_sums(np.array([p[1:] for p in prompts], float), strata)
         with np.errstate(divide="ignore", invalid="ignore"):
             interval = _interval(1 + sums[:, 1] / sums[:, 0])
     sources = {}
@@ -705,16 +712,24 @@ def summarize(records: list[dict]) -> dict:
 
 def compare_results(a: dict, b: dict) -> dict:
     """Difference B - A with a confidence interval over the prompts both runs share."""
-    for key in ("schema_version", "prompts", "sampling"):
+    for key in ("schema_version", "sampling"):
         if a[key] != b[key]:
             raise BenchmarkError(f"the runs are not comparable: {key} is {a[key]} and {b[key]}")
+    if a["prompts"]["sha256"] != b["prompts"]["sha256"]:
+        raise BenchmarkError("the runs are not comparable: they use different prompts")
     if a["target"]["model"] != b["target"]["model"]:
         raise BenchmarkError("the runs are not comparable: they use different targets")
 
     def tokens(result: dict) -> dict:
-        return {r["prompt_id"]: r["prompt_sha256"] for r in result["requests"]}
+        found = {(r["prompt_id"], r["sample"]): r["prompt_sha256"] for r in result["requests"]}
+        if len(found) != len(result["requests"]):
+            raise BenchmarkError("the runs are not comparable: a result has duplicate samples")
+        return found
 
-    if tokens(a) != tokens(b):
+    tokens_a, tokens_b = tokens(a), tokens(b)
+    if tokens_a.keys() != tokens_b.keys():
+        raise BenchmarkError("the runs are not comparable: they have different samples")
+    if tokens_a != tokens_b:
         raise BenchmarkError(
             "the runs are not comparable: the prompts were tokenized differently, so the chat "
             "template or the tokenizer changed"
@@ -741,8 +756,9 @@ def compare_results(a: dict, b: dict) -> dict:
         per_a, per_b = _by_prompt(rows_a), _by_prompt(rows_b)
         values = np.array([[*per_a[p][1:], *per_b[p][1:]] for p in per_a], float)
         interval = None
-        if len(values) > 1:
-            sums = _bootstrap_sums(values, [per_a[p][0] for p in per_a])
+        strata = [source for source, *_ in per_a.values()]
+        if _can_resample(strata):
+            sums = _bootstrap_sums(values, strata)
             with np.errstate(divide="ignore", invalid="ignore"):
                 interval = _interval(sums[:, 3] / sums[:, 2] - sums[:, 1] / sums[:, 0])
         length_a, length_b = acceptance_length(rows_a), acceptance_length(rows_b)
@@ -923,21 +939,27 @@ def run(args: argparse.Namespace) -> dict:
     if args.limit_per_source:
         prompts = limit_per_source(prompts, args.limit_per_source)
 
-    # Reject an unsupported draft before the conversion and the server start.
     source = resolve_checkpoint(args.checkpoint)
-    if (source / "config.json").is_file():
-        config = json.loads((source / "config.json").read_text())
-        engine.speculation(source, config, args.num_speculative_tokens)
+    convert = is_training_checkpoint(source)
+    convert_args = shlex.split(args.convert_args)
+    if (
+        convert
+        and not (source / "config.json").is_file()
+        and not any(a.split("=")[0] in ("--config", "--target-model-path") for a in convert_args)
+    ):
+        raise BenchmarkError(
+            f"{source} does not contain the draft's config. Pass the one it was trained with: "
+            '--convert-args "--config path/to/draft_config.json"'
+        )
 
     output.mkdir(parents=True, exist_ok=True)
     result_path.unlink(missing_ok=True)
     conversion = None
     draft = source
-    if is_training_checkpoint(source):
-        draft = output / "draft_hf"
-        conversion = convert_checkpoint(
-            source, draft, engine.convert_args, shlex.split(args.convert_args)
-        )
+    if convert:
+        # A new directory each time: nothing is overwritten and no stale export is measured.
+        draft = Path(tempfile.mkdtemp(prefix="draft_hf_", dir=output))
+        conversion = convert_checkpoint(source, draft, engine.convert_args, convert_args)
     draft = draft.resolve()
     checksum = draft_sha256(draft)
     config = json.loads((draft / "config.json").read_text())
@@ -992,6 +1014,12 @@ def run(args: argparse.Namespace) -> dict:
             if engine.counters(http, url) is not None:
                 raise BenchmarkError(f"the baseline server at {url} speculates too")
             baseline, repeat = generate(url), generate(url)
+        inputs = [[c.prompt_token_ids for _, _, c in rows] for rows in (results, baseline, repeat)]
+        if inputs[0] != inputs[1] or inputs[1] != inputs[2]:
+            raise BenchmarkError(
+                "the baseline server tokenized the prompts differently, so its chat template or "
+                "tokenizer is not the same"
+            )
         outputs = [[c.token_ids for _, _, c in rows] for rows in (results, baseline, repeat)]
         parity = {
             "speculative_vs_baseline": compare_outputs(outputs[1], outputs[0]),

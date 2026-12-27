@@ -84,7 +84,7 @@ class FakeVllm(ThreadingHTTPServer):
                 for i, n in enumerate((len(accepted), drafted, sum(accepted))):
                     self.totals[i] += n
         return {
-            "prompt_token_ids": [ord(c) for c in prompt],
+            "prompt_token_ids": [ord(c) for c in prompt] + [1] * (self.fault == "other_template"),
             "choices": [{"token_ids": tokens, "finish_reason": "stop"}],
             "metrics": metrics,
         }

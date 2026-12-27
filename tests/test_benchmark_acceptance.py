@@ -22,6 +22,7 @@
 import argparse
 import json
 import os
+import shutil
 import stat
 import sys
 import threading
@@ -256,6 +257,13 @@ def test_parity_rejects_a_speculating_baseline(draft, prompt_file, serve, tmp_pa
     assert "speculates too" in err
 
 
+def test_parity_rejects_other_prompt_tokens(draft, prompt_file, serve, tmp_path, capsys):
+    baseline = serve(k=0, fault="other_template")
+    extra = ["--base-url", serve().url, "--check-parity", "--baseline-url", baseline.url]
+    err = fails(capsys, draft, prompt_file, tmp_path / "out", *extra)
+    assert "tokenized the prompts differently" in err
+
+
 def test_existing_result_is_kept_without_force(draft, prompt_file, serve, tmp_path, capsys):
     url = serve().url
     run(draft, prompt_file, tmp_path / "out", "--base-url", url)
@@ -330,11 +338,17 @@ def test_training_checkpoint_is_converted_first(draft, prompt_file, serve, tmp_p
     checkpoint = tmp_path / "iter_1"
     (checkpoint / "model").mkdir(parents=True)
     (checkpoint / "model" / ".metadata").touch()
+    # What training records: a model type the engine does not know. The converter renames it.
+    write_config(checkpoint, "DSparkDraftModel", model_type="qwen3_dspark", block_size=3)
+    write_config(draft, "DSparkDraftModel", model_type="qwen3", block_size=3)
+    earlier = tmp_path / "out" / "draft_hf"
+    earlier.mkdir(parents=True)
+    (earlier / "keep").touch()
     commands = []
 
     def convert(command, **kwargs):
         commands.append(command)
-        draft.rename(command[command.index("--output-dir") + 1])
+        shutil.copytree(draft, command[command.index("--output-dir") + 1], dirs_exist_ok=True)
         return argparse.Namespace(returncode=0)
 
     monkeypatch.setattr(bench.subprocess, "run", convert)
@@ -346,6 +360,21 @@ def test_training_checkpoint_is_converted_first(draft, prompt_file, serve, tmp_p
     assert result["draft"]["checkpoint"] == str(checkpoint)
     assert "--input-dir" in result["draft"]["conversion"]
 
+    run(checkpoint, prompt_file, tmp_path / "out", *extra, "--force")
+    outputs = [c[c.index("--output-dir") + 1] for c in commands]
+    assert len(set(outputs)) == 2 and all(Path(o).is_dir() for o in outputs)
+    assert (earlier / "keep").exists()
+
+
+def test_training_checkpoint_needs_its_config(prompt_file, tmp_path, capsys):
+    # The files checkpoint.save writes: no config.json.
+    checkpoint = tmp_path / "iter_1"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model" / ".metadata").touch()
+    (checkpoint / "meta.json").write_text("{}")
+    err = fails(capsys, checkpoint, prompt_file, tmp_path / "out")
+    assert '--convert-args "--config' in err
+
 
 # ── Statistics and comparison ────────────────────────────────────────────────
 
@@ -353,6 +382,7 @@ def test_training_checkpoint_is_converted_first(draft, prompt_file, serve, tmp_p
 def record(prompt, steps, accepted, source="s"):
     return {
         "prompt_id": prompt,
+        "sample": 0,
         "prompt_sha256": prompt,
         "source": source,
         "steps": steps,
@@ -408,7 +438,7 @@ def test_pairing_removes_the_spread_between_prompts():
     b = [record(str(i), 100, 20 * i + 10) for i in range(10)]
     shared = {
         "schema_version": 1,
-        "prompts": {},
+        "prompts": {"sha256": "p"},
         "sampling": {},
         "target": {"model": "t", "revision": None},
         "engine": {"name": "vllm", "version": "1", "extra_args": []},
@@ -423,11 +453,12 @@ def test_pairing_removes_the_spread_between_prompts():
 @pytest.mark.parametrize(
     "change, message",
     [
-        (lambda r: r["prompts"].update(sha256="x"), "prompts is"),
+        (lambda r: r["prompts"].update(sha256="x"), "different prompts"),
         (lambda r: r["sampling"].update(max_tokens=1), "sampling is"),
         (lambda r: r["target"].update(model="x"), "different targets"),
         (lambda r: r["requests"][0].update(prompt_sha256="x"), "tokenized differently"),
-        (lambda r: r["requests"].pop(), "tokenized differently"),
+        (lambda r: r["requests"].pop(), "different samples"),
+        (lambda r: r["requests"].append(r["requests"][0]), "duplicate samples"),
     ],
 )
 def test_compare_refuses_unpaired_runs(two_results, change, message):
@@ -435,6 +466,31 @@ def test_compare_refuses_unpaired_runs(two_results, change, message):
     change(b)
     with pytest.raises(bench.BenchmarkError, match=message):
         bench.compare_results(a, b)
+
+
+def test_compare_checks_every_sample(draft, prompt_file, serve, tmp_path):
+    extra = ["--base-url", serve().url, "--temperature", "1", "--samples-per-prompt", "2"]
+    a = run(draft, prompt_file, tmp_path / "a", *extra)
+    b = json.loads(json.dumps(a))
+    first = b["requests"][0]
+    assert first["sample"] == 0
+    first["prompt_sha256"] = "x"
+    with pytest.raises(bench.BenchmarkError, match="tokenized differently"):
+        bench.compare_results(a, b)
+
+
+def test_compare_accepts_the_same_prompts_from_another_path(two_results):
+    a, b = two_results
+    b["prompts"]["name"] = "/elsewhere/prompts.jsonl"
+    assert bench.compare_results(a, b)["overall"]["prompts"] == len(PROMPTS)
+
+
+def test_interval_keeps_the_mix_of_sources():
+    # Sources differ a lot, prompts within the only larger source do not.
+    values = bench.np.array([[10, 0], [10, 0], [10, 30]], float)
+    assert set(bench._bootstrap_sums(values, ["a", "a", "b"])[:, 1]) == {30.0}
+    assert bench._can_resample(["a", "a", "b"])
+    assert not bench._can_resample(["a", "b"])
 
 
 def test_compare_names_other_differences(two_results):
