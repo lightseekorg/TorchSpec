@@ -764,19 +764,29 @@ def test_a_resume_with_other_input_or_settings_is_refused_before_writing(cluster
     ("before", "now"), [("vllm", "vllm"), ("vllm", "sgl"), ("sgl", "vllm"), ("sgl", "sgl")]
 )
 def test_a_resume_notices_samples_above_the_length_limit(cluster, before, now):
-    """vLLM used to save them. The samples have 4 tokens."""
-    options = {"args": {"inference_engine_type": before, "max_seq_length": 4}}
+    """vLLM used to save them. The longest sample has 9 tokens."""
+    options = {"args": {"inference_engine_type": before, "max_seq_length": 9}}
     cluster.capture(**options)
     cluster.train.append(_sample("new", seq_len=3))
     files = cluster.files()
-    options["args"] = {"inference_engine_type": now, "max_seq_length": 3}
+    options["args"] = {"inference_engine_type": now, "max_seq_length": 8}
     if "vllm" in (before, now):
-        with pytest.raises(ValueError, match="longer than max_seq_length"):
+        with pytest.raises(ValueError, match="1 samples .* longer than max_seq_length"):
             cluster.capture(**options)
         assert cluster.files() == files
         options["allow_changed_input"] = True
     assert cluster.capture(**options) == {"train": 7, "eval": 2}
     assert cluster.inferred == ["new"]
+
+
+def test_a_resume_notices_an_overlong_sample_that_left_the_data(cluster):
+    """Training still reads it. A shard gets only the digests of samples in this run's data."""
+    options = {"args": {"inference_engine_type": "vllm", "max_seq_length": 9}}
+    cluster.capture(**options)
+    cluster.train.pop()  # t5, the only sample with 9 tokens.
+    options["args"]["max_seq_length"] = 8
+    with pytest.raises(ValueError, match="1 samples .* for example 't5'"):
+        cluster.capture(**options)
 
 
 def test_nodes_that_share_the_output_path_are_refused(cluster):
