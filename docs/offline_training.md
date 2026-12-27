@@ -37,13 +37,35 @@ python -m torchspec.train_entry \
   --config configs/sglang_qwen3_8b_dflash.yaml \
   inference.inference_engine_type=offline \
   inference.offline.data_path=outputs/qwen3-8b-dflash-offline-1000 \
-  inference.offline.num_engines=1 \
   training.training_num_gpus_per_node=1 \
   output_dir=outputs/qwen3-8b-dflash-offline-dev
 ```
 
 This uses one GPU for training and does not start an inference engine. The
 saved dataset can be reused for as many training runs as needed.
+
+Two replay workers load the saved samples and send them to the trainers through
+Mooncake. Set `inference.offline.num_engines` to change the number.
+
+- **They run on the node that starts training,** so the dataset only has to be there.
+  Trainers can be on any node. The starting node needs the memory described below and, with
+  RDMA, the device in `mooncake.device_name`. If a CPU-only head node lacks these, start
+  training from another node.
+- **They share `mooncake.global_segment_size`.** Each worker after the first adds
+  `inference.inference_batch_size` × `training.max_concurrent_batches` × 2.25 times the
+  largest saved sample to the total, for the samples it has in progress. With many workers or
+  large batches this can exceed the setting itself.
+- **Each worker also allocates its own buffers:** `mooncake.local_buffer_size`, and
+  `mooncake.async_put_pool_size` staging buffers of `mooncake.host_buffer_size`. Check that
+  the node has enough memory for these and the shared part together.
+- **`mooncake.global_segment_size` must hold the samples of one training step,** including
+  gradient accumulation. When Mooncake is full, samples are dropped and training can stall.
+- **The training order does not depend on the number of workers.** Samples reach the
+  trainers in the order they were requested.
+
+If training waits for data, raise `inference.inference_batch_size` first when it is 1. A
+worker then reads the next sample while the last one is being copied into Mooncake. Larger
+batches need more memory, as above.
 
 ## Choose a storage backend
 

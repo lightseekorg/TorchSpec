@@ -1,4 +1,4 @@
-"""The inference manager keeps dispatching when the refill threshold is below the batch size."""
+"""Tests for how the inference manager refills, dispatches and forwards batches."""
 
 import asyncio
 from argparse import Namespace
@@ -75,3 +75,49 @@ def test_every_prompt_is_dispatched_in_order(batch_size, threshold, fetch_batch)
         f"p{i}" for i in range(num_prompts)
     ]
     assert all(len(batch) == batch_size for batch in batches[:-1])
+
+
+@pytest.mark.parametrize(
+    ("engine_type", "expected"),
+    [
+        ("offline", ["p0", "p1", "p2", "p3", "p4", "p5"]),
+        ("vllm", ["p1", "p0", "p3", "p2", "p5", "p4"]),  # live engines do not wait for each other
+    ],
+)
+def test_only_offline_replay_forwards_samples_in_dispatch_order(engine_type, expected):
+    args = Namespace(
+        inference_batch_size=1,
+        inference_buffer_threshold=8,
+        inference_fetch_batch=1,
+        max_sample_pool_size=0,
+        inference_engine_type=engine_type,
+    )
+
+    async def run():
+        manager_class = AsyncInferenceManager.__ray_metadata__.modified_class
+        manager = manager_class(args, _Controller(6), inference_engines=[object(), object()])
+        finished = {f"p{i}": asyncio.Event() for i in range(6)}
+        forwarded = []
+
+        async def dispatch(entries):
+            await finished[entries[0].data_id].wait()
+            return [(entries[0], None)]
+
+        async def forward(results):
+            forwarded.extend(entry.data_id for entry, _ in results)
+
+        manager._dispatch_batch, manager._forward_results = dispatch, forward
+        await manager._refill_buffer()
+        for first, second in (("p0", "p1"), ("p2", "p3"), ("p4", "p5")):
+            await manager._dispatch_ready_batches()
+            finished[second].set()
+            collecting = asyncio.create_task(manager._collect_completed())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            finished[first].set()
+            await collecting
+            if manager._pending_tasks:
+                await manager._collect_completed()
+        return forwarded
+
+    assert asyncio.run(run()) == expected
