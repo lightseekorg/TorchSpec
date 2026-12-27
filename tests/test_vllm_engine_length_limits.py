@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from torchspec.controller.inference_manager import AsyncInferenceManager
+from torchspec.data.utils import resolve_loss_mask
 from torchspec.utils.logging import logger
 from torchspec.utils.types import InferenceInput
 
@@ -144,7 +145,7 @@ def start_engine(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.multimodal", ModuleType("vllm.multimodal"))
     monkeypatch.setitem(sys.modules, "vllm.multimodal.utils", media)
 
-    def start(**extra_args):
+    def start(context_limit=None, **extra_args):
         args = SimpleNamespace(
             target_model_path="mock-model",
             max_seq_length=MAX_SEQ_LENGTH,
@@ -153,6 +154,7 @@ def start_engine(monkeypatch):
         )
         engine = VllmEngine(args, rank=0)
         engine.aux_hidden_state_layer_ids = [2, 4]
+        engine._context_limit = context_limit
         engine._init_engine(tp_size=1, pp_size=1, nnodes=1, mem_fraction=0.5, dist_init_addr=None)
         return engine
 
@@ -218,6 +220,42 @@ def test_a_sample_that_fits_is_unchanged(start_engine, length, tokenized):
     (result,) = start_engine().generate(data_id=["a"], **inputs)
 
     assert result["input_ids_list"] == expected
+
+
+@pytest.mark.parametrize(
+    ("context_limit", "expected"),
+    [
+        pytest.param(MAX_SEQ_LENGTH, MAX_SEQ_LENGTH - 1, id="no-room-for-padding"),
+        pytest.param(MAX_SEQ_LENGTH + 1, MAX_SEQ_LENGTH, id="room-for-one-token"),
+    ],
+)
+@pytest.mark.parametrize("tokenized", [False, True])
+def test_a_full_length_sample_survives_at_the_context_limit(
+    start_engine, context_limit, expected, tokenized
+):
+    """Stock vLLM rejects a prompt that fills ``max_model_len``, which cannot be padded here."""
+    if tokenized:
+        inputs = {"input_ids_ref": [torch.arange(MAX_SEQ_LENGTH)]}
+        tokens = list(range(MAX_SEQ_LENGTH))
+    else:
+        inputs = {"formatted_prompts": ["x" * MAX_SEQ_LENGTH]}
+        tokens = [ord("x")] * MAX_SEQ_LENGTH
+    # The last three tokens count towards the loss.
+    mask = [f"{MAX_SEQ_LENGTH - 3},3"]
+
+    (result,) = start_engine(context_limit=context_limit).generate(
+        data_id=["a"], packed_loss_mask_list=mask, **inputs
+    )
+
+    assert result["input_ids_list"] == tokens[:expected]
+    # The trainer fits the mask to the tokens it receives.
+    loss_mask = resolve_loss_mask(
+        {
+            "packed_loss_mask": result["packed_loss_mask"],
+            "input_ids": torch.tensor(result["input_ids_list"]),
+        }
+    )
+    assert loss_mask.nonzero().flatten().tolist() == list(range(MAX_SEQ_LENGTH - 3, expected))
 
 
 @pytest.mark.parametrize("extra_tokens", [1, 1023, 1024, 5000])

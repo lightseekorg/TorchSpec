@@ -92,6 +92,7 @@ class VllmEngine(InferenceEngine, RayActor):
         self._mooncake_config = None
         self._hidden_size = None
         self._context_limit = None
+        self._prompt_limit = None
         self.local_gpu_id = None
 
         setup_file_logging("inference", self.rank, group=engine_group)
@@ -350,6 +351,8 @@ class VllmEngine(InferenceEngine, RayActor):
         if max_seq_length:
             engine_kwargs["max_model_len"] = self._max_model_len(max_seq_length)
             self._fit_token_budget(engine_kwargs, max_seq_length)
+            # Stock vLLM rejects a prompt that fills max_model_len.
+            self._prompt_limit = min(max_seq_length, engine_kwargs["max_model_len"] - 1)
 
         if dist_init_addr:
             host, port_str = dist_init_addr.rsplit(":", 1)
@@ -401,7 +404,8 @@ class VllmEngine(InferenceEngine, RayActor):
         if isinstance(limit, int) and max_seq_length >= limit:
             logger.warning(
                 f"max_seq_length={max_seq_length} reaches the target's context limit "
-                f"({limit}); stock vLLM will reject prompts of {max_seq_length} tokens or more"
+                f"({limit}); prompts are cut to {max_seq_length - 1} tokens, because stock vLLM "
+                "rejects a prompt that fills the limit"
             )
             return max_seq_length
         rounded = (max_seq_length // 1024 + 1) * 1024
@@ -514,7 +518,7 @@ class VllmEngine(InferenceEngine, RayActor):
 
         ``max_model_len`` is padded, so vLLM alone would accept prompts longer than
         ``max_seq_length``. They are cut at the end, as the dataset does when it
-        tokenizes. vLLM rejects a prompt whose cut would split an image or video.
+        tokenizes, and one token shorter if there is no room for padding. vLLM rejects a prompt whose cut would split an image or video.
 
         Prompts are added one at a time because ``LLM.generate`` drops the whole call
         for one bad prompt, when earlier ones may already have written to Mooncake.
@@ -523,10 +527,10 @@ class VllmEngine(InferenceEngine, RayActor):
         from vllm.exceptions import VLLMValidationError  # noqa: PLC0415
 
         options: dict[str, Any] = {"use_tqdm": False}
-        max_seq_length = getattr(self.args, "max_seq_length", None)
-        if max_seq_length:
+        prompt_limit = getattr(self, "_prompt_limit", None)
+        if prompt_limit:
             options["tokenization_kwargs"] = {
-                "truncate_prompt_tokens": max_seq_length,
+                "truncate_prompt_tokens": prompt_limit,
                 "truncation_side": "right",
             }
 
