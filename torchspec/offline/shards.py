@@ -209,20 +209,23 @@ def read_shard(root: str | os.PathLike[str]) -> dict[str, Any] | None:
 
 
 def inspect_shard(
-    root: str | os.PathLike[str], empty_shards: Iterable[str] = ()
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+    root: str | os.PathLike[str], empty_shards: dict[str, str] | None = None
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
     """Return this node's ``shard.json`` and ``shard_plan.json``, each None if it is missing.
 
-    The last value tells whether samples were added to a shard in ``empty_shards``. Replay
-    workers check the other shards.
+    ``empty_shards`` maps ids to digests. The last value is what is wrong with this node's shard
+    if it is one of them, or None. Replay workers check the other shards.
     """
     shard = read_shard(root)
-    added = (
-        shard is not None
-        and shard["shard_id"] in empty_shards
-        and _samples_changed(OfflineDataset(root), shard)
-    )
-    return shard, _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE), added
+    plan = _read_json(Path(root).expanduser().resolve() / SHARD_PLAN_FILE)
+    problem = None
+    if shard is not None and (empty_shards or {}).get(shard["shard_id"]) == shard["digest"]:
+        try:
+            if _samples_changed(OfflineDataset(root), shard):
+                problem = "samples were added after the capture finished"
+        except Exception as exc:  # Raised, it would look like a node that cannot answer.
+            problem = f"it cannot be read: {exc}"
+    return shard, plan, problem
 
 
 def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None:

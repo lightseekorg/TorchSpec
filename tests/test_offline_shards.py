@@ -561,8 +561,41 @@ def test_samples_added_to_an_empty_shard_are_refused(tmp_path, monkeypatch, stor
     directories = {"x": empty, "y": full}
     assert _locate(monkeypatch, index, directories) == ["y"]
     _dataset(empty, ["x", "y", "z"], storage=storage)
-    with pytest.raises(ValueError, match="added to shard-00 on node ip-x"):
+    with pytest.raises(ValueError, match="shard-00 on node ip-x.* samples were added"):
         _locate(monkeypatch, index, directories)
+
+
+def test_an_empty_shard_that_cannot_be_read_is_refused(tmp_path, monkeypatch):
+    """It could hold new samples, so it must not pass as a node that did not answer."""
+    empty, full = tmp_path / "empty", tmp_path / "full"
+    shards = [
+        write_shard(_dataset(empty, []), "shard-00"),
+        write_shard(_dataset(full, ["a"]), "shard-01"),
+    ]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    directories = {"x": empty, "y": full}
+    (empty / "dataset.json").write_text("{")
+    with pytest.raises(ValueError, match="shard-00 on node ip-x.* cannot be read"):
+        _locate(monkeypatch, index, directories)
+    _write_plan(empty, "shard-00", ["shard-00", "shard-01"], revision="2")
+    with pytest.raises(ValueError, match="another revision on node ip-x"):
+        _locate(monkeypatch, index, directories)
+
+
+def test_a_shard_of_another_capture_is_refused_without_reading_its_samples(tmp_path, monkeypatch):
+    """Shard ids repeat between captures, and the other capture can be large or damaged."""
+    other, full = tmp_path / "other", tmp_path / "full"
+    shards = [
+        write_shard(_dataset(tmp_path / "empty", []), "shard-00"),
+        write_shard(_dataset(full, ["a"]), "shard-01"),
+    ]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    write_shard(_dataset(other, ["x", "y"]), "shard-00")
+    scan = MagicMock(side_effect=AssertionError("scanned the samples"))
+    monkeypatch.setattr("torchspec.offline.shards.OfflineDataset", scan)
+    with pytest.raises(ValueError, match="ip-x holds shard-00 of another capture"):
+        _locate(monkeypatch, index, {"x": other, "y": full})
+    scan.assert_not_called()
 
 
 def test_finding_shards_does_not_scan_the_samples_that_replay_workers_check(tmp_path, monkeypatch):
