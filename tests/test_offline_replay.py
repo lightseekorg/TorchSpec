@@ -993,6 +993,7 @@ def test_opening_a_pt_capture_rejects_a_sample_that_is_not_its_file(tmp_path, pr
         (2, 8, True),  # Whole batches: 8 samples are stored for a step of 2.
         (3, 2, False),
         (4, 3, True),  # 6 samples for a step of 4, which alone would fit.
+        (3, 4, True),  # A later step has 2 left over and needs another batch of 4.
     ],
 )
 def test_warns_when_a_training_step_may_not_fit_in_mooncake(
