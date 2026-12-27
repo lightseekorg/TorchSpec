@@ -108,28 +108,59 @@ def _open_locked_journal(root: Path, *, create: bool) -> int:
     return fd
 
 
-def clear_dataset(root: Path) -> None:
+def _delete_manifest(root: Path) -> None:
+    """Delete the sample list of ``pt`` storage before anything else.
+
+    If ``dataset.json`` went first, an interrupted delete would let the next capture take over
+    the old samples as its own.
+    """
+    (root / "manifest.jsonl").unlink(missing_ok=True)
+    try:
+        _sync_dir(root)
+    except OSError as exc:
+        # Some network mounts cannot sync a directory, and pt storage may be on one.
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+
+
+def lock_dataset(root: Path) -> int:
+    """Take the writer lock of a directory until the returned descriptor is closed.
+
+    Creates the journal if there is none yet, or a capture that is about to do so would not
+    notice the lock. An empty journal means nothing on its own, so it may stay.
+    """
+    return _open_locked_journal(root, create=True)
+
+
+def clear_dataset(root: Path, fd: int | None = None) -> None:
     """Delete the contents of a dataset unless another process is writing segments to it.
+
+    ``fd`` is the result of an earlier :func:`lock_dataset`, and stays open.
 
     The journal is emptied but stays: it carries the writer lock, and with a new file, two
     processes could each hold a lock on the same dataset.
     """
-    try:
-        fd = _open_locked_journal(root, create=False)
-    except FileNotFoundError:
-        shutil.rmtree(root)
-        return
+    own_fd = None
+    if fd is None:
+        try:
+            fd = own_fd = _open_locked_journal(root, create=False)
+        except FileNotFoundError:
+            _delete_manifest(root)
+            shutil.rmtree(root)
+            return
     try:
         # First, so an interrupted delete does not leave a dataset that lists missing samples.
         os.ftruncate(fd, 0)
         os.fsync(fd)
+        _delete_manifest(root)
         for path in root.iterdir():
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             elif path.name != JOURNAL_FILE:
                 path.unlink()
     finally:
-        os.close(fd)
+        if own_fd is not None:
+            os.close(own_fd)
 
 
 class SegmentStore:

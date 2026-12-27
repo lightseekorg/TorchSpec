@@ -1,5 +1,6 @@
 """Tests that a resumed capture continues the one it started as."""
 
+import errno
 import io
 import json
 from argparse import Namespace
@@ -79,6 +80,47 @@ def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
         _open(tmp_path, storage, _args(**{name: value}))
     _open(tmp_path, storage).close()
     _open(tmp_path, storage, _args(**{name: value}), overwrite=True).close()
+
+
+@STORAGES
+@pytest.mark.parametrize("deleted", ["dataset.json", "shard_plan.json"])
+def test_an_interrupted_overwrite_leaves_no_old_samples(tmp_path, storage, deleted):
+    root = tmp_path / "data"
+    dataset = _open(root, storage)
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    (root / "shard_plan.json").touch()
+
+    def interrupted(*_args):
+        # Files are deleted in no fixed order, so either one can be gone at this point.
+        (root / deleted).unlink(missing_ok=True)
+        raise OSError("interrupted")
+
+    with patch("torchspec.offline.segment_store.shutil.rmtree", interrupted):
+        with pytest.raises(OSError, match="interrupted"):
+            _open(root, storage, overwrite=True)
+
+    if deleted != "dataset.json" and (root / "dataset.json").exists():
+        assert OfflineDataset(root).count("train") == 0
+    else:
+        dataset = _open(root, storage, _args(target_model_path="org/other"))
+        assert dataset.count("train") == 0
+        dataset.close()
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOTSUP, errno.EIO])
+def test_an_overwrite_needs_no_directory_sync_on_mounts_without_it(tmp_path, code):
+    dataset = _open(tmp_path, "pt")
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    with patch("torchspec.offline.segment_store._sync_dir", side_effect=OSError(code, "sync")):
+        if code == errno.EIO:
+            with pytest.raises(OSError, match="sync"):
+                _open(tmp_path, "pt", overwrite=True)
+        else:
+            dataset = _open(tmp_path, "pt", overwrite=True)
+            assert dataset.count("train") == 0
+            dataset.close()
 
 
 @STORAGES

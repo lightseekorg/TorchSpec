@@ -219,6 +219,7 @@ def train_async_no_generation(args):
         raise ValueError("train_with_decode=True requires inference_engine_type=sgl")
 
     if getattr(args, "inference_engine_type", None) == "offline":
+        args.offline_data_path = os.path.expanduser(args.offline_data_path)
         offline_dataset = open_training_dataset(
             args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
         )

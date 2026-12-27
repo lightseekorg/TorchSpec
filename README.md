@@ -193,7 +193,7 @@ See [examples/README.md](examples/README.md) for more details about each example
 
 ### Offline Replay Training
 
-Offline replay ([Docs](docs/offline_training.md)) is a training mode that separates target-output generation from draft-model training by reading hidden states from disk. Recommended for testing and development on 1 GPU.
+Offline replay ([Docs](docs/offline_training.md)) is a training mode that separates target-output generation from draft-model training by reading hidden states from disk. The target model and the draft model then do not need GPUs at the same time, so development works on 1 GPU, and one capture can serve many training runs. The capture can also be split across the disks of several nodes. See the [offline training example](examples/offline-training/) for the steps.
 
 
 ### Resume vs. Continual Training

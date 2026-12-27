@@ -326,6 +326,18 @@ def test_two_shards_are_replayed_in_training_order(tmp_path, monkeypatch, batch_
         assert [engine.batches for engine in engines] == [[["b"]], [["d"]], [["a"]], [["c"]]]
 
 
+def test_training_expands_the_home_directory_before_any_file_is_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _dataset(tmp_path / "capture", ["a"])
+    args = _training_args("~/capture")
+    args.draft_model_config_obj = None
+    with patch.object(train_entry, "_get_draft_model_config", side_effect=RuntimeError("opened")):
+        with pytest.raises(RuntimeError, match="opened"):
+            train_entry.train_async_no_generation(args)
+    # The vocabulary mapping is read from this path later.
+    assert args.offline_data_path == str(tmp_path / "capture")
+
+
 def test_the_driver_needs_no_samples_of_its_own(tmp_path, monkeypatch):
     nodes, driver = [tmp_path / "node0", tmp_path / "node1"], tmp_path / "driver"
     shards = [

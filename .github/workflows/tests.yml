@@ -146,7 +146,7 @@ jobs:
         #   the real CUDA driver (libcuda symbols) absent on a GPU-less runner:
         #     test_connector_slot_mapping, test_eagle3_trainer, test_hf_runner,
         #     test_mooncake_force_delete, test_sgl_engine_decode, test_hf_engine,
-        #     test_offline_replay, test_save_config, test_dflash
+        #     test_offline_replay, test_offline_sharded_capture, test_save_config, test_dflash
         #   Genuine GPU ops (.cuda(), CUDA memory stats, inductor):
         #     test_build_eagle3_block_mask, test_flex_attention
         run: |
@@ -165,6 +165,7 @@ jobs:
             --ignore=tests/test_sgl_engine_decode.py \
             --ignore=tests/test_hf_engine.py \
             --ignore=tests/test_offline_replay.py \
+            --ignore=tests/test_offline_sharded_capture.py \
             --ignore=tests/test_save_config.py \
             --ignore=tests/test_dflash.py \
             --ignore=tests/test_build_eagle3_block_mask.py \
@@ -191,7 +192,7 @@ jobs:
           python -m pytest -q -p no:cacheprovider -p tests.mooncake_cpu_stubs \
             tests/test_mooncake_async_publish.py tests/test_mooncake_connector_finished.py \
             tests/test_mooncake_gpudirect_reads.py tests/test_offline_replay.py \
-            tests/test_dflash.py \
+            tests/test_offline_sharded_capture.py tests/test_dflash.py \
             --junit-xml=junit-mooncake.xml \
             --html=report-mooncake.html --self-contained-html
 
