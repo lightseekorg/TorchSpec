@@ -493,6 +493,15 @@ def capture_settings(args) -> dict[str, Any]:
             f"inference.aux_hidden_states_layers has layers that {engine} cannot capture: {outside}"
             + (f". The target model has layers 0 to {depth - 1}" if depth else "")
         )
+    if not depth and engine in _LOWEST_LAYERS.keys() - _LAYER_LIMIT_OFFSETS.keys():
+        logger.warning(
+            "The number of layers of target model %r could not be read from its config, so this "
+            "run cannot check that it has all of inference.aux_hidden_states_layers (%s). %s may "
+            "fail on a layer that is too high, or leave it out",
+            str(args.target_model_path),
+            list(layers),
+            engine,
+        )
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):
         options = OmegaConf.to_container(options, resolve=True)

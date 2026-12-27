@@ -169,7 +169,10 @@ Training stops if the capture holds other layers than the training config expect
 another number of layers than an EAGLE3 draft takes. The number is also checked before a
 capture starts, and so is the list itself: no engine takes repeated layers or layers
 that the target model does not have, except that vLLM and TensorRT-LLM drop too high ones. vLLM
-needs ascending order. Training only warns when the target model path differs, because the same model can have another
+needs ascending order. If the number of target layers cannot be read from the model's config, layers
+that are too high are not refused: an `hf`, `sgl` or `tokenspeed` capture then starts with a warning.
+
+Training only warns when the target model path differs, because the same model can have another
 path on the training machine.
 
 ### Optional checksums
