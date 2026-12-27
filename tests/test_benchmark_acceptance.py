@@ -272,6 +272,14 @@ def test_existing_result_is_kept_without_force(draft, prompt_file, serve, tmp_pa
     assert "--force" in capsys.readouterr().err
     assert bench.main([*args, "--force"]) == 0
 
+    result = tmp_path / "out" / "result.json"
+    before = result.read_bytes()
+    write_config(draft, "DFlashDraftModel")
+    i = args.index("--num-speculative-tokens")
+    assert bench.main([*args[:i], *args[i + 2 :], "--force"]) == 1
+    assert "does not record the block size" in capsys.readouterr().err
+    assert result.read_bytes() == before
+
 
 # ── Drafts ───────────────────────────────────────────────────────────────────
 

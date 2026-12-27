@@ -953,7 +953,6 @@ def run(args: argparse.Namespace) -> dict:
         )
 
     output.mkdir(parents=True, exist_ok=True)
-    result_path.unlink(missing_ok=True)
     conversion = None
     draft = source
     if convert:
