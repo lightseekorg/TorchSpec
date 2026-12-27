@@ -30,8 +30,8 @@ python -m torchspec.offline.generate \
 This runs Qwen3-8B with SGLang on one GPU. The config uses the bundled sample
 dataset and produces 1,000 replay samples. Expect the output to use about 6 GB.
 
-Materialization resumes by default. Add `--overwrite` to replace an existing
-output directory.
+Materialization resumes by default. Add `--overwrite` to
+[replace an existing output directory](#replace-a-capture).
 
 ### 2. Train from the saved data
 
@@ -134,12 +134,32 @@ again without `--overwrite` to capture the rest. If there is still no room for a
 1 GiB, it stops before loading the target model. A single sample larger than that is only
 checked when it is saved.
 
-`--overwrite` deletes nothing if there would be no room for a file of 1 GiB, or of the old
-dataset's largest sample file, even without the old dataset. It cannot tell in advance that the new
-samples are larger than that, or that a filesystem snapshot or a reflinked copy still holds the
-old files' space. It also deletes nothing when the disk has no free space at all.
+`--overwrite` deletes nothing if there would be no room for a file of 1 GiB, for the old dataset's
+largest sample file, or for the first new sample, even without the old dataset. This is checked at
+the start and again right before the delete. It cannot tell in advance that later samples are
+larger, or that a filesystem snapshot or a reflinked copy still holds the old files' space. It
+also deletes nothing when the disk has no free space at all.
 
 `pt` captures do not check the disk.
+
+### Replace a capture
+
+`--overwrite` deletes everything in the output directory, but only once the first new sample is in
+the memory of the process that saves it. Until then the old capture stays complete and locked. The
+old and the new samples never need disk space at the same time.
+
+| The run stops | What is left | What to run next |
+|---|---|---|
+| before the delete, for example because the target model cannot start | The old capture, unchanged | The same command, **with** `--overwrite` |
+| during the delete | Possibly a part of the old capture | The same command, **with** `--overwrite` |
+| after the delete | The new samples saved so far | The same command, **without** `--overwrite` |
+
+The error message says which of the first two it is, and the log says when the old data was deleted.
+**Do not leave out `--overwrite` before that point:** with the same settings, the run would then
+continue the old capture and add the new samples to it. After that point, `--overwrite` would delete
+the new samples in turn.
+
+If another capture adds samples to the old one while the target model loads, nothing is deleted.
 
 ### Checks when resuming
 
@@ -211,8 +231,7 @@ python -m torchspec.offline.generate \
 - **Every node with a shard holds a normal offline dataset** plus `shard.json`. The node that ran
   the command gets `shards.json`, which lists every shard and sample, even if it has no shard.
 - **Every storage node must be able to run Mooncake**, because it runs a saver. Otherwise the
-  capture fails before any inference, but `--overwrite` may already have deleted the old samples
-  by then. Other nodes are only asked whether they hold a shard of an earlier run. One that cannot
+  capture fails before any inference, and `--overwrite` deletes nothing. Other nodes are only asked whether they hold a shard of an earlier run. One that cannot
   answer gives a warning.
 - **`inference.max_sample_pool_size` also covers samples that wait to be saved.** If saving is
   slower than inference, raise it as far as the memory for Mooncake allows, so that more nodes
@@ -254,7 +273,9 @@ storage backend, and the checks described above cover the samples on all nodes.
   has no room on one of them, it stops and names that node. Free space there, or continue with
   other storage nodes.
 - **`--overwrite` also deletes the shards on nodes that no longer store samples.** It gives a
-  warning for a shard that it cannot reach.
+  warning for a shard that it cannot reach. It [deletes nothing](#replace-a-capture) before every
+  node with old data is locked and the first new sample has arrived. All of these nodes must stay
+  in the cluster until then.
 - A single-node capture cannot be continued as a sharded one, or the other way around.
 
 ## Train from a capture split across nodes

@@ -7,6 +7,7 @@ reopens to its last commit.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import os
@@ -161,6 +162,67 @@ def clear_dataset(root: Path, fd: int | None = None) -> None:
     finally:
         if own_fd is not None:
             os.close(own_fd)
+
+
+class OldDataset:
+    """What an overwrite replaces. It stays locked and complete until :meth:`clear`.
+
+    Any storage backend, and any other content of the directory. Call :meth:`check` right before
+    :meth:`clear`: a lot can happen while the engines start, and not every filesystem has locks.
+    ``disk`` is the budget of the new capture, or None if that has no limits.
+    """
+
+    # Every capture that adds samples changes one of these.
+    _FILES = ("dataset.json", "manifest.jsonl", JOURNAL_FILE, "shard_plan.json")
+
+    def __init__(
+        self, root: Path, *, disk: DiskBudget | None = None, segment_bytes: int = 0
+    ) -> None:
+        self.root = root
+        self.disk = disk
+        self.segment_bytes = segment_bytes
+        self.deleting = False
+        self._check_disk()
+        self._had_journal = os.path.lexists(root / JOURNAL_FILE)
+        self._fd: int | None = lock_dataset(root)
+        self._state = self._read_state()
+
+    def _read_state(self) -> dict[str, tuple[int, int, int]]:
+        state = {}
+        for name in self._FILES:
+            with contextlib.suppress(FileNotFoundError):
+                info = os.stat(self.root / name)
+                state[name] = (info.st_ino, info.st_size, info.st_mtime_ns)
+        return state
+
+    def _check_disk(self, new_bytes: int = 0) -> None:
+        if self.disk is not None:
+            self.disk.check_overwrite(self.root, max(new_bytes, self.segment_bytes))
+
+    def check(self, new_bytes: int = 0) -> None:
+        """Raise an error if something else changed the data, or a new sample would not fit."""
+        if self._read_state() != self._state:
+            raise RuntimeError(
+                f"Another process changed {self.root} after this run started. This run has not "
+                "deleted anything there. Check that no other capture is running."
+            )
+        self._check_disk(new_bytes)
+
+    def clear(self) -> None:
+        self.deleting = True
+        clear_dataset(self.root, self._fd)
+
+    def close(self) -> None:
+        """Release the lock. Without :meth:`clear`, the directory is as it was before."""
+        if self._fd is None:
+            return
+        try:
+            # Safe while it is locked: whoever opened this file notices that it is gone.
+            if not self._had_journal and not self.deleting and self._read_state() == self._state:
+                (self.root / JOURNAL_FILE).unlink()
+        finally:
+            os.close(self._fd)
+            self._fd = None
 
 
 class SegmentStore:

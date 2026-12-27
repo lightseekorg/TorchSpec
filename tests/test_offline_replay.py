@@ -470,8 +470,10 @@ def _make_saving_actor(dataset, store, sample):
     return actor
 
 
+@pytest.mark.parametrize("first", [False, True])
 @pytest.mark.parametrize("storage", ["pt", "segment"])
-def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, storage):
+def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, storage, first):
+    """``first`` is the sample that waits in memory while an overwrite deletes the old data."""
     from torchspec.training.data_fetcher import MooncakeDataset
 
     sample, fragments = _vllm_sample()
@@ -480,7 +482,13 @@ def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, s
     )
     actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
 
-    assert actor.save_from_queue("train") == 1
+    if first:
+        stored = sum(tensor.nbytes for part in fragments.values() for tensor in part.values())
+        assert actor.receive_from_queue("train") > stored
+        assert sorted(actor.store.removed) == sorted(fragments) and dataset.count("train") == 0
+        assert actor.save_received()
+    else:
+        assert actor.save_from_queue("train") == 1
     assert sorted(actor.store.removed) == sorted(fragments)
     dataset.close()
 
@@ -639,7 +647,7 @@ def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, stor
     controller.input_digests.remote.return_value = {"train": {}, "eval": {}}
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups")
+    names += ("_compute_vocab_mapping", "AsyncTrainingController", "create_placement_groups")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
@@ -681,7 +689,7 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
     controller.skip_saved.remote.return_value = (1, 0)
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups")
+    names += ("_compute_vocab_mapping", "AsyncTrainingController", "create_placement_groups")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
@@ -751,7 +759,12 @@ def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
     controller.skip_saved.remote.side_effect = lambda saved: (7 - len(saved["train"]), 0)
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups", "launch_mooncake_master")
+    names += (
+        "_compute_vocab_mapping",
+        "AsyncTrainingController",
+        "create_placement_groups",
+        "launch_mooncake_master",
+    )
     names += ("build_mooncake_config", "create_inference_engines", "AsyncInferenceManager")
     names += ("_safe_training_cleanup", "OfflineSavingActor", "_parse_args")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):

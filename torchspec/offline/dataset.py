@@ -17,7 +17,7 @@ import torch
 from omegaconf import OmegaConf
 
 from torchspec.offline.disk_budget import DiskBudget
-from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
+from torchspec.offline.segment_store import OldDataset, SegmentStore, segment_layout
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import (
     default_eagle3_aux_layer_ids,
@@ -61,11 +61,11 @@ class OfflineDataset:
                 "inference.offline.checksum requires inference.offline.storage_backend=segment"
             )
         if overwrite and self.root.exists():
-            if disk is not None and storage == "segment":
-                disk.check_overwrite(self.root, segment_layout(checksum=checksum)["segment_bytes"])
-            clear_dataset(self.root)
+            with contextlib.closing(open_old_dataset(self.root, storage, checksum, disk)) as old:
+                old.clear()
 
         metadata_path = self.root / "dataset.json"
+        self.is_new = False  # Whether this call created the dataset.
         if create and not metadata_path.exists():
             self.root.mkdir(parents=True, exist_ok=True)
             metadata = {
@@ -84,6 +84,7 @@ class OfflineDataset:
                 stream.write(json.dumps(metadata, indent=2) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
+                self.is_new = True
         if not metadata_path.is_file():
             raise FileNotFoundError(f"Offline dataset not found: {metadata_path}")
 
@@ -349,14 +350,7 @@ class OfflineDataset:
                 raise ValueError(f"data_id {data_id!r} already exists in another split")
             return False
 
-        saved = {
-            name: value.detach().cpu().contiguous()
-            for name, value in tensors.items()
-            if name in _TENSOR_NAMES and isinstance(value, torch.Tensor)
-        }
-        if not {"input_ids", "hidden_states"}.issubset(saved):
-            raise ValueError(f"Offline sample {data_id!r} has missing tensors")
-
+        saved = tensors_to_save(data_id, tensors)
         if self._segments is not None:
             row = self._segments.append(
                 split,
@@ -433,6 +427,45 @@ class OfflineDataset:
     def close(self) -> None:
         if self._segments is not None:
             self._segments.close()
+
+
+def create_new_dataset(root: str | os.PathLike[str], options: dict[str, Any]) -> OfflineDataset:
+    """Create a dataset where none was a moment ago, for example right after an overwrite.
+
+    With ``create=True`` alone, this run would add its samples to a dataset that another capture
+    with the same settings has created in that moment.
+    """
+    dataset = OfflineDataset(root, create=True, **options)
+    if not dataset.is_new:
+        dataset.close()
+        raise RuntimeError(
+            f"Another capture has just started in {dataset.root}. This run has not saved anything "
+            "there. Check that no other capture is running."
+        )
+    return dataset
+
+
+def open_old_dataset(
+    root: str | os.PathLike[str], storage: str, checksum: bool, disk: DiskBudget | None
+) -> OldDataset:
+    """Lock what is in ``root`` for a new capture with these settings, which will replace it."""
+    root = Path(root).expanduser().resolve()
+    if storage != "segment":
+        return OldDataset(root)  # Only segment storage has limits.
+    segment_bytes = segment_layout(checksum=checksum)["segment_bytes"]
+    return OldDataset(root, disk=disk, segment_bytes=segment_bytes)
+
+
+def tensors_to_save(data_id: str, tensors: dict[str, Any]) -> dict[str, torch.Tensor]:
+    """The tensors of one sample as they are stored; refuse a sample without the required ones."""
+    saved = {
+        name: value.detach().cpu().contiguous()
+        for name, value in tensors.items()
+        if name in _TENSOR_NAMES and isinstance(value, torch.Tensor)
+    }
+    if not {"input_ids", "hidden_states"}.issubset(saved):
+        raise ValueError(f"Offline sample {data_id!r} has missing tensors")
+    return saved
 
 
 def configure_offline_args(dataset: OfflineDataset, args) -> None:

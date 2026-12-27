@@ -161,8 +161,10 @@ need no GPU for this, but they do need memory for Mooncake and, with RDMA, the d
 Run the same command again. With the settings above, only the missing samples go through the target
 model.
 
-Use a new `--output` for another dataset or target model, or add `--overwrite` to delete the old
-capture first. Another model is refused, and so are samples whose content changed under the same id.
+Use a new `--output` for another dataset or target model, or add `--overwrite` to replace the old
+capture. The old one is only deleted once the first new sample has arrived. If the run stops
+earlier, run it again with `--overwrite`, and
+[otherwise without it](../../docs/offline_training.md#replace-a-capture). Another model is refused, and so are samples whose content changed under the same id.
 **Other data with new ids is added to the capture,** and training then uses the old and new samples
 together.
 
