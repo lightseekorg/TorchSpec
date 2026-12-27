@@ -760,6 +760,23 @@ def test_a_resume_with_other_input_or_settings_is_refused_before_writing(cluster
     assert cluster.capture(allow_changed_input=True) == {"train": 7, "eval": 2}
 
 
+@pytest.mark.parametrize("engine", ["vllm", "sgl"])
+def test_a_resume_notices_samples_above_the_length_limit(cluster, engine):
+    """vLLM used to save them. The samples have 4 tokens."""
+    options = {"args": {"inference_engine_type": engine, "max_seq_length": 4}}
+    cluster.capture(**options)
+    cluster.train.append(_sample("new", seq_len=3))
+    files = cluster.files()
+    options["args"]["max_seq_length"] = 3
+    if engine == "vllm":
+        with pytest.raises(ValueError, match="longer than max_seq_length"):
+            cluster.capture(**options)
+        assert cluster.files() == files
+        options["allow_changed_input"] = True
+    assert cluster.capture(**options) == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["new"]
+
+
 def test_nodes_that_share_the_output_path_are_refused(cluster):
     cluster.disks = {"n3": "shared", "n1": "shared"}
     with pytest.raises(ValueError, match="Several nodes see the same files"):
@@ -1332,9 +1349,9 @@ def test_each_shard_checks_only_the_input_of_its_own_samples(cluster):
     cluster.train.append(_sample("t6"))
     check, sent = sharded_capture._check_shard_inputs, []
 
-    def record(output_dir, digests, allow_changed):
+    def record(output_dir, digests, *options):
         sent.append({data_id for ids in digests.values() for data_id in ids})
-        return check(output_dir, digests, allow_changed)
+        return check(output_dir, digests, *options)
 
     with patch.object(sharded_capture, "_check_shard_inputs", record):
         assert cluster.capture() == {"train": 7, "eval": 2}

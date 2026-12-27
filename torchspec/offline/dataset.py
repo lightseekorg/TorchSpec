@@ -241,11 +241,16 @@ class OfflineDataset:
             )
 
     def check_inputs(
-        self, digests: dict[str, dict[str, str | None]], *, allow_changed: bool = False
+        self,
+        digests: dict[str, dict[str, str | None]],
+        *,
+        allow_changed: bool = False,
+        max_seq_length: int | None = None,
     ) -> int:
         """Refuse to resume when a saved sample was made from a different model input.
 
         ``digests`` maps each split to the :func:`input_digest` of every sample in this run.
+        A saved sample longer than ``max_seq_length`` counts as different too.
         ``allow_changed`` warns instead, and keeps the saved samples. Returns how many changed.
         """
         changed, unchecked, absent = [], 0, 0
@@ -254,6 +259,8 @@ class OfflineDataset:
                 current = digests[split].get(row["data_id"])
                 if row["data_id"] not in digests[split]:
                     absent += 1
+                elif max_seq_length and row["seq_len"] > max_seq_length:
+                    changed.append(row["data_id"])
                 elif current is None or "input_digest" not in row:
                     unchecked += 1
                 elif row["input_digest"] != current:
@@ -266,7 +273,8 @@ class OfflineDataset:
             if not allow_changed:
                 raise ValueError(
                     f"{message} The data, tokenizer, chat template or a dataset setting changed, "
-                    "or the template prints the current date. Restore it, capture to a new path, "
+                    "the template prints the current date, or an older version saved samples longer "
+                    "than max_seq_length. Restore it, capture to a new path, "
                     "or replace the dataset with --overwrite. If the difference does not matter, "
                     "keep the saved samples with --allow-changed-input."
                 )

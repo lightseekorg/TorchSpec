@@ -324,7 +324,13 @@ def materialize(
             old = dataset if overwrite else None
         if old is None:
             # Before anything is written, so a refused resume leaves the dataset as it was.
-            changed = dataset.check_inputs(input_digests, allow_changed=allow_changed_input)
+            # vLLM used to save samples longer than max_seq_length. Other engines are not checked.
+            vllm = getattr(args, "inference_engine_type", None) == "vllm"
+            changed = dataset.check_inputs(
+                input_digests,
+                allow_changed=allow_changed_input,
+                max_seq_length=getattr(args, "max_seq_length", None) if vllm else None,
+            )
             if changed and _has_reduced_vocab(draft_config):
                 raise ValueError(
                     "--allow-changed-input does not work with a reduced draft vocabulary. It would "
