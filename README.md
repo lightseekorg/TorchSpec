@@ -48,6 +48,7 @@ Draft models trained with TorchSpec, available from other organizations:
 - [Examples](#examples)
 - [Training Modes](#training-modes)
 - [Checkpoint Conversion](#checkpoint-conversion)
+- [Acceptance Benchmark](#acceptance-benchmark)
 - [Metrics Reporting](#metrics-reporting)
 - [Troubleshooting](#troubleshooting)
 
@@ -273,6 +274,16 @@ python tools/convert_to_hf.py \
 ```
 
 Pass `--cache-dir ./cache` to reuse the tokenized dataset cache from training.
+
+## Acceptance Benchmark
+
+`tools/benchmark_acceptance.py` converts a draft checkpoint, serves it with vLLM and reports its acceptance length on a fixed prompt set. It can also compare two checkpoints with a paired confidence interval. See [docs/acceptance_benchmark.md](docs/acceptance_benchmark.md).
+
+```bash
+python tools/benchmark_acceptance.py run \
+    --checkpoint ./outputs/my_experiment/iter_0010000/ \
+    --target Qwen/Qwen3-8B --output-dir ./results/iter_0010000
+```
 
 ## Metrics Reporting
 
