@@ -988,7 +988,16 @@ def test_an_overwrite_with_another_list_deletes_the_old_shards(cluster, storage)
 
 
 @pytest.mark.parametrize("damaged", ["shard_plan.json", "shard.json"])
-@pytest.mark.parametrize("content", ['{"shard', '{"version": 1}', "[]"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"shard',
+        '{"version": 1}',
+        "[]",
+        '{"version": 1, "digest": "", "capture_id": "", "revision": "", "shard_id": ["a"], "shards": []}',
+        '{"capture_id": "", "revision": "", "shard_id": null, "shards": [[["a"], "b"]]}',
+    ],
+)
 @pytest.mark.parametrize("node", ["n1", "n2", "s0"])
 def test_a_damaged_shard_is_refused_until_an_overwrite_replaces_it(cluster, damaged, content, node):
     """``n1`` is an old storage node, ``n2`` the driver and ``s0`` a current storage node."""
@@ -1008,16 +1017,47 @@ def test_a_damaged_shard_is_refused_until_an_overwrite_replaces_it(cluster, dama
     assert _locate(cluster, "n2") == ["s0", "s1"]
 
 
+def test_a_plan_with_a_wrong_entry_is_refused_until_an_overwrite(cluster):
+    cluster.capture()
+    path = cluster.capture_dir("n2") / "shard_plan.json"
+    plan = json.loads(path.read_text())
+    plan["shards"].append([["a"], "10.0.0.9"])
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="10.0.0.2 holds .* shard_plan.json is damaged"):
+        cluster.capture()
+    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
+
+
+def test_a_shard_file_from_another_node_does_not_stand_in_for_that_node(cluster):
+    cluster.capture()
+    away = cluster.capture_dir("n3") / "shard.json"
+    (cluster.capture_dir("n1") / "shard.json").write_text(away.read_text())
+    del cluster.nodes["n3"]
+    cluster.engines.remove("n3")
+    files = cluster.files()
+    with pytest.raises(ValueError, match="10.0.0.1 holds .* name different shards"):
+        cluster.capture()
+    assert cluster.files() == files
+    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
+
+
 def _overwrite_warnings(cluster):
     with patch.object(sharded_capture.logger, "warning") as warning:
         cluster.capture(overwrite=True)
     return [call.args[0] % call.args[1:] for call in warning.call_args_list]
 
 
-def test_an_overwrite_names_absent_shards_even_if_its_own_is_damaged(cluster):
+@pytest.mark.parametrize("damaged", ["shard.json", "shard_plan.json"])
+def test_an_overwrite_names_absent_shards_even_if_its_own_is_damaged(cluster, damaged):
     cluster.capture()
     cluster.nodes, cluster.driver, cluster.engines = {"n3": "10.0.0.3"}, "n3", ["n3"]
-    (cluster.capture_dir("n3") / "shard.json").write_text('{"shard')
+    path = cluster.capture_dir("n3") / damaged
+    if damaged == "shard.json":
+        path.write_text('{"shard')
+    else:  # The list of shards is still good.
+        plan = json.loads(path.read_text())
+        del plan["revision"]
+        path.write_text(json.dumps(plan))
     (warning,) = _overwrite_warnings(cluster)
     assert re.search(r"shard-00-\w+ on node 10\.0\.0\.2, shard-01-\w+ on node 10\.0\.0\.1", warning)
     assert "shard-02" not in warning

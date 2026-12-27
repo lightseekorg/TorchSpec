@@ -47,19 +47,6 @@ def _root(output_dir: str) -> Path:
 # The functions below run on the node that holds the shard.
 
 
-def _read_checked(path: Path, is_valid: Callable[[Any], bool]) -> tuple[Any, str | None]:
-    """Return the content of a JSON file, or None and what is wrong with it. It may be missing."""
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None, None
-    except ValueError as exc:
-        return None, f"{path.name} is damaged: {exc}"
-    if not is_valid(value):
-        return None, f"{path.name} is damaged or of another version"
-    return value, None
-
-
 def _is_shard(value: Any) -> bool:
     return (
         isinstance(value, dict)
@@ -69,27 +56,69 @@ def _is_shard(value: Any) -> bool:
     )
 
 
+def _is_shard_entry(value: Any) -> bool:
+    """Whether this is a pair of a shard id and the address of its node, as plans list them."""
+    return (
+        isinstance(value, list) and len(value) == 2 and all(isinstance(text, str) for text in value)
+    )
+
+
 def _is_plan(value: Any) -> bool:
     return (
         isinstance(value, dict)
-        and value.keys() >= {"capture_id", "revision", "shard_id", "shards"}
-        and isinstance(value["shards"], list)
-        and all(isinstance(entry, list) and len(entry) == 2 for entry in value["shards"])
+        and isinstance(value.get("capture_id"), str)
+        and isinstance(value.get("revision"), str)
+        and isinstance(value.get("shard_id", 0), str | None)  # A driver may have no shard.
+        and isinstance(value.get("shards"), list)
+        and all(_is_shard_entry(entry) for entry in value["shards"])
     )
+
+
+def _read_shard_files(root: Path) -> dict[str, Any]:
+    """Read what the two files say about the shard on this node.
+
+    A resume needs both to be right, so ``damage`` says anything that is wrong with them. An
+    overwrite only wants to know which shards exist, so ``shard_id`` and ``listed`` are filled as
+    far as possible, also from damaged files. ``identified`` is False if ``shard_id`` is unknown.
+    """
+    files, damage = {}, []
+    for name, is_valid in ((SHARD_FILE, _is_shard), (SHARD_PLAN_FILE, _is_plan)):
+        try:
+            files[name] = json.loads((root / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError as exc:
+            files[name] = None
+            damage.append(f"{name} is damaged: {exc}")
+            continue
+        if not is_valid(files[name]):
+            damage.append(f"{name} is damaged or of another version")
+    shard, plan = (
+        value if isinstance(value, dict) else {}
+        for value in (files.get(SHARD_FILE), files.get(SHARD_PLAN_FILE))
+    )
+    if len(files) == 2 and not damage and shard["shard_id"] != plan["shard_id"]:
+        damage.append(f"{SHARD_FILE} and {SHARD_PLAN_FILE} name different shards")
+    # The plan first: it is written before the shard and stays with it.
+    ids = [value["shard_id"] for value in (plan, shard) if "shard_id" in value]
+    ids = [shard_id for shard_id in ids if isinstance(shard_id, str | None)]
+    listed = plan.get("shards")
+    return {
+        "plan": plan if _is_plan(plan) else None,
+        "damage": "; ".join(damage),
+        "holds_shard": bool(files),
+        "identified": bool(ids),
+        "shard_id": next(filter(None, ids), None),
+        "listed": [e for e in listed if _is_shard_entry(e)] if isinstance(listed, list) else [],
+    }
 
 
 def _inspect(output_dir: str) -> dict[str, Any]:
     root = _root(output_dir)
     journal = root / "journal.log"
-    # Separately, because the plan can name other shards even if the other file is damaged.
-    shard, shard_damage = _read_checked(root / SHARD_FILE, _is_shard)
-    plan, plan_damage = _read_checked(root / SHARD_PLAN_FILE, _is_plan)
     return {
+        **_read_shard_files(root),
         "address": get_current_node_ip(),
-        "plan": plan,
-        "shard_id": shard["shard_id"] if shard else None,
-        "damage": "; ".join(filter(None, (shard_damage, plan_damage))),
-        "holds_shard": bool(shard or plan or shard_damage or plan_damage),
         "has_dataset": (root / "dataset.json").exists(),
         # An overwrite leaves an empty journal behind.
         "has_samples": (root / "manifest.jsonl").exists()
@@ -268,18 +297,13 @@ class ShardedCapture:
         # Also nodes whose plan is damaged, or was already deleted by an interrupted overwrite.
         self.holders = [node for node, state in found.items() if state["holds_shard"]]
         # A stopped update can leave some nodes with an older plan, so use all of them.
-        planned = {
-            shard: address for plan in self.plans.values() for shard, address in plan["shards"]
-        }
-        present = {plan["shard_id"] for plan in self.plans.values()}
-        present |= {state["shard_id"] for state in found.values()}
+        planned = {shard: home for state in found.values() for shard, home in state["listed"]}
+        present = {state["shard_id"] for state in found.values()}
         gone = {shard: home for shard, home in sorted(planned.items()) if shard not in present}
         if overwrite:
-            # If neither file of a node is readable, only its address can tell which shard it had.
+            # If neither file of a node names its shard, only the address can tell which one it is.
             cleared = {
-                self.addresses[node]
-                for node in self.holders
-                if node not in self.plans and found[node]["shard_id"] is None
+                self.addresses[node] for node in self.holders if not found[node]["identified"]
             }
             gone = {shard: home for shard, home in gone.items() if home not in cleared}
             if gone:
