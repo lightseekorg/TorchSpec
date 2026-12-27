@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -35,13 +36,9 @@ def load_vocab_mapping(root: str | os.PathLike[str]) -> tuple[torch.Tensor, torc
             f"Offline replay requires the vocabulary mapping produced during materialization: {path}"
         )
     mapping = torch.load(path, map_location="cpu", weights_only=True)
-    named = mapping.get("capture_id")  # None in a mapping from before captures had a name in it.
-    is_sharded = (path.parent / SHARD_INDEX_FILE).exists()
-    capture_id = _read_capture_id(path.parent, is_sharded)
-    # Without a plan, nothing names a sharded capture. A single dataset without an id is from
-    # before its mapping could name a capture, so a mapping that does is not its own.
-    is_unknown = is_sharded and capture_id is None
-    if named is not None and named != capture_id and not is_unknown:
+    named = mapping.get("capture_id")
+    # None in a mapping from before it named its capture, so there is nothing to compare.
+    if named is not None and not _belongs(path.parent, named):
         raise ValueError(
             f"{path} belongs to another capture than the samples there. Restore the file of this "
             "capture. If you do not have it, run this capture again with the same settings and "
@@ -50,10 +47,23 @@ def load_vocab_mapping(root: str | os.PathLike[str]) -> tuple[torch.Tensor, torc
     return mapping["d2t"], mapping["t2d"]
 
 
-def _read_capture_id(root: Path, is_sharded: bool) -> str | None:
-    name, key = (SHARD_PLAN_FILE, "capture_id") if is_sharded else ("dataset.json", "id")
+def _belongs(root: Path, capture_id: str) -> bool:
+    index = _read_json(root / SHARD_INDEX_FILE)
+    if index is None:
+        # A dataset without an id is from before mappings named their capture.
+        dataset = _read_json(root / "dataset.json") or {}
+        return dataset.get("id") == capture_id
+    plan = _read_json(root / SHARD_PLAN_FILE)
+    if plan is None:
+        return True  # Nothing else names a sharded capture.
+    # An index that was copied here can be newer than the plan.
+    return plan.get("revision") == index.get("revision") and plan.get("capture_id") == capture_id
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    """Return None also for a damaged file, which other checks report."""
     try:
-        content = json.loads((root / name).read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):  # Other checks report a damaged file.
+        content = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
         return None
-    return content.get(key) if isinstance(content, dict) else None
+    return content if isinstance(content, dict) else None

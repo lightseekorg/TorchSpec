@@ -23,8 +23,9 @@ def _single(root, storage="pt", capture=None):
 
 def _sharded(root, capture_id="a"):
     root.mkdir(parents=True)
-    (root / "shards.json").write_text("{}")
-    (root / "shard_plan.json").write_text(json.dumps({"capture_id": capture_id}))
+    (root / "shards.json").write_text(json.dumps({"revision": "1"}))
+    plan = {"capture_id": capture_id, "revision": "1"}
+    (root / "shard_plan.json").write_text(json.dumps(plan))
     # The driver's node can hold a shard, whose dataset has an id of its own.
     _single(root, "segment", CAPTURE)
     return capture_id
@@ -73,6 +74,15 @@ def test_a_sharded_capture_without_a_plan_loads_any_mapping(tmp_path):
     (tmp_path / "capture" / "shard_plan.json").unlink()
     save_vocab_mapping(tmp_path / "capture", D2T, T2D, "a")
     assert torch.equal(load_vocab_mapping(tmp_path / "capture")[0], D2T)
+
+
+def test_an_index_that_is_newer_than_the_plan_does_not_match_an_old_mapping(tmp_path):
+    """Both old files are of one capture. Only the revision shows that the index is not."""
+    capture_id = _sharded(tmp_path / "capture")
+    save_vocab_mapping(tmp_path / "capture", D2T, T2D, capture_id)
+    (tmp_path / "capture" / "shards.json").write_text(json.dumps({"revision": "2"}))
+    with pytest.raises(ValueError, match="another capture"):
+        load_vocab_mapping(tmp_path / "capture")
 
 
 def test_a_missing_mapping_is_refused(tmp_path):
