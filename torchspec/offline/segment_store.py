@@ -115,18 +115,36 @@ def _delete_manifest(root: Path) -> None:
     the old samples as its own.
     """
     (root / "manifest.jsonl").unlink(missing_ok=True)
-    _sync_dir(root)
+    try:
+        _sync_dir(root)
+    except OSError as exc:
+        # Some network mounts cannot sync a directory, and pt storage may be on one.
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
 
 
-def clear_dataset(root: Path) -> None:
+def lock_dataset(root: Path) -> int | None:
+    """Take the writer lock of a dataset until the returned descriptor is closed.
+
+    Returns None if there is no lock to take, as for ``pt`` storage or a new directory.
+    """
+    try:
+        return _open_locked_journal(root, create=False)
+    except FileNotFoundError:
+        return None
+
+
+def clear_dataset(root: Path, fd: int | None = None) -> None:
     """Delete the contents of a dataset unless another process is writing segments to it.
+
+    ``fd`` is the result of an earlier :func:`lock_dataset`, and stays open.
 
     The journal is emptied but stays: it carries the writer lock, and with a new file, two
     processes could each hold a lock on the same dataset.
     """
-    try:
-        fd = _open_locked_journal(root, create=False)
-    except FileNotFoundError:
+    own_fd = lock_dataset(root) if fd is None else None
+    fd = own_fd if fd is None else fd
+    if fd is None:
         _delete_manifest(root)
         shutil.rmtree(root)
         return
@@ -141,7 +159,8 @@ def clear_dataset(root: Path) -> None:
             elif path.name != JOURNAL_FILE:
                 path.unlink()
     finally:
-        os.close(fd)
+        if own_fd is not None:
+            os.close(own_fd)
 
 
 class SegmentStore:

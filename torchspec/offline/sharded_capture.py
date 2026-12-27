@@ -23,7 +23,12 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
-from torchspec.offline.segment_store import SEGMENTS_DIR, clear_dataset, segment_layout
+from torchspec.offline.segment_store import (
+    SEGMENTS_DIR,
+    clear_dataset,
+    lock_dataset,
+    segment_layout,
+)
 from torchspec.offline.shards import (
     SHARD_FILE,
     SHARD_INDEX_FILE,
@@ -35,6 +40,7 @@ from torchspec.offline.shards import (
     write_shard_index,
 )
 from torchspec.ray.ray_actor import try_on_nodes
+from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import get_current_node_ip
 from torchspec.utils.types import ENGINE_NODES
@@ -99,8 +105,10 @@ def _read_shard_files(root: Path) -> dict[str, Any]:
     )
     if len(files) == 2 and not damage and shard["shard_id"] != plan["shard_id"]:
         damage.append(f"{SHARD_FILE} and {SHARD_PLAN_FILE} name different shards")
-    # The plan first: it is written before the shard and stays with it.
-    ids = [value["shard_id"] for value in (plan, shard) if "shard_id" in value]
+    # The plan first: it is written before the shard and stays with it. A damaged file only counts
+    # if neither is intact.
+    intact = [value for value, ok in ((plan, _is_plan(plan)), (shard, _is_shard(shard))) if ok]
+    ids = [value["shard_id"] for value in intact or (plan, shard) if "shard_id" in value]
     ids = [shard_id for shard_id in ids if isinstance(shard_id, str | None)]
     listed = plan.get("shards")
     return {
@@ -161,10 +169,6 @@ def _remove_probe(output_dir: str, token: str, shard_id: str) -> None:
     (_root(output_dir) / f".{token}.{shard_id}").unlink(missing_ok=True)
 
 
-def _clear(output_dir: str) -> None:
-    clear_dataset(_root(output_dir))
-
-
 def _disk_problem(output_dir: str, options: dict[str, Any], overwrite: bool) -> str | None:
     """Say why this node has no room for new samples, or return None."""
     if options["storage"] != "segment":
@@ -204,9 +208,39 @@ def _write_plan(output_dir: str, plan: dict[str, Any]) -> None:
     os.replace(temporary, root / SHARD_PLAN_FILE)
 
 
+def _plan_revision(output_dir: str) -> str | None:
+    plan = _read_shard_files(_root(output_dir))["plan"]
+    return plan and plan["revision"]
+
+
 def _publish_shard(output_dir: str, shard_id: str) -> dict[str, Any]:
     # Opened again, so only what is really on the disk is published.
     return write_shard(OfflineDataset(output_dir), shard_id)
+
+
+@ray.remote
+class _ShardLock:
+    """Holds the writer lock of one shard, so that nothing is deleted before all are locked."""
+
+    def __init__(self, output_dir: str) -> None:
+        self.root = _root(output_dir)
+        self.fd: int | None = None
+
+    def acquire(self) -> str | None:
+        """Take the lock, or say why that is not possible."""
+        try:
+            self.fd = lock_dataset(self.root)
+        except RuntimeError as exc:
+            return str(exc)
+        return None
+
+    def clear(self) -> None:
+        clear_dataset(self.root, self.fd)
+
+    def release(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
 
 def _on_node(node_id: str) -> dict[str, Any]:
@@ -455,7 +489,7 @@ class ShardedCapture:
         if self.overwrite:
             # On all nodes first, also those that get no shard this time. What follows is then
             # the same as for a new capture.
-            _run_on_nodes(_clear, dict.fromkeys([*members, *dropped], (self.output_dir,)))
+            self._clear([*members, *dropped])
         elif dropped:
             _run_on_nodes(_withdraw, dict.fromkeys(dropped, (self.output_dir,)))
         # A node's plan comes before its dataset, and only names other new shards once all of them
@@ -474,6 +508,39 @@ class ShardedCapture:
             {shard: self.addresses[node] for node, shard in self.shard_ids.items()},
             self.addresses[self.driver],
         )
+
+    def _clear(self, nodes: list[str]) -> None:
+        """Delete the old data on ``nodes``, unless another capture writes to one of them.
+
+        Nothing is deleted before all nodes are locked. Otherwise an overwrite that one node
+        refuses would already have deleted the shards on the others. All stay locked until the
+        last one is cleared.
+        """
+        locks = {
+            node: _ShardLock.options(**_on_node(node)).remote(self.output_dir) for node in nodes
+        }
+        try:
+            problems = ray.get([lock.acquire.remote() for lock in locks.values()])
+            for node, problem in zip(locks, problems, strict=True):
+                if problem:
+                    raise RuntimeError(f"Node {self.addresses[node]}: {problem}")
+            ray.get([lock.clear.remote() for lock in locks.values()])
+        finally:
+            # Not ray.get: a node lost by now must not hide the first error. Its lock is gone too.
+            released = [lock.release.remote() for lock in locks.values()]
+            ray.wait(released, num_returns=len(released))
+
+    def check_unchanged(self) -> None:
+        """Raise an error if another capture has written its plan since :meth:`begin`."""
+        nodes = self._in_order({self.driver, *self.shard_ids})
+        revisions = _run_on_nodes(_plan_revision, dict.fromkeys(nodes, (self.output_dir,)))
+        for node, revision in revisions.items():
+            if revision != self.revision:
+                raise RuntimeError(
+                    f"Another capture changed {self.output_dir} on node {self.addresses[node]} "
+                    "after this one started. Check that no other one is running, then run this "
+                    "one again."
+                )
 
     def _check_local_paths(self, nodes: list[str]) -> None:
         token = f"probe-{uuid.uuid4().hex}"
@@ -508,6 +575,7 @@ class ShardedCapture:
 
     def publish(self, digests: dict[str, dict]) -> dict[str, int]:
         """Check that every sample is saved once, then write the index on the driver's node."""
+        self.check_unchanged()  # Again, because pt storage has no lock against other captures.
         calls = {node: (self.output_dir, shard) for node, shard in self.shard_ids.items()}
         shards = sorted(
             _run_on_nodes(_publish_shard, calls).values(), key=lambda shard: shard["shard_id"]
@@ -534,8 +602,9 @@ class ShardSavers:
         self.pending: list = []
         # Kept here and sent with each sample, because the whole dataset can be large.
         self.digests = digests
+        runtime_env = {"env_vars": get_torchspec_env_vars()}
         self.savers = {
-            node: OfflineSavingActor.options(**_on_node(node)).remote(
+            node: OfflineSavingActor.options(**_on_node(node), runtime_env=runtime_env).remote(
                 capture.output_dir,
                 mooncake_config,
                 capture.metadata[node],
@@ -564,6 +633,7 @@ class ShardSavers:
                     f"The shard on node {self.capture.addresses[node]} changed while the engines "
                     "started. If no other capture is writing to it, run this one again."
                 )
+        self.capture.check_unchanged()
 
     def _choose(self, data_id: str, engine_nodes: list[str]) -> str:
         # Samples can share an id. The saver of the first one drops the others.

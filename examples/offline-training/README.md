@@ -22,6 +22,9 @@ Qwen3-8B. Longer samples, more layers and larger models need more.
 - For several nodes, start a [Ray cluster](../../docs/ray.md) first. TorchSpec and Mooncake must
   work on every node that you use. A node without a GPU needs a Mooncake build that loads without
   CUDA, such as `mooncake-transfer-engine-non-cuda`.
+- Every node that saves samples needs free memory for `mooncake.local_buffer_size`, 4 GB in the
+  config below, and with RDMA the device in `mooncake.device_name`. Both settings are the same on
+  all nodes.
 
 The commands use [`configs/sglang_qwen3_8b_dflash.yaml`](../../configs/sglang_qwen3_8b_dflash.yaml).
 

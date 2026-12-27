@@ -49,6 +49,9 @@ def _local_class(actor):
     return metadata.modified_class if metadata else actor
 
 
+_ShardLock = _local_class(sharded_capture._ShardLock)  # Before the tests replace it.
+
+
 class _Remote:
     """Runs the methods of a local object as Ray would run an actor's on ``node``."""
 
@@ -132,7 +135,12 @@ class _Cluster:
         results = self._run_on_nodes(function, dict.fromkeys(usable, args))
         return results, {node: "no Mooncake" for node in nodes if node in self.unusable}
 
-    def _saver(self, node, /, *args, **kwargs):
+    def _lock(self, node, *args):
+        with self.on(node):
+            return _Remote(self, node, _ShardLock(*args))
+
+    def _saver(self, node, /, *args, env=None, **kwargs):
+        self.saver_env = env
         if node == self.broken_saver:
             # As in Ray, a failed constructor only shows up at the first call.
             error = MagicMock(side_effect=RuntimeError("no Mooncake here"))
@@ -235,8 +243,12 @@ class _Cluster:
         ]
         ray.get_runtime_context.return_value.get_node_id.return_value = self.driver
         saver_class = MagicMock()
-        saver_class.options.side_effect = lambda node: SimpleNamespace(
-            remote=lambda *a, **options: self._saver(node, *a, **options)
+        saver_class.options.side_effect = lambda node, runtime_env: SimpleNamespace(
+            remote=lambda *a, **options: self._saver(node, *a, env=runtime_env, **options)
+        )
+        lock_class = MagicMock()
+        lock_class.options.side_effect = lambda node: SimpleNamespace(
+            remote=lambda *a: self._lock(node, *a)
         )
         saver_class.remote.side_effect = lambda *a: self._saver(self.driver, *a)
         draft = Namespace(vocab_size=10, draft_vocab_size=self.draft_vocab_size)
@@ -268,6 +280,7 @@ class _Cluster:
                 sharded_capture,
                 ray=ray,
                 OfflineSavingActor=saver_class,
+                _ShardLock=lock_class,
                 _on_node=lambda node: {"node": node},
                 _run_on_nodes=self._run_on_nodes,
                 try_on_nodes=self._try_on_nodes,
@@ -406,6 +419,116 @@ def test_a_shard_that_changes_while_the_engines_start_stops_the_capture(cluster,
     assert cluster.inferred == []
 
 
+def _add_data(cluster):
+    cluster.train = [*cluster.train, _sample("t6")]
+
+
+@pytest.mark.parametrize("overwrite", [True, False])
+@pytest.mark.parametrize("busy", ["n1", "n2", "n3"])
+def test_a_run_beside_another_capture_changes_nothing(cluster, busy, overwrite):
+    cluster.capture(storage="segment")
+    _add_data(cluster)
+    files = cluster.files()
+    writer = OfflineDataset(cluster.capture_dir(busy))
+    writer.open_writer()
+    try:
+        where = f"Node {cluster.nodes[busy]}: " if overwrite else ""
+        with pytest.raises(RuntimeError, match=f"^{where}Another process is writing"):
+            cluster.capture(storage="segment", overwrite=overwrite)
+        assert cluster.files() == files
+    finally:
+        writer.close()
+    assert cluster.capture(storage="segment", overwrite=overwrite) == {"train": 7, "eval": 2}
+
+
+def test_an_overwrite_keeps_every_node_locked_until_the_last_is_cleared(cluster):
+    cluster.capture(storage="segment")
+    files = cluster.files()
+    clear, locked = sharded_capture.clear_dataset, []
+
+    def lost(root, fd):
+        # A cleared shard cannot be opened, so only look at the journal that carries the lock.
+        for node in cluster.nodes:
+            with pytest.raises(RuntimeError, match="Another process is writing"):
+                sharded_capture.lock_dataset(cluster.capture_dir(node).resolve())
+        locked.append(root)
+        if len(locked) == 3:
+            raise OSError("node lost")
+        clear(root, fd)
+
+    with patch.object(sharded_capture, "clear_dataset", lost):
+        with pytest.raises(OSError, match="node lost"):
+            cluster.capture(storage="segment", overwrite=True)
+    assert len(locked) == 3 and cluster.files() != files
+    with pytest.raises(ValueError):
+        cluster.capture(storage="segment")  # Only part of the old capture is left.
+    # The locks are free again, and another overwrite finishes the job.
+    assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
+
+
+def test_a_node_lost_before_all_are_locked_deletes_nothing(cluster):
+    cluster.capture(storage="segment")
+    files = cluster.files()
+    lock, calls = sharded_capture.lock_dataset, []
+
+    def lost(root):
+        calls.append(root)
+        if len(calls) == 2:
+            raise OSError("node lost")
+        return lock(root)
+
+    with patch.object(sharded_capture, "lock_dataset", lost):
+        with pytest.raises(OSError, match="node lost"):
+            cluster.capture(storage="segment", overwrite=True)
+    assert cluster.files() == files
+    assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
+
+
+@STORAGES
+def test_a_run_that_another_one_took_over_stops_before_inference(cluster, storage):
+    def other_run_stops_while_its_engines_start():
+        cluster.during_engine_start = MagicMock(side_effect=RuntimeError("stopped"))
+        with pytest.raises(RuntimeError, match="stopped"):
+            cluster.capture(storage=storage)
+
+    cluster.during_engine_start = other_run_stops_while_its_engines_start
+    with pytest.raises(RuntimeError, match="Another capture changed .* on node 10.0.0.2 after"):
+        cluster.capture(storage=storage)
+    assert cluster.inferred == []
+    cluster.during_engine_start = lambda: None
+    assert cluster.capture(storage=storage) == {"train": 6, "eval": 2}
+
+
+def test_a_run_that_another_one_took_over_is_not_published(cluster):
+    flush = sharded_capture.ShardSavers.flush
+
+    def flush_beside_another_run(savers):
+        flush(savers)
+        path = cluster.capture_dir("n1") / "shard_plan.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | {"revision": "other"}))
+
+    with patch.object(sharded_capture.ShardSavers, "flush", flush_beside_another_run):
+        with pytest.raises(RuntimeError, match="Another capture changed .* on node 10.0.0.1 after"):
+            cluster.capture()
+    assert not (cluster.capture_dir("n2") / "shards.json").exists()
+
+
+def test_a_resume_continues_on_the_node_that_has_stored_the_least(cluster):
+    args = {"offline_storage_node_ips": ["10.0.0.1", "10.0.0.3"]}
+    cluster.train, cluster.eval = [_sample("t0", 100)], []
+    cluster.capture(args=args)
+    (first,) = [node for node in ("n1", "n3") if cluster.ids(node)]
+    cluster.train += [_sample(f"t{i}", 10) for i in range(1, 5)]
+    cluster.capture(args=args)
+    assert cluster.ids(first) == {"t0"}
+
+
+def test_savers_get_the_environment_of_the_command(cluster, monkeypatch):
+    monkeypatch.setenv("MC_LOG_LEVEL", "INFO")
+    cluster.capture()
+    assert cluster.saver_env["env_vars"]["MC_LOG_LEVEL"] == "INFO"
+
+
 def test_a_saver_that_cannot_start_stops_the_capture_before_inference(cluster):
     cluster.broken_saver = "n3"
     with pytest.raises(RuntimeError, match="no Mooncake here"):
@@ -493,7 +616,7 @@ def test_a_busy_saver_does_not_hold_up_the_others():
 
     ray = MagicMock(get=lambda value: value, wait=wait)
     actor = MagicMock()
-    actor.options.side_effect = lambda node: SimpleNamespace(
+    actor.options.side_effect = lambda node, runtime_env: SimpleNamespace(
         remote=lambda *_, **_options: start_saver(node)
     )
     capture = SimpleNamespace(
@@ -504,6 +627,7 @@ def test_a_busy_saver_does_not_hold_up_the_others():
         options={"disk": None},
         tokens={"a": 0, "b": 0},
         output_dir="/data",
+        check_unchanged=lambda: None,
     )
     queue = Queue()
     for index, node in enumerate("aaabbb"):
@@ -1061,6 +1185,24 @@ def test_an_overwrite_names_absent_shards_even_if_its_own_is_damaged(cluster, da
     (warning,) = _overwrite_warnings(cluster)
     assert re.search(r"shard-00-\w+ on node 10\.0\.0\.2, shard-01-\w+ on node 10\.0\.0\.1", warning)
     assert "shard-02" not in warning
+
+
+def test_an_overwrite_clears_a_node_with_two_damaged_files(cluster):
+    cluster.capture()
+    for name in ("shard.json", "shard_plan.json"):
+        (cluster.capture_dir("n1") / name).write_text('{"shard_id": ["a"]}')
+    assert _overwrite_warnings(cluster) == []
+    assert cluster.holders() == {"n1", "n2", "n3"}
+
+
+def test_an_overwrite_trusts_an_intact_shard_file_over_a_damaged_plan(cluster):
+    cluster.capture()
+    away = json.loads((cluster.capture_dir("n3") / "shard_plan.json").read_text())
+    del away["revision"]
+    cluster.nodes, cluster.driver, cluster.engines = {"n1": "10.0.0.1"}, "n1", ["n1"]
+    (cluster.capture_dir("n1") / "shard_plan.json").write_text(json.dumps(away))
+    (warning,) = _overwrite_warnings(cluster)
+    assert "on node 10.0.0.3" in warning and "10.0.0.1" not in warning
 
 
 def test_an_overwrite_names_an_absent_shard_whose_address_was_reused(cluster):

@@ -1,5 +1,6 @@
 """Tests that a resumed capture continues the one it started as."""
 
+import errno
 import io
 import json
 from argparse import Namespace
@@ -105,6 +106,21 @@ def test_an_interrupted_overwrite_leaves_no_old_samples(tmp_path, storage, delet
         dataset = _open(root, storage, _args(target_model_path="org/other"))
         assert dataset.count("train") == 0
         dataset.close()
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOTSUP, errno.EIO])
+def test_an_overwrite_needs_no_directory_sync_on_mounts_without_it(tmp_path, code):
+    dataset = _open(tmp_path, "pt")
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    with patch("torchspec.offline.segment_store._sync_dir", side_effect=OSError(code, "sync")):
+        if code == errno.EIO:
+            with pytest.raises(OSError, match="sync"):
+                _open(tmp_path, "pt", overwrite=True)
+        else:
+            dataset = _open(tmp_path, "pt", overwrite=True)
+            assert dataset.count("train") == 0
+            dataset.close()
 
 
 @STORAGES
