@@ -8,7 +8,7 @@ which lists every shard and every sample, and may hold no samples itself::
     shards.json  {"version": 1, "revision": "...", "last_hidden_states_prenorm": bool,
                   "capture": {...},
                   "shards": [{"shard_id": "shard-00", "train": n, "eval": n, "digest": "...",
-                              "max_sample_size": n}],
+                              "max_sample_size": n, "checksum": "crc32" or "none"}],
                   "rows": [{"split": "train", "data_id": "...", "seq_len": n,
                             "shard_id": "shard-00"}]}
 
@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,6 +101,7 @@ def write_shard(dataset: OfflineDataset, shard_id: str) -> dict[str, Any]:
         "shard_id": shard_id,
         "digest": digest,
         "max_sample_size": dataset.max_sample_size(),
+        "checksum": dataset.metadata.get("segment", {}).get("checksum", "none"),
         "metadata": {name: dataset.metadata.get(name) for name in _SETTINGS},
         "rows": rows,
     }
@@ -143,6 +144,7 @@ def write_shard_index(
                 **{split: sum(r["split"] == split for r in shard["rows"]) for split in _SPLITS},
                 "digest": shard["digest"],
                 "max_sample_size": shard["max_sample_size"],
+                "checksum": shard["checksum"],
             }
             for shard in shards
         ],
@@ -166,10 +168,21 @@ def open_training_dataset(
     root: str | os.PathLike[str], *, checksum: bool = False
 ) -> OfflineDataset | ShardIndex:
     """Open what training replays: the index of a sharded capture, or a single dataset."""
-    index = load_shard_index(root)
+    index, shard = load_shard_index(root), read_shard(root)
     if index is not None:
+        if shard is None and (index.root / "dataset.json").exists():
+            raise ValueError(
+                f"{root} has the {SHARD_INDEX_FILE} of a sharded capture, and also the samples of "
+                f"another capture. Remove {SHARD_INDEX_FILE} to train on those samples, or move "
+                "them to another directory to train on the sharded capture."
+            )
+        unchecked = [s["shard_id"] for s in index.shards_with_samples() if s["checksum"] == "none"]
+        if checksum and unchecked:
+            raise ValueError(
+                f"{', '.join(unchecked)} of {root} was captured without checksums. Unset "
+                "inference.offline.checksum, or capture again with it set."
+            )
         return index
-    shard = read_shard(root)
     if shard is not None:
         raise ValueError(
             f"{root} holds only {shard['shard_id']} of a sharded capture, and has no "
@@ -252,14 +265,14 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     """Replace ``path`` in one step, so a reader never sees half a file."""
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    # Not mkstemp, whose files only this user can read.
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with temporary.open("x", encoding="utf-8") as stream:
             json.dump(payload, stream)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        temporary.unlink(missing_ok=True)

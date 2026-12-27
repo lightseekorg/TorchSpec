@@ -216,6 +216,9 @@ Training stops before the first step, and names the shard, if:
 - the node that starts training has a `shard.json` but no `shards.json`. Its directory is then
   only one piece of the capture.
 - the capture is not finished. Run it again to complete it.
+- the node that starts training has a `shards.json` but no `shard.json`, and the samples of
+  another capture. Move one of the two to another directory.
+- `inference.offline.checksum=true` is set, and a shard was captured without checksums.
 - another node added samples to the capture, so this node's `shards.json` is out of date. Start
   training on the node where the capture last ran. If the node with the new samples is offline,
   only the `shard_plan.json` of the other nodes shows this. If you copy a capture, copy these

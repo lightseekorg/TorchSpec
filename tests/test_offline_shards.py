@@ -5,11 +5,12 @@ import json
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
 
+from torchspec import train_entry
 from torchspec.config.preflight import resolve_and_validate_config, validate_offline_dataset_config
 from torchspec.controller import inference_manager
 from torchspec.controller.training_controller import AsyncTrainingController
@@ -35,10 +36,15 @@ CAPTURE = {
 }
 
 
-def _dataset(root, data_ids, *, storage="pt", capture=CAPTURE, seq_len=3):
+def _dataset(root, data_ids, *, storage="pt", capture=CAPTURE, seq_len=3, checksum=False):
     """Write one node's samples; ids that start with "eval" go to the eval split."""
     dataset = OfflineDataset(
-        root, create=True, last_hidden_states_prenorm=True, storage=storage, capture=capture
+        root,
+        create=True,
+        last_hidden_states_prenorm=True,
+        storage=storage,
+        capture=capture,
+        checksum=checksum,
     )
     for data_id in data_ids:
         dataset.append(
@@ -110,6 +116,7 @@ def test_files_match_the_documented_layout(tmp_path):
         "eval",
         "digest",
         "max_sample_size",
+        "checksum",
     }
     assert index["rows"][0] == {
         "split": "train",
@@ -332,6 +339,11 @@ def test_the_driver_needs_no_samples_of_its_own(tmp_path, monkeypatch):
     validate_offline_dataset_config(args)
     # Over all shards, to size the replay memory: 5000 int64 ids and 4 float32 states each.
     assert 5000 * 24 <= args.offline_max_sample_size < 5000 * 24 * 1.1
+    # The entry point gets past the capture as well.
+    args.draft_model_config_obj = None
+    with patch.object(train_entry, "_get_draft_model_config", side_effect=RuntimeError("opened")):
+        with pytest.raises(RuntimeError, match="opened"):
+            train_entry.train_async_no_generation(args)
     assert [(s["data_id"], s["metadata"]["offline_shard"]) for s in _load(driver)] == [
         ("a", "shard-01"),
         ("b", "shard-00"),
@@ -524,3 +536,37 @@ def test_an_index_from_before_an_empty_shard_was_filled_is_refused(tmp_path, mon
     _write_plan(full, "shard-00", ["shard-00", "b"], revision="2")
     with pytest.raises(ValueError, match="out of date.* another revision on node ip-x"):
         _locate(monkeypatch, index, {"x": full})
+
+
+def test_an_ordinary_capture_beside_an_index_is_refused(tmp_path):
+    """The index would win, and training would leave out the newer capture."""
+    driver = tmp_path / "driver"
+    shards = [write_shard(_dataset(tmp_path / "node0", ["a", "b"]), "shard-00")]
+    write_shard_index(driver, shards, ["a", "b"], revision="1")
+    _dataset(driver, ["x", "y", "z"])
+    with pytest.raises(ValueError, match="another capture"):
+        open_training_dataset(driver)
+
+
+def test_checksums_that_a_shard_lacks_are_refused_before_launch(tmp_path):
+    shards = [
+        write_shard(_dataset(tmp_path / "0", ["a"], storage="segment", checksum=True), "shard-00"),
+        write_shard(_dataset(tmp_path / "1", ["b"], storage="segment"), "shard-01"),
+        write_shard(_dataset(tmp_path / "2", []), "shard-02"),  # Empty, so it does not matter.
+    ]
+    driver = tmp_path / "driver"
+    write_shard_index(driver, [shards[0], shards[2]], ["a"], revision="1")
+    validate_offline_dataset_config(_training_args(driver, offline_checksum=True))
+    write_shard_index(driver, shards, ["a", "b"], revision="1")
+    validate_offline_dataset_config(_training_args(driver))
+    with pytest.raises(ValueError, match="shard-01 .*without checksums"):
+        validate_offline_dataset_config(_training_args(driver, offline_checksum=True))
+
+
+def test_shard_files_can_be_read_by_the_users_who_can_read_the_dataset(tmp_path):
+    node = _sharded(tmp_path)[0]
+    modes = {
+        name: (node / name).stat().st_mode for name in ("dataset.json", "shard.json", "shards.json")
+    }
+    assert len(set(modes.values())) == 1, modes
+    assert not [path.name for path in node.iterdir() if path.name.startswith(".")]

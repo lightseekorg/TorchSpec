@@ -134,10 +134,10 @@ def _replay_segment_size(
 def _warn_if_step_may_not_fit(args, mooncake_config) -> None:
     """Warn when one training step of the largest samples exceeds the configured memory."""
     # A step may free no sample until all its accumulation batches are queued. Samples reach
-    # training in whole inference batches, so some are left over for the next step. This is the
-    # most that any step can hold.
-    step, batch = args.global_batch_size, args.inference_batch_size
-    needed = (step + batch - math.gcd(step, batch)) * args.offline_max_sample_size
+    # training in whole inference batches, and one can arrive when a single sample is missing.
+    # Batches that are fetched ahead for later steps are not counted.
+    needed = args.global_batch_size + args.inference_batch_size - 1
+    needed *= args.offline_max_sample_size
     if needed > mooncake_config.global_segment_size:
         logger.warning(
             "A training step of the largest saved samples can need %.1f GiB in Mooncake, but "

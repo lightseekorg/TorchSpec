@@ -854,11 +854,13 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     assert config.global_segment_size == 8 * 1024**3
 
 
-def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path):
+def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path, monkeypatch):
     args, writer = _write_dataset(tmp_path)
     _args_obj, other = _write_dataset(tmp_path / "other", eval_id="eval-2", train_id="train-2")
     shards = [write_shard(writer, "shard-00"), write_shard(other, "shard-01")]
     index = write_shard_index(tmp_path, shards, ["train-2", "train-1"], revision="1")
+    monkeypatch.setenv("HOME", str(tmp_path.parent))
+    args.offline_data_path = f"~/{tmp_path.name}"
     args.offline_num_engines = 2
     args.inference_batch_size = 1
     args.max_concurrent_batches = 1
@@ -870,13 +872,15 @@ def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path):
 
     with (
         patch("torchspec.inference.factory.ray.remote", return_value=actor_class),
-        patch("torchspec.inference.factory._locate_shards", return_value=node_ids),
+        patch("torchspec.inference.factory._locate_shards", return_value=node_ids) as locate,
         patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
     ):
         config = MooncakeConfig(global_segment_size="8GB")
         engines, refs = _prepare_offline_replay_engines(args, config)
 
     assert len(engines) == len(refs) == 4
+    # Other nodes have another working directory, and may have another home directory.
+    assert locate.call_args.args[0] == args.offline_data_path == str(tmp_path)
     used_nodes = [
         call.kwargs["scheduling_strategy"].node_id for call in actor_class.options.call_args_list
     ]
@@ -989,11 +993,10 @@ def test_opening_a_pt_capture_rejects_a_sample_that_is_not_its_file(tmp_path, pr
     [
         (1, 1, False),
         (8, 1, True),
-        (2, 4, False),
-        (2, 8, True),  # Whole batches: 8 samples are stored for a step of 2.
+        (2, 3, False),
         (3, 2, False),
-        (4, 3, True),  # 6 samples for a step of 4, which alone would fit.
-        (3, 4, True),  # A later step has 2 left over and needs another batch of 4.
+        (2, 8, True),  # Whole batches: 8 samples are stored for a step of 2.
+        (2, 4, True),  # With 1 left over, which a partial batch at an epoch's end can cause.
     ],
 )
 def test_warns_when_a_training_step_may_not_fit_in_mooncake(
