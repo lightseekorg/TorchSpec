@@ -29,6 +29,7 @@ from torchspec.offline.shards import (
     open_training_dataset,
     read_shard,
 )
+from torchspec.offline.vocab_mapping import load_vocab_mapping
 from torchspec.utils.types import ENGINE_NODES, InferenceInput, InferenceOutput
 
 STORAGES = pytest.mark.parametrize("storage", ["pt", "segment"])
@@ -1874,3 +1875,26 @@ def test_an_overwrite_saves_samples_that_share_the_first_id_once(cluster):
     cluster.train, cluster.eval = [_sample("same", fill=i) for i in range(4)], []
     assert _overwrite(cluster, "pt", True) == ({"train": 1, "eval": 0}, "")
     assert _all_ids(cluster) == Counter(["same"])
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_training_only_accepts_the_vocab_mapping_of_the_capture(cluster, storage, sharded):
+    """The one of the capture before an overwrite is refused, and a rerun writes the file again."""
+    cluster.draft_vocab_size = 5
+    options = {"storage": storage, "sharded": sharded}
+    controller = _local_class(training_controller.AsyncTrainingController)
+    path = cluster.capture_dir(cluster.driver) / "vocab_mapping.pt"
+    with patch.object(
+        controller, "compute_vocab_mapping", return_value=(torch.zeros(5), torch.zeros(10))
+    ):
+        cluster.capture(**options)
+        load_vocab_mapping(path.parent)
+        old = path.read_bytes()
+        cluster.capture(overwrite=True, **options)
+        load_vocab_mapping(path.parent)
+        path.write_bytes(old)
+        with pytest.raises(ValueError, match="another capture"):
+            load_vocab_mapping(path.parent)
+        cluster.capture(**options)
+        load_vocab_mapping(path.parent)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +34,7 @@ from torchspec.offline.sharded_capture import (
     ShardSavers,
 )
 from torchspec.offline.shards import SHARD_FILE, SHARD_INDEX_FILE, SHARD_PLAN_FILE
+from torchspec.offline.vocab_mapping import save_vocab_mapping
 from torchspec.ray.placement_group import (
     _ensure_ray_initialized,
     _normalize_node_constraints,
@@ -74,24 +74,24 @@ def _has_reduced_vocab(draft_config) -> bool:
     return getattr(draft_config, "draft_vocab_size", None) not in (None, draft_config.vocab_size)
 
 
-def _compute_vocab_mapping(controller, draft_config) -> dict[str, torch.Tensor] | None:
+def _compute_vocab_mapping(controller, draft_config) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not _has_reduced_vocab(draft_config):
         return None
-    d2t, t2d = ray.get(
+    return ray.get(
         controller.compute_vocab_mapping.remote(
             draft_config.vocab_size, draft_config.draft_vocab_size
         )
     )
-    return {"d2t": d2t.cpu(), "t2d": t2d.cpu()}
 
 
-def _save_vocab_mapping(output_dir: str, mapping: dict[str, torch.Tensor] | None) -> None:
+def _save_vocab_mapping(
+    dataset: OfflineDataset | ShardedCapture, mapping: tuple[torch.Tensor, torch.Tensor] | None
+) -> None:
     if mapping is None:
         return
-    path = Path(output_dir).expanduser() / "vocab_mapping.pt"
-    temporary = path.with_suffix(".pt.tmp")
-    torch.save(mapping, temporary)
-    os.replace(temporary, path)
+    is_sharded = isinstance(dataset, ShardedCapture)
+    capture_id = dataset.capture_id if is_sharded else dataset.metadata.get("id")
+    save_vocab_mapping(dataset.root, *mapping, capture_id)
 
 
 def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullError:
@@ -337,7 +337,7 @@ def materialize(
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         vocab_mapping = _compute_vocab_mapping(controller, draft_config)
         if old is None:
-            _save_vocab_mapping(output_dir, vocab_mapping)
+            _save_vocab_mapping(dataset, vocab_mapping)
         # A shard can only drop samples it holds itself, so a sharded resume always skips them.
         if old is None and (sharded or dataset.storage == "segment"):
             saved = {split: dataset.ids(split) for split in ("train", "eval")}
@@ -436,7 +436,7 @@ def materialize(
                             "arrived. If this capture stops, run it again without --overwrite.",
                             output_dir,
                         )
-                        _save_vocab_mapping(output_dir, vocab_mapping)
+                        _save_vocab_mapping(dataset, vocab_mapping)
                         if sharded:
                             savers.save_first()
                         else:

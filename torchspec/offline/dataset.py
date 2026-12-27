@@ -75,11 +75,11 @@ class OfflineDataset:
             }
             if capture is not None:
                 metadata["capture"] = capture
+            if capture is not None or storage == "segment":
+                # Tells a dataset from a replacement with the same settings.
+                metadata["id"] = uuid.uuid4().hex
             if storage == "segment":
-                # The id tells a dataset from a replacement with the same settings.
-                metadata.update(
-                    id=uuid.uuid4().hex, storage=storage, segment=segment_layout(checksum=checksum)
-                )
+                metadata.update(storage=storage, segment=segment_layout(checksum=checksum))
             # Another capture may have created the file since the check; its settings win.
             with contextlib.suppress(FileExistsError), metadata_path.open("x") as stream:
                 stream.write(json.dumps(metadata, indent=2) + "\n")

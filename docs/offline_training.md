@@ -316,6 +316,10 @@ Training stops before the first step, and names the shard, if:
   another capture. Move one of the two to another directory. If the draft has a reduced
   vocabulary, the other capture also replaced `vocab_mapping.pt`, so restore the sharded
   capture's own file before you train on that one.
+- the draft has a reduced vocabulary, and `vocab_mapping.pt` belongs to another capture. This also
+  applies to a capture that is not split. To write the file again, run the capture again with the
+  same settings and without `--overwrite`. It is not checked if the file or the capture is from a
+  TorchSpec version that did not record this.
 - `inference.offline.checksum=true` is set, and a shard was captured without checksums.
 - another node added samples to the capture, so this node's `shards.json` is out of date. Start
   training on the node where the capture last ran. If the node with the new samples is offline,
