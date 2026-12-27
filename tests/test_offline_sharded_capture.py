@@ -931,11 +931,11 @@ def test_nodes_that_return_during_the_wait_for_gpus_have_their_input_checked(clu
     cluster.nodes["n0"], cluster.driver = "10.0.0.0", "n0"
     write_plan, calls = sharded_capture._write_plan, []
 
-    def crash(output_dir, plan):
+    def crash(output_dir, plan, is_locked):
         if calls:
             raise OSError("crash")
         calls.append(plan)
-        write_plan(output_dir, plan)
+        write_plan(output_dir, plan, is_locked)
 
     with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
         cluster.capture()
@@ -954,11 +954,11 @@ def test_a_new_driver_shard_is_named_in_every_plan_after_a_crash(cluster):
     cluster.train.append(_sample("t6"))
     write_plan, calls = sharded_capture._write_plan, []
 
-    def crash(output_dir, plan):
+    def crash(output_dir, plan, is_locked):
         if len(calls) == 1:
             raise OSError("crash")
         calls.append(plan)
-        write_plan(output_dir, plan)
+        write_plan(output_dir, plan, is_locked)
 
     with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
         cluster.capture()
@@ -1305,10 +1305,10 @@ def test_a_shard_that_was_away_after_a_crash_keeps_its_own_id(cluster):
 def test_parts_of_a_new_capture_cannot_be_completed_separately(cluster):
     write_plan = sharded_capture._write_plan
 
-    def crash(output_dir, plan):
+    def crash(output_dir, plan, is_locked):
         if len(plan["shards"]) == 3:  # Every shard has its first plan by now.
             raise OSError("crash")
-        write_plan(output_dir, plan)
+        write_plan(output_dir, plan, is_locked)
 
     with patch.object(sharded_capture, "_write_plan", crash), pytest.raises(OSError):
         cluster.capture()
@@ -1772,9 +1772,10 @@ def test_an_overwrite_goes_on_if_its_lock_stops_another_capture(cluster, sharded
     assert len(refused) == (3 if sharded else 1)
 
 
-def test_a_new_node_that_another_capture_has_locked_leaves_the_others_alone(cluster):
-    cluster.engines = ["n2", "n3"]
-    cluster.capture(storage="segment")
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_a_new_node_that_another_capture_has_locked_leaves_the_others_alone(cluster, storage):
+    cluster.driver, cluster.engines = "n2", ["n2", "n3"]
+    cluster.capture(storage=storage)
     files = {node: _files_of(cluster, node) for node in ("n2", "n3")}
     cluster.engines = ["n1", "n2", "n3"]
     cluster.train.append(_sample("new"))
@@ -1782,12 +1783,33 @@ def test_a_new_node_that_another_capture_has_locked_leaves_the_others_alone(clus
     fd = segment_store.lock_dataset(cluster.capture_dir("n1"))
     try:
         with pytest.raises(RuntimeError, match="Another process is writing"):
-            cluster.capture(storage="segment")
+            cluster.capture(storage=storage)
     finally:
         os.close(fd)
     assert {node: _files_of(cluster, node) for node in ("n2", "n3")} == files
-    assert not (cluster.capture_dir("n1") / "dataset.json").exists()
-    assert cluster.capture(storage="segment") == {"train": 7, "eval": 2}
+    # A plan there would stop the other capture, or make its dataset look like a shard.
+    assert [path.name for path in _files_of(cluster, "n1")] == ["journal.log"]
+    assert cluster.capture(storage=storage) == {"train": 7, "eval": 2}
+
+
+def test_a_failed_capture_does_not_remove_the_dataset_of_another_one(tmp_path):
+    """Without a journal there is no lock, so an overwrite can replace the file during the sync."""
+    options = {"storage": "pt", "checksum": False, "capture": {}}
+    options["last_hidden_states_prenorm"] = False
+    path, sync, other = tmp_path / "dataset.json", MagicMock(), []
+
+    def replaced_and_full(fd):
+        path.unlink()
+        sync.side_effect = None
+        other.append(create_new_dataset(tmp_path, options))
+        raise OSError("disk full")
+
+    sync.side_effect = replaced_and_full
+    full = SimpleNamespace(**{**vars(os), "fsync": sync})
+    with patch.object(offline_dataset, "os", full):
+        with pytest.raises(OSError, match="disk full"):
+            create_new_dataset(tmp_path, options)
+    assert [OfflineDataset(tmp_path).metadata] == other
 
 
 def _files_of(cluster, node):
@@ -1802,8 +1824,8 @@ def test_a_full_disk_right_after_the_delete_leaves_a_directory_that_can_resume(
 ):
     _old_capture(cluster, storage, sharded)
     # In this module, the first sync after the delete is the one of the new dataset.json.
-    full = MagicMock(wraps=os, fsync=MagicMock(side_effect=OSError("disk full")))
-    with patch("torchspec.offline.dataset.os", full):
+    full = SimpleNamespace(**{**vars(os), "fsync": MagicMock(side_effect=OSError("disk full"))})
+    with patch.object(offline_dataset, "os", full):
         error, logged = _overwrite(cluster, storage, sharded)
     assert "disk full" in str(error) and "again without --overwrite" in logged
     assert not [path for path in cluster.files() if path.name == "dataset.json"]

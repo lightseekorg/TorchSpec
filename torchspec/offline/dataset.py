@@ -19,10 +19,10 @@ from omegaconf import OmegaConf
 from torchspec.offline.disk_budget import DiskBudget
 from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.segment_store import (
-    JOURNAL_FILE,
     OldDataset,
     SegmentStore,
-    lock_dataset,
+    is_current_file,
+    not_locked_by_others,
     segment_layout,
 )
 from torchspec.utils.logging import logger
@@ -488,25 +488,23 @@ def _write_metadata(root: Path, metadata: dict[str, Any], *, is_locked: bool = F
     path = root / "dataset.json"
     if path.exists():
         return False
-    if not is_locked and (root / JOURNAL_FILE).exists():
-        # An overwrite may hold the lock. Refuse before leaving a file that would stop it as well.
-        fd = lock_dataset(root)
+    with not_locked_by_others(root, is_locked=is_locked):
         try:
-            return _write_metadata(root, metadata, is_locked=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            return False
+        try:
+            with open(fd, "w", closefd=False) as stream:
+                stream.write(json.dumps(metadata, indent=2) + "\n")
+            os.fsync(fd)
+        except BaseException:
+            # For example on a full disk. No later run could read half a file. But without a
+            # journal there was no lock, so an overwrite may have put its own file there.
+            if is_current_file(fd, path):
+                path.unlink()
+            raise
         finally:
             os.close(fd)
-    try:
-        stream = path.open("x")
-    except FileExistsError:
-        return False
-    try:
-        with stream:
-            stream.write(json.dumps(metadata, indent=2) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-    except BaseException:
-        path.unlink()  # For example on a full disk. No later run could read half a file.
-        raise
     return True
 
 

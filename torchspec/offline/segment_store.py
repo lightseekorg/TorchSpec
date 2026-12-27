@@ -13,6 +13,7 @@ import fcntl
 import os
 import shutil
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -81,7 +82,8 @@ def _lock_journal(fd: int, root: Path) -> None:
         )
 
 
-def _is_current_file(fd: int, path: Path) -> bool:
+def is_current_file(fd: int, path: Path) -> bool:
+    """Whether ``path`` is still the open file ``fd``, and not deleted or replaced."""
     try:
         return os.path.samestat(os.fstat(fd), os.stat(path))
     except FileNotFoundError:
@@ -101,7 +103,7 @@ def _open_locked_journal(root: Path, *, create: bool) -> int:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             raise RuntimeError(f"{path} has another hard link or is not a regular file")
         _lock_journal(fd, root)
-        if not _is_current_file(fd, path):
+        if not is_current_file(fd, path):
             raise RuntimeError(f"{root} changed after it was opened; reopen it")
     except BaseException:
         os.close(fd)
@@ -131,6 +133,21 @@ def lock_dataset(root: Path) -> int:
     notice the lock. An empty journal means nothing on its own, so it may stay.
     """
     return _open_locked_journal(root, create=True)
+
+
+@contextlib.contextmanager
+def not_locked_by_others(root: Path, *, is_locked: bool = False) -> Iterator[None]:
+    """Refuse a directory whose writer lock another process has, for example for an overwrite.
+
+    For the first files of a capture, which would stop that overwrite as well. ``is_locked`` says
+    that this run has the lock itself. This creates no journal, so without one there is no check.
+    """
+    fd = None if is_locked or not (root / JOURNAL_FILE).exists() else lock_dataset(root)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def clear_dataset(root: Path, fd: int | None = None) -> None:
@@ -448,10 +465,10 @@ class SegmentStore:
         """Catch a second writer or an overwrite where the filesystem has no locks."""
         if (
             os.fstat(self._journal_fd).st_size != self._journal_end
-            or not _is_current_file(self._journal_fd, self.journal_path)
+            or not is_current_file(self._journal_fd, self.journal_path)
             # An overwrite keeps the journal but replaces this directory.
-            or not _is_current_file(self._segments_dir_fd, self.segments_dir)
-            or not _is_current_file(self._segment_fd, self.segments_dir / self._segment_name)
+            or not is_current_file(self._segments_dir_fd, self.segments_dir)
+            or not is_current_file(self._segment_fd, self.segments_dir / self._segment_name)
         ):
             raise RuntimeError(f"Another process changed {self.root} during this capture")
 

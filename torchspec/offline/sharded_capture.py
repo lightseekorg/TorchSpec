@@ -23,7 +23,12 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from torchspec.offline.dataset import OfflineDataset, create_new_dataset, new_segment_layout
 from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
-from torchspec.offline.segment_store import SEGMENTS_DIR, OldDataset, segment_layout
+from torchspec.offline.segment_store import (
+    SEGMENTS_DIR,
+    OldDataset,
+    not_locked_by_others,
+    segment_layout,
+)
 from torchspec.offline.shards import (
     SHARD_FILE,
     SHARD_INDEX_FILE,
@@ -204,18 +209,19 @@ def _withdraw(output_dir: str) -> None:
     (root / SHARD_PLAN_FILE).unlink(missing_ok=True)
 
 
-def _write_plan(output_dir: str, plan: dict[str, Any]) -> None:
+def _write_plan(output_dir: str, plan: dict[str, Any], is_locked: bool) -> None:
     """Record the shards of a capture that is not complete, which also unpublishes it."""
     root = _root(output_dir)
     root.mkdir(parents=True, exist_ok=True)
-    (root / SHARD_INDEX_FILE).unlink(missing_ok=True)
-    (root / SHARD_FILE).unlink(missing_ok=True)
-    temporary = root / f"{SHARD_PLAN_FILE}.tmp"
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(plan, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, root / SHARD_PLAN_FILE)
+    with not_locked_by_others(root, is_locked=is_locked):
+        (root / SHARD_INDEX_FILE).unlink(missing_ok=True)
+        (root / SHARD_FILE).unlink(missing_ok=True)
+        temporary = root / f"{SHARD_PLAN_FILE}.tmp"
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(plan, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, root / SHARD_PLAN_FILE)
 
 
 def _plan_revision(output_dir: str) -> str | None:
@@ -626,7 +632,7 @@ class ShardedCapture:
                 "shard_id": self.shard_ids.get(node),
                 "shards": shards,
             }
-            calls[node] = (self.output_dir, plan)
+            calls[node] = (self.output_dir, plan, bool(self.locks))
         _run_on_nodes(_write_plan, calls)
 
     def publish(self, digests: dict[str, dict]) -> dict[str, int]:
