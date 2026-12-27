@@ -83,6 +83,7 @@ class _Cluster:
         self.has_gpus = True
         self.during_placement = self.during_engine_start = lambda: None
         self.broken_saver = None
+        self.saver_digests = []
         self.full = set()  # Nodes with less free disk space than the reserve.
         self.joining = {}  # Nodes that join while the placement group waits for GPUs.
         self.disks = {}  # Overrides the disk of a node.
@@ -130,24 +131,25 @@ class _Cluster:
         results = self._run_on_nodes(function, dict.fromkeys(usable, args))
         return results, {node: "no Mooncake" for node in nodes if node in self.unusable}
 
-    def _saver(self, node, *args):
+    def _saver(self, node, *args, **kwargs):
         if node == self.broken_saver:
             # As in Ray, a failed constructor only shows up at the first call.
             error = MagicMock(side_effect=RuntimeError("no Mooncake here"))
             failed = SimpleNamespace(remote=error)
             return SimpleNamespace(set_queues=failed, counts=failed, close=failed)
         with self.on(node):
-            actor = _local_class(saving_actor.OfflineSavingActor)(*args)
+            actor = _local_class(saving_actor.OfflineSavingActor)(*args, **kwargs)
+        self.saver_digests.append(actor.input_digests)
         save = actor.save
 
-        def counted_save(split, sample):
+        def counted_save(split, sample, input_digest):
             if self.saves == self.stop_after:
                 raise RuntimeError("capture stopped")
             self.saves += 1
             if sample.data_id == self.lost:
                 return False
             assert ENGINE_NODES not in sample.metadata
-            return save(split, sample)
+            return save(split, sample, input_digest)
 
         actor.save = counted_save
         return _Remote(self, node, actor)
@@ -233,7 +235,7 @@ class _Cluster:
         ray.get_runtime_context.return_value.get_node_id.return_value = self.driver
         saver_class = MagicMock()
         saver_class.options.side_effect = lambda node: SimpleNamespace(
-            remote=lambda *a: self._saver(node, *a)
+            remote=lambda *a, **options: self._saver(node, *a, **options)
         )
         saver_class.remote.side_effect = lambda *a: self._saver(self.driver, *a)
         draft = Namespace(vocab_size=10, draft_vocab_size=self.draft_vocab_size)
@@ -475,7 +477,7 @@ def test_a_busy_saver_does_not_hold_up_the_others():
     submitted, waits = [], []
 
     def start_saver(node):
-        def save(_split, sample):
+        def save(_split, sample, _input_digest):
             submitted.append((node, sample.data_id))
             return sample.data_id
 
@@ -490,7 +492,9 @@ def test_a_busy_saver_does_not_hold_up_the_others():
 
     ray = MagicMock(get=lambda value: value, wait=wait)
     actor = MagicMock()
-    actor.options.side_effect = lambda node: SimpleNamespace(remote=lambda *_: start_saver(node))
+    actor.options.side_effect = lambda node: SimpleNamespace(
+        remote=lambda *_, **_options: start_saver(node)
+    )
     capture = SimpleNamespace(
         storage_nodes=["a", "b"],
         addresses={"a": "a", "b": "b"},
@@ -508,7 +512,9 @@ def test_a_busy_saver_does_not_hold_up_the_others():
     with patch.multiple(
         sharded_capture, ray=ray, OfflineSavingActor=actor, _on_node=lambda node: {"node": node}
     ):
-        savers = sharded_capture.ShardSavers(capture, None, {}, {"train": queue}, max_pending=4)
+        savers = sharded_capture.ShardSavers(
+            capture, None, {"train": {}}, {"train": queue}, max_pending=4
+        )
         for _ in range(6):
             savers.wait_for_slot()
             savers.save_from_queue("train")
@@ -613,6 +619,31 @@ def test_sharded_and_single_captures_do_not_mix(cluster):
     assert cluster.capture(sharded=False, overwrite=True) == {"train": 6, "eval": 2}
     with pytest.raises(ValueError, match="10.0.0.2 holds a dataset that is not part"):
         cluster.capture()
+
+
+@pytest.mark.parametrize("left", ["shard_plan.json", "shards.json", "shard.json"])
+def test_a_single_capture_is_refused_beside_any_file_of_a_sharded_one(cluster, left):
+    cluster.capture()
+    for path in cluster.capture_dir("n2").iterdir():
+        if path.is_file() and path.name != left:
+            path.unlink()
+    files = cluster.files()
+    with pytest.raises(ValueError, match="holds part of a sharded capture"):
+        cluster.capture(sharded=False)
+    assert cluster.files() == files
+
+
+@STORAGES
+def test_a_saver_gets_only_the_digests_of_its_samples(cluster, storage):
+    cluster.capture(storage=storage)
+    assert cluster.saver_digests == [None] * 3
+    rows = [
+        row
+        for node in cluster.holders()
+        for split in ("train", "eval")
+        for row in OfflineDataset(cluster.capture_dir(node)).rows(split)
+    ]
+    assert len(rows) == len(ALL_IDS) and all(row.get("input_digest") for row in rows)
 
 
 def test_shards_of_different_captures_are_refused(cluster):
@@ -1167,12 +1198,16 @@ def test_training_refuses_an_unfinished_capture_on_a_driver_without_a_shard(clus
     ],
 )
 @pytest.mark.parametrize("overwrite", [False, True])
-def test_a_wrong_list_is_refused_before_anything_changes(cluster, args, message, overwrite):
+@pytest.mark.parametrize("complete", [False, True])
+def test_a_wrong_list_is_refused_before_anything_changes(
+    cluster, args, message, overwrite, complete
+):
     _add_storage(cluster)
     cluster.nodes.update(twin="10.0.1.0", dead="10.0.1.9")
     cluster.dead = {"dead"}
     cluster.capture()
-    cluster.train.append(_sample("t6"))
+    if not complete:
+        cluster.train.append(_sample("t6"))
     files = cluster.files()
     with pytest.raises(ValueError, match=message):
         cluster.capture(args=args, overwrite=overwrite)

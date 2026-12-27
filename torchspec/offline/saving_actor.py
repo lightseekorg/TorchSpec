@@ -22,8 +22,9 @@ class OfflineSavingActor:
     """Consume the normal training queues and persist their tensors."""
 
     def __init__(
-        self, output_dir, mooncake_config, dataset_metadata, input_digests, disk=None
+        self, output_dir, mooncake_config, dataset_metadata, input_digests=None, disk=None
     ) -> None:
+        # Only for save_from_queue; callers of save pass the digest of each sample.
         self.input_digests = input_digests
         self.dataset = OfflineDataset(output_dir, disk=disk)
         self.dataset.open_writer()
@@ -55,9 +56,14 @@ class OfflineSavingActor:
 
     def save_from_queue(self, split: str, count: int = 1) -> int:
         """Save exactly ``count`` items and return the number newly written."""
-        return sum(self.save(split, self.queues[split].get()) for _ in range(count))
+        saved = 0
+        for _ in range(count):
+            sample = self.queues[split].get()
+            digest = self.input_digests[split].get(str(sample.data_id))
+            saved += self.save(split, sample, digest)
+        return saved
 
-    def save(self, split: str, sample: TrainSample) -> bool:
+    def save(self, split: str, sample: TrainSample, input_digest: str | None) -> bool:
         """Save one sample and return whether it was newly written."""
         if not sample.data_id:
             raise ValueError("Offline saving requires TrainSample.data_id")
@@ -66,7 +72,6 @@ class OfflineSavingActor:
             for key, value in (sample.tensor_dtypes or {}).items()
         }
         metadata = dict(sample.metadata or {})
-        input_digest = self.input_digests[split].get(str(sample.data_id))
         manifest = metadata.get("vllm_pp_layer_manifest")
         if manifest is not None:
             # Replay writes one packed object, so a saved manifest would send

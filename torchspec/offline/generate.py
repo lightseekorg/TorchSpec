@@ -26,7 +26,7 @@ from torchspec.offline.sharded_capture import (
     ShardedCapture,
     ShardSavers,
 )
-from torchspec.offline.shards import SHARD_PLAN_FILE
+from torchspec.offline.shards import SHARD_FILE, SHARD_INDEX_FILE, SHARD_PLAN_FILE
 from torchspec.ray.placement_group import (
     _ensure_ray_initialized,
     _normalize_node_constraints,
@@ -103,7 +103,10 @@ def _dataset_options(args) -> dict:
 
 
 def _open_dataset(output_dir: str, options: dict, *, overwrite: bool) -> OfflineDataset:
-    if not overwrite and (Path(output_dir).expanduser() / SHARD_PLAN_FILE).exists():
+    root = Path(output_dir).expanduser()
+    # Any one of them: training would open an index that was left behind, not the new samples.
+    sharded_files = (SHARD_PLAN_FILE, SHARD_INDEX_FILE, SHARD_FILE)
+    if not overwrite and any((root / name).exists() for name in sharded_files):
         raise ValueError(
             f"{output_dir} holds part of a sharded capture. Set "
             "inference.offline.shard_across_nodes=true to continue it, or replace this node's "
@@ -129,6 +132,7 @@ def _open_shards(
         try:
             capture = ShardedCapture(output_dir, **options)
             if capture.shard_ids and capture.holds_all(input_digests):
+                _find_storage_nodes(listed)  # Not needed now, but a wrong list is still refused.
                 return capture, None
         except MissingShardError as exc:
             logger.warning("%s Waiting for the inference nodes in case it still joins.", exc)

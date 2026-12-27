@@ -452,14 +452,14 @@ class ShardSavers:
         self.nodes = {capture.addresses[node]: node for node in capture.storage_nodes}
         self.max_pending = max_pending
         self.pending: list = []
-        digests = ray.put(digests)
+        # Kept here and sent with each sample, because the whole dataset can be large.
+        self.digests = digests
         self.savers = {
             node: OfflineSavingActor.options(**_on_node(node)).remote(
                 capture.output_dir,
                 mooncake_config,
                 capture.metadata[node],
-                digests,
-                capture.options["disk"],
+                disk=capture.options["disk"],
             )
             for node in capture.storage_nodes
         }
@@ -513,7 +513,8 @@ class ShardSavers:
         if data_id not in self.capture.owners:
             self.capture.owners[data_id] = node
             self.capture.tokens[node] += sample.tensor_shapes["input_ids"][-1]
-        self.pending.append(self.savers[node].save.remote(split, sample))
+        digest = self.digests[split].get(data_id)
+        self.pending.append(self.savers[node].save.remote(split, sample, digest))
 
     def flush(self) -> None:
         ray.get(self.pending)
