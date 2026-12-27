@@ -17,6 +17,7 @@ import torch
 from omegaconf import OmegaConf
 
 from torchspec.offline.disk_budget import DiskBudget
+from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.segment_store import OldDataset, SegmentStore, segment_layout
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import (
@@ -306,15 +307,23 @@ class OfflineDataset:
         if self._segments is not None:
             return self._segments.load(row)
         path = self.root / row["file"]
-        record = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        if not isinstance(record, dict):
-            raise ValueError(f"Offline sample must contain a dict: {path}")
-        if str(record.get("data_id")) != row["data_id"]:
-            raise ValueError(f"Offline sample data_id does not match manifest: {path}")
-        if not all(
-            isinstance(record.get(name), torch.Tensor) for name in ("input_ids", "hidden_states")
-        ):
-            raise ValueError(f"Offline sample has missing tensors: {path}")
+        try:
+            record = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            if not isinstance(record, dict):
+                raise ValueError("the file does not contain a dict")
+            if str(record.get("data_id")) != row["data_id"]:
+                raise ValueError("the file belongs to another sample")
+            if not all(
+                isinstance(record.get(name), torch.Tensor)
+                for name in ("input_ids", "hidden_states")
+            ):
+                raise ValueError("the file has missing tensors")
+        except Exception as exc:  # torch.load has no common error for a damaged file.
+            # The same error as for segment storage, because it stops training. After any other
+            # one, training goes on without the sample.
+            raise SegmentFormatError(
+                f"Offline sample {row['data_id']!r} at {path} cannot be read: {exc}"
+            ) from exc
         return record
 
     def max_sample_size(self) -> int:

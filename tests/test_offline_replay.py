@@ -24,6 +24,7 @@ from torchspec.offline.dataset import (
     OfflineDataset,
     configure_offline_args,
 )
+from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.shards import write_shard, write_shard_index
 
 
@@ -202,6 +203,36 @@ def test_replay_engine_returns_live_engine_contract(tmp_path, storage):
     assert output["tensor_shapes"]["input_ids"] == (1, 4)
     assert len(engine._mooncake_store.put_calls) == 1
     assert engine._mooncake_store.flush_count == 1
+
+
+@pytest.mark.parametrize("damage", ["empty", "truncated", "garbage", "dict", "other", "tensors"])
+def test_a_damaged_pt_sample_stops_training(tmp_path, damage):
+    """The inference manager stops for this error, and drops the sample for any other one."""
+    args, writer = _write_dataset(tmp_path, "pt")
+    engine = _make_replay_engine(tmp_path, args)
+    path = tmp_path / writer.rows("train")[0]["file"]
+    data, record = path.read_bytes(), torch.load(path)
+    if damage == "dict":
+        torch.save([record], path)
+    elif damage == "other":
+        torch.save({**record, "data_id": "train-2"}, path)
+    elif damage == "tensors":
+        torch.save({**record, "hidden_states": None}, path)
+    else:
+        path.write_bytes(
+            {"empty": b"", "truncated": data[: len(data) // 2], "garbage": b"x"}[damage]
+        )
+
+    with pytest.raises(SegmentFormatError, match=f"'train-1' at .*{path.name} cannot be read"):
+        engine.generate(data_id=["eval-1", "train-1"])
+
+
+def test_a_pt_sample_lost_during_training_stops_it(tmp_path):
+    args, writer = _write_dataset(tmp_path, "pt")
+    engine = _make_replay_engine(tmp_path, args)
+    (tmp_path / writer.rows("train")[0]["file"]).unlink()
+    with pytest.raises(SegmentFormatError, match="'train-1' at .* No such file"):
+        engine.generate(data_id=["train-1"])
 
 
 def test_replay_engine_rejects_unknown_data_id(tmp_path):

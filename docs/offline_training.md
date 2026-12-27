@@ -200,7 +200,7 @@ path on the training machine.
 Tensor data is not checked by default, because hashing every byte slows down both
 capture and training. A changed byte in a hidden state then goes unnoticed. Lost or
 truncated files and damaged sample descriptions are always detected, and training
-stops with the sample's id and file.
+stops with the sample's id and file. This applies to both storage backends.
 
 To check tensor data as well, set `inference.offline.checksum=true` for the capture,
 which stores a CRC32 for each sample. Set it again for training to verify every sample

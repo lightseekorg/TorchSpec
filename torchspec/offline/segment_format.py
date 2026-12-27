@@ -53,7 +53,7 @@ FRAME_MARKER = struct.Struct(">4sQ32s")
 
 
 class SegmentFormatError(ValueError):
-    """Segment data failed validation."""
+    """Segment data failed validation, or a sample of any storage backend cannot be read."""
 
 
 def align_up(value: int, alignment: int) -> int:
