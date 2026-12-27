@@ -23,7 +23,11 @@ Megatron-Core 0.18 requires Python 3.12: `pip install -e '.[megatron]'`.
 import torch
 
 from torchspec.megatron import clip_grad_norm_, initialize_model_parallel, synchronize_gradients
-from torchspec.models.qwen3_5_mtp import Qwen35MTPConfig, build_qwen35_mtp_model, load_qwen35_mtp_weights
+from torchspec.models.qwen3_5_mtp import (
+    Qwen35MTPConfig,
+    build_qwen35_mtp_model,
+    load_qwen35_mtp_weights,
+)
 from torchspec.models.target_hidden import capture_final_norm_boundary
 from torchspec.training.mtp import compute_mtp_objective
 
@@ -54,6 +58,14 @@ targets with `loss_mask` set count. When accumulating gradients over
 micro-batches, pass `normalizer=<valid targets in the global batch>` so the
 step loss is the global token mean. Rows are unpadded; use one sequence per
 micro-batch or equal-length rows.
+
+For long responses or large vocabularies, pass `logits_chunk_size=256` to
+`compute_mtp_objective` to project at most 256 valid rows at a time. Backward
+recomputes each chunk's LM head and cross entropy to avoid retaining all
+logits at once. This trades compute for memory and leaves the MTP layer
+itself outside the checkpoint. The loss is normalized once over all chunks,
+including a shorter final chunk. Leave the option unset for the original
+single projection or when requesting `keep_logits=True`.
 
 Every rank in an EP group must receive the same batch; shard data by
 expert-data-parallel rank. Because each routed expert then sees one copy of
