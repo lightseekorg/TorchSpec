@@ -170,17 +170,23 @@ def open_training_dataset(
     """Open what training replays: the index of a sharded capture, or a single dataset."""
     index, shard = load_shard_index(root), read_shard(root)
     if index is not None:
-        if shard is None and (index.root / "dataset.json").exists():
-            raise ValueError(
-                f"{root} has the {SHARD_INDEX_FILE} of a sharded capture, and also the samples of "
-                f"another capture. Remove {SHARD_INDEX_FILE} to train on those samples, or move "
-                "them to another directory to train on the sharded capture."
-            )
+        if (index.root / "dataset.json").exists():
+            if shard is None:
+                raise ValueError(
+                    f"{root} has the {SHARD_INDEX_FILE} of a sharded capture, and also the samples "
+                    f"of another capture. Remove {SHARD_INDEX_FILE} to train on those samples. To "
+                    "train on the sharded capture, move them to another directory, and restore "
+                    "the vocab_mapping.pt of the sharded capture if the draft has a reduced "
+                    "vocabulary, because the other capture replaced it."
+                )
+            # The replay workers check this too, but an empty shard has none.
+            _check_samples(OfflineDataset(root), shard)
         unchecked = [s["shard_id"] for s in index.shards_with_samples() if s["checksum"] == "none"]
         if checksum and unchecked:
             raise ValueError(
                 f"{', '.join(unchecked)} of {root} was captured without checksums. Unset "
-                "inference.offline.checksum, or capture again with it set."
+                "inference.offline.checksum, or capture again with it set and "
+                "inference.offline.storage_backend=segment."
             )
         return index
     if shard is not None:
@@ -222,6 +228,10 @@ def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None
             f"{dataset.root} holds {shard['shard_id']} of another capture than the one in "
             f"{SHARD_INDEX_FILE}, which expects {expected['shard_id']} here"
         )
+    _check_samples(dataset, shard)
+
+
+def _check_samples(dataset: OfflineDataset, shard: dict[str, Any]) -> None:
     rows = dataset.rows("train") + dataset.rows("eval")
     if shard_digest(dataset.metadata, rows) != shard["digest"]:
         raise ValueError(f"The samples in {dataset.root} changed after {SHARD_FILE} was written")

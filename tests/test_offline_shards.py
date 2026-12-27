@@ -544,7 +544,23 @@ def test_an_ordinary_capture_beside_an_index_is_refused(tmp_path):
     shards = [write_shard(_dataset(tmp_path / "node0", ["a", "b"]), "shard-00")]
     write_shard_index(driver, shards, ["a", "b"], revision="1")
     _dataset(driver, ["x", "y", "z"])
-    with pytest.raises(ValueError, match="another capture"):
+    # That capture also replaced the vocabulary mapping of a draft with a reduced vocabulary.
+    with pytest.raises(ValueError, match="another capture.*vocab_mapping.pt"):
+        open_training_dataset(driver)
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_samples_added_to_an_empty_shard_of_the_starting_node_are_refused(tmp_path, storage):
+    """An empty shard gets no replay worker, so no worker would notice them."""
+    driver = tmp_path / "driver"
+    shards = [
+        write_shard(_dataset(driver, [], storage=storage), "shard-00"),
+        write_shard(_dataset(tmp_path / "node1", ["a", "b"], storage=storage), "shard-01"),
+    ]
+    write_shard_index(driver, shards, ["a", "b"], revision="1")
+    assert [row["data_id"] for row in open_training_dataset(driver).rows("train")] == ["a", "b"]
+    _dataset(driver, ["x", "y", "z"], storage=storage)
+    with pytest.raises(ValueError, match="samples in .* changed"):
         open_training_dataset(driver)
 
 
@@ -559,7 +575,7 @@ def test_checksums_that_a_shard_lacks_are_refused_before_launch(tmp_path):
     validate_offline_dataset_config(_training_args(driver, offline_checksum=True))
     write_shard_index(driver, shards, ["a", "b"], revision="1")
     validate_offline_dataset_config(_training_args(driver))
-    with pytest.raises(ValueError, match="shard-01 .*without checksums"):
+    with pytest.raises(ValueError, match="shard-01 .*without checksums.*storage_backend=segment"):
         validate_offline_dataset_config(_training_args(driver, offline_checksum=True))
 
 

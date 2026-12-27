@@ -217,7 +217,9 @@ Training stops before the first step, and names the shard, if:
   only one piece of the capture.
 - the capture is not finished. Run it again to complete it.
 - the node that starts training has a `shards.json` but no `shard.json`, and the samples of
-  another capture. Move one of the two to another directory.
+  another capture. Move one of the two to another directory. If the draft has a reduced
+  vocabulary, the other capture also replaced `vocab_mapping.pt`, so restore the sharded
+  capture's own file before you train on that one.
 - `inference.offline.checksum=true` is set, and a shard was captured without checksums.
 - another node added samples to the capture, so this node's `shards.json` is out of date. Start
   training on the node where the capture last ran. If the node with the new samples is offline,
