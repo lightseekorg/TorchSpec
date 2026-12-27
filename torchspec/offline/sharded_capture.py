@@ -28,6 +28,7 @@ from torchspec.offline.shards import (
     SHARD_FILE,
     SHARD_INDEX_FILE,
     SHARD_PLAN_FILE,
+    inspect_shard,
     read_shard,
     shard_digest,
     write_shard,
@@ -48,10 +49,13 @@ def _root(output_dir: str) -> Path:
 
 def _inspect(output_dir: str) -> dict[str, Any]:
     root = _root(output_dir)
-    plan, journal = root / SHARD_PLAN_FILE, root / "journal.log"
+    journal = root / "journal.log"
+    _shard, plan, damage = inspect_shard(output_dir)
     return {
         "address": get_current_node_ip(),
-        "plan": json.loads(plan.read_text(encoding="utf-8")) if plan.exists() else None,
+        "plan": plan,
+        "damage": damage,
+        "holds_shard": any((root / name).exists() for name in (SHARD_PLAN_FILE, SHARD_FILE)),
         "has_dataset": (root / "dataset.json").exists(),
         # An overwrite leaves an empty journal behind.
         "has_samples": (root / "manifest.jsonl").exists()
@@ -157,6 +161,10 @@ def _run_on_nodes(function: Callable, calls: dict[str, tuple]) -> dict[str, Any]
     return dict(zip(calls, ray.get(refs), strict=True))
 
 
+def _name_shards(homes: dict[str, str]) -> str:
+    return ", ".join(f"{shard} on node {address}" for shard, address in homes.items())
+
+
 class MissingShardError(ValueError):
     """A node that holds part of the capture is gone, or has not joined yet."""
 
@@ -223,21 +231,22 @@ class ShardedCapture:
         self.reachable = list(found)
         self.addresses.update({node: state["address"] for node, state in found.items()})
         self.plans = {node: state["plan"] for node, state in found.items() if state["plan"]}
+        # Also nodes whose plan is damaged, or was already deleted by an interrupted overwrite.
+        self.holders = [node for node, state in found.items() if state["holds_shard"]]
         # A stopped update can leave some nodes with an older plan, so use all of them.
         planned = {
             shard: address for plan in self.plans.values() for shard, address in plan["shards"]
         }
         present = {plan["shard_id"] for plan in self.plans.values()}
-        gone = [
-            f"{shard} on node {address}"
-            for shard, address in sorted(planned.items())
-            if shard not in present
-        ]
+        gone = {shard: home for shard, home in sorted(planned.items()) if shard not in present}
         if overwrite:
+            # The id of a damaged shard is unknown, but its node can still be cleared.
+            cleared = {self.addresses[node] for node in self.holders}
+            gone = {shard: home for shard, home in gone.items() if home not in cleared}
             if gone:
                 logger.warning(
                     "Cannot delete %s. Delete %s there before that node joins again.",
-                    ", ".join(gone),
+                    _name_shards(gone),
                     output_dir,
                 )
             return
@@ -248,7 +257,15 @@ class ShardedCapture:
         """The driver's node first and then by address."""
         return sorted(set(nodes), key=lambda node: (node != self.driver, self.addresses[node]))
 
-    def _find_shards(self, found: dict[str, dict[str, Any]], planned: int, gone: list[str]) -> None:
+    def _find_shards(self, found: dict[str, dict[str, Any]], planned: int, gone: dict) -> None:
+        for node in self.holders:
+            if node not in self.plans:
+                damage = found[node]["damage"] or f"{SHARD_FILE} is there without {SHARD_PLAN_FILE}"
+                raise ValueError(
+                    f"{self.output_dir} on node {self.addresses[node]} holds a shard that cannot "
+                    f"be used: {damage}. Restore the file, capture to a new path, or start over "
+                    "with --overwrite."
+                )
         for node in self._in_order({self.driver, *self.storage_nodes, *self.plans}):
             state = found[node]
             if state["has_samples"] and not state["has_dataset"]:
@@ -281,7 +298,7 @@ class ShardedCapture:
             self.shard_ids[node] = shard_id
         if gone:
             raise MissingShardError(
-                f"The capture at {self.output_dir} cannot resume without {', '.join(gone)}. Bring "
+                f"The capture at {self.output_dir} cannot resume without {_name_shards(gone)}. Bring "
                 "back the node with its data, capture to a new path, or start over with "
                 "--overwrite."
             )
@@ -364,7 +381,7 @@ class ShardedCapture:
             # that no other plan names, so numbers alone could give two shards the same id.
             self.shard_ids[node] = f"shard-{number:02d}-{uuid.uuid4().hex[:8]}"
         members = self._in_order({self.driver, *self.shard_ids})
-        dropped = [node for node in self.plans if node not in members]
+        dropped = [node for node in self.holders if node not in members]
         self._check_local_paths([*members, *dropped])
         new = [node for node in self.shard_ids if node not in self.metadata]
         if self.metadata:
@@ -460,6 +477,7 @@ class ShardSavers:
                 mooncake_config,
                 capture.metadata[node],
                 disk=capture.options["disk"],
+                node=capture.addresses[node],
             )
             for node in capture.storage_nodes
         }

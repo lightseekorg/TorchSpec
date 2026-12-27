@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 from argparse import Namespace
 from collections import Counter
 from contextlib import contextmanager
@@ -131,7 +132,7 @@ class _Cluster:
         results = self._run_on_nodes(function, dict.fromkeys(usable, args))
         return results, {node: "no Mooncake" for node in nodes if node in self.unusable}
 
-    def _saver(self, node, *args, **kwargs):
+    def _saver(self, node, /, *args, **kwargs):
         if node == self.broken_saver:
             # As in Ray, a failed constructor only shows up at the first call.
             error = MagicMock(side_effect=RuntimeError("no Mooncake here"))
@@ -986,6 +987,44 @@ def test_an_overwrite_with_another_list_deletes_the_old_shards(cluster, storage)
     assert cluster.inferred == []
 
 
+@pytest.mark.parametrize("damaged", ["shard_plan.json", "shard.json"])
+@pytest.mark.parametrize("node", ["n1", "n2", "s0"])
+def test_a_damaged_shard_is_refused_until_an_overwrite_replaces_it(cluster, damaged, node):
+    """``n1`` is an old storage node, ``n2`` the driver and ``s0`` a current storage node."""
+    _add_storage(cluster)
+    cluster.capture()
+    cluster.capture(args=LABELS, overwrite=node == "s0")
+    (cluster.capture_dir(node) / damaged).write_text('{"shard')
+    files = cluster.files()
+    with pytest.raises(ValueError, match=f"{cluster.nodes[node]} holds a shard that cannot be"):
+        cluster.capture(args=LABELS)
+    assert cluster.files() == files
+
+    with patch.object(sharded_capture.logger, "warning") as warning:
+        assert cluster.capture(args=LABELS, overwrite=True) == {"train": 6, "eval": 2}
+    assert not warning.called
+    assert cluster.holders() == {"s0", "s1"}
+    assert _locate(cluster, "n2") == ["s0", "s1"]
+
+
+def test_an_overwrite_finishes_what_an_interrupted_one_left(cluster):
+    _add_storage(cluster)
+    cluster.capture()
+    # The delete on n1 stopped after the plan, and the others are done.
+    for node in ("n1", "n2", "n3"):
+        names = ["shard_plan.json"] if node == "n1" else os.listdir(cluster.capture_dir(node))
+        for name in names:
+            path = cluster.capture_dir(node) / name
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    files = cluster.files()
+    with pytest.raises(ValueError, match="shard.json is there without shard_plan.json"):
+        cluster.capture(args=LABELS)
+    assert cluster.files() == files
+    assert cluster.capture(args=LABELS, overwrite=True) == {"train": 6, "eval": 2}
+    assert not (cluster.capture_dir("n1") / "shard.json").exists()
+    assert _locate(cluster, "n2") == ["s0", "s1"]
+
+
 def test_an_overwrite_is_refused_if_old_nodes_share_a_directory(cluster):
     _add_storage(cluster)
     cluster.capture(args={"offline_storage_node_ips": ["10.0.0.3"]})
@@ -1258,6 +1297,22 @@ def test_a_node_whose_disk_fills_up_can_be_replaced(cluster):
     listed = {"offline_storage_node_ips": ["10.0.1.1"]}
     assert cluster.capture(storage="segment", args=listed) == {"train": 6, "eval": 2}
     assert cluster.ids("s1") == ALL_IDS - saved
+
+
+@pytest.mark.parametrize("step", ["append", "flush"])
+def test_a_node_too_full_for_one_large_sample_is_named(cluster, step):
+    """The next normal file would still fit, so checking the disks again finds nothing."""
+    function = getattr(OfflineDataset, step)
+
+    def full(self, *args, **kwargs):
+        if os.environ["HOME"].endswith("n3"):
+            raise DiskFullError("The next file needs up to 2.0 GiB.")
+        return function(self, *args, **kwargs)
+
+    with patch.object(OfflineDataset, step, full), pytest.raises(DiskFullError) as error:
+        cluster.capture(storage="segment")
+    assert "Node 10.0.0.3: The next file needs up to 2.0 GiB." in str(error.value)
+    assert "of 8 samples are saved" in str(error.value)
 
 
 def test_the_disk_limit_applies_to_each_node(cluster):

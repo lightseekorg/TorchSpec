@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import ray
 import torch
 
 from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.disk_budget import DiskFullError
 from torchspec.ray.ray_actor import RayActor
 from torchspec.training.data_fetcher import (
     TrainSample,
@@ -17,13 +19,37 @@ from torchspec.training.data_fetcher import (
 from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 
 
+def _name_full_node(method):
+    """Say which node is full, because the savers of a sharded capture all use the same path."""
+
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except DiskFullError as exc:
+            if self.node is None:
+                raise
+            raise DiskFullError(f"Node {self.node}: {exc}") from exc
+
+    return call
+
+
 @ray.remote(num_cpus=1, num_gpus=0)
 class OfflineSavingActor:
     """Consume the normal training queues and persist their tensors."""
 
+    node = None  # Address of the node, if it is one of several that save a capture.
+
     def __init__(
-        self, output_dir, mooncake_config, dataset_metadata, input_digests=None, disk=None
+        self,
+        output_dir,
+        mooncake_config,
+        dataset_metadata,
+        input_digests=None,
+        disk=None,
+        node=None,
     ) -> None:
+        self.node = node
         # Only for save_from_queue; callers of save pass the digest of each sample.
         self.input_digests = input_digests
         self.dataset = OfflineDataset(output_dir, disk=disk)
@@ -63,6 +89,7 @@ class OfflineSavingActor:
             saved += self.save(split, sample, digest)
         return saved
 
+    @_name_full_node
     def save(self, split: str, sample: TrainSample, input_digest: str | None) -> bool:
         """Save one sample and return whether it was newly written."""
         if not sample.data_id:
@@ -116,6 +143,7 @@ class OfflineSavingActor:
     def counts(self) -> dict[str, int]:
         return {split: self.dataset.count(split) for split in ("train", "eval")}
 
+    @_name_full_node
     def flush(self) -> None:
         self.dataset.flush()
 

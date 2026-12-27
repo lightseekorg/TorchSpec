@@ -241,8 +241,8 @@ it writes or deletes anything if an entry matches no node, or if two entries mat
 Run the same command again. Only the missing samples go through the target model, with either
 storage backend, and the checks described above cover the samples on all nodes.
 
-- **Every node that already holds a shard must be there.** If one is gone or lost its data, the
-  capture stops and names it.
+- **Every node that already holds a shard must be there.** If one is gone, lost its data, or has
+  a damaged `shard.json` or `shard_plan.json`, the capture stops and names it.
 - **The storage nodes can change.** Old shards stay part of the capture, but only the current
   storage nodes get new samples. The capture still writes its plan and `shard.json` on every node
   with a shard. If one of those disks has no free space at all, which `pt` storage does not

@@ -395,14 +395,7 @@ def materialize(
 
     if disk_full is not None:
         # Reopened after the savers closed it, so this counts what is really on disk.
-        if sharded:
-            dataset = ShardedCapture(output_dir, storage_nodes=dataset.storage_nodes, **options)
-            try:
-                dataset.check_disk()
-            except DiskFullError as exc:
-                disk_full = exc  # This one names the nodes.
-        else:
-            dataset = OfflineDataset(output_dir)
+        dataset = ShardedCapture(output_dir, **options) if sharded else OfflineDataset(output_dir)
         raise _disk_full_report(dataset, input_digests, disk_full)
     logger.info("Offline dataset ready at %s: %s", output_dir, counts)
     return counts
