@@ -287,6 +287,12 @@ class Engine(ABC):
     name: str
     # Extra tools/convert_to_hf.py flags for this engine's checkpoint format.
     convert_args: list[str] = []
+    # Server flags that would change what is measured, so --engine-args cannot set them.
+    reserved_args: tuple[str, ...] = ()
+
+    @abstractmethod
+    def check_architecture(self, config: dict) -> None:
+        """Raise BenchmarkError when the engine cannot serve this draft architecture."""
 
     @abstractmethod
     def speculation(self, draft: Path, config: dict, num_tokens: Optional[int]) -> dict:
@@ -326,6 +332,14 @@ class VllmEngine(Engine):
 
     name = "vllm"
     convert_args = ["--vllm"]
+    reserved_args = (
+        "--host",
+        "--port",
+        "--spec",  # --speculative-config, --spec-model and the like
+        "-sc",
+        "--enable-prefix-caching",
+        "--per-request-spec-decode-metrics",
+    )
 
     METHODS = {
         "LlamaForCausalLMEagle3": "eagle3",
@@ -341,13 +355,17 @@ class VllmEngine(Engine):
         r"^vllm:spec_decode_num_(drafts|draft_tokens|accepted_tokens)_total(?:\{.*\})?\s+(\S+)"
     )
 
-    def speculation(self, draft: Path, config: dict, num_tokens: Optional[int]) -> dict:
+    def check_architecture(self, config: dict) -> None:
         architecture = (config.get("architectures") or ["none"])[0]
-        method = self.METHODS.get(architecture)
-        if method is None:
+        if architecture not in self.METHODS:
             raise BenchmarkError(
                 f"vLLM cannot serve a {architecture} draft. Supported: {', '.join(self.METHODS)}"
             )
+
+    def speculation(self, draft: Path, config: dict, num_tokens: Optional[int]) -> dict:
+        self.check_architecture(config)
+        architecture = config["architectures"][0]
+        method = self.METHODS[architecture]
         if architecture == "DSparkDraftModel" and config.get("model_type") != "qwen3":
             raise BenchmarkError(
                 "vLLM loads a DSparkDraftModel draft as DeepSeek-V4 unless its model_type is "
@@ -907,7 +925,45 @@ def resolve_target_revision(target: str, revision: Optional[str]) -> Optional[st
         return revision
 
 
+def check_engine_args(engine: Engine, extra_args: list[str]) -> None:
+    for arg in extra_args:
+        name = arg.split("=")[0].replace("_", "-")
+        for reserved in engine.reserved_args:
+            # argparse also accepts a shortened flag.
+            shortened = len(name) > 3 and reserved.startswith(name)
+            if name.startswith(reserved) or shortened:
+                raise BenchmarkError(f"--engine-args cannot set {arg}: the benchmark controls it")
+
+
+def training_config(source: Path, convert_args: list[str]) -> Path:
+    """The config the converter will read for a training checkpoint."""
+    parser = argparse.ArgumentParser(add_help=False)
+    for flag in ("--config", "--input-dir", "--output-dir"):
+        parser.add_argument(flag)
+    given, _ = parser.parse_known_args(convert_args)
+    if given.input_dir or given.output_dir:
+        raise BenchmarkError("--convert-args cannot set --input-dir or --output-dir")
+    path = Path(given.config) if given.config else source / "config.json"
+    if not path.is_file():
+        # The converter could make one up from the target, but only for EAGLE-3.
+        raise BenchmarkError(
+            f"{path} does not exist. Pass the config the draft was trained with: "
+            '--convert-args "--config path/to/draft_config.json"'
+        )
+    return path
+
+
 def run(args: argparse.Namespace) -> dict:
+    exports: list[Path] = []
+    try:
+        return _run(args, exports)
+    except BaseException:
+        for export in exports:  # made by this run, and several GB each
+            shutil.rmtree(export, ignore_errors=True)
+        raise
+
+
+def _run(args: argparse.Namespace, exports: list[Path]) -> dict:
     engine = ENGINES[args.engine]()
     http = Http(args.request_timeout)
     extra_args = shlex.split(args.engine_args)
@@ -927,8 +983,7 @@ def run(args: argparse.Namespace) -> dict:
         raise BenchmarkError("--engine-args only applies to a server this tool starts")
     if args.check_parity and bool(args.base_url) != bool(args.baseline_url):
         raise BenchmarkError("--check-parity with --base-url needs --baseline-url, and vice versa")
-    if any(a.split("=")[0] in ("--speculative-config", "--port", "--host") for a in extra_args):
-        raise BenchmarkError("--engine-args cannot set --speculative-config, --port or --host")
+    check_engine_args(engine, extra_args)
 
     output = Path(args.output_dir)
     result_path = output / "result.json"
@@ -942,15 +997,8 @@ def run(args: argparse.Namespace) -> dict:
     source = resolve_checkpoint(args.checkpoint)
     convert = is_training_checkpoint(source)
     convert_args = shlex.split(args.convert_args)
-    if (
-        convert
-        and not (source / "config.json").is_file()
-        and not any(a.split("=")[0] in ("--config", "--target-model-path") for a in convert_args)
-    ):
-        raise BenchmarkError(
-            f"{source} does not contain the draft's config. Pass the one it was trained with: "
-            '--convert-args "--config path/to/draft_config.json"'
-        )
+    if convert:
+        engine.check_architecture(json.loads(training_config(source, convert_args).read_text()))
 
     output.mkdir(parents=True, exist_ok=True)
     conversion = None
@@ -958,6 +1006,7 @@ def run(args: argparse.Namespace) -> dict:
     if convert:
         # A new directory each time: nothing is overwritten and no stale export is measured.
         draft = Path(tempfile.mkdtemp(prefix="draft_hf_", dir=output))
+        exports.append(draft)
         conversion = convert_checkpoint(source, draft, engine.convert_args, convert_args)
     draft = draft.resolve()
     checksum = draft_sha256(draft)
@@ -969,16 +1018,21 @@ def run(args: argparse.Namespace) -> dict:
         revision = resolve_target_revision(args.target, revision)
 
     commands = []
+    logs = []
+    started = datetime.now(timezone.utc)
 
     @contextlib.contextmanager
-    def server(attached: Optional[str], spec: Optional[dict], log: str) -> Iterator[str]:
+    def server(attached: Optional[str], spec: Optional[dict], name: str) -> Iterator[str]:
         if attached:
             yield attached.rstrip("/")
             return
         port = _free_port()
         command = engine.serve_command(args.target, revision, port, spec) + extra_args
         commands.append(shlex.join(command))
-        with launched_server(engine, command, port, output / log, args.server_timeout) as url:
+        # One log per run, so that a kept result keeps its own.
+        log = output / f"{name}_{started:%Y%m%dT%H%M%S%f}.log"
+        logs.append(log.name)
+        with launched_server(engine, command, port, log, args.server_timeout) as url:
             yield url
 
     def generate(url: str) -> list[tuple[Prompt, int, Completion]]:
@@ -987,7 +1041,7 @@ def run(args: argparse.Namespace) -> dict:
             raise BenchmarkError(f"{url} serves {root}, not {args.target}")
         return generate_all(engine, http, url, model, prompts, sampling, args.concurrency)
 
-    with server(args.base_url, speculation, "server.log") as url:
+    with server(args.base_url, speculation, "server") as url:
         version = engine.version(http, url)
         before = engine.counters(http, url)
         if before is None:
@@ -1009,7 +1063,7 @@ def run(args: argparse.Namespace) -> dict:
 
     parity = None
     if args.check_parity:
-        with server(args.baseline_url, None, "server_baseline.log") as url:
+        with server(args.baseline_url, None, "baseline") as url:
             if engine.counters(http, url) is not None:
                 raise BenchmarkError(f"the baseline server at {url} speculates too")
             baseline, repeat = generate(url), generate(url)
@@ -1027,7 +1081,7 @@ def run(args: argparse.Namespace) -> dict:
 
     result = {
         "schema_version": 1,
-        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "created": started.isoformat(timespec="seconds"),
         "definition": DEFINITION,
         "torchspec": {
             "version": (ROOT / "version.txt").read_text().strip(),
@@ -1048,6 +1102,7 @@ def run(args: argparse.Namespace) -> dict:
             "attached": bool(args.base_url),
             "commands": commands,
             "extra_args": extra_args,
+            "logs": logs,
         },
         "gpus": None
         if args.base_url

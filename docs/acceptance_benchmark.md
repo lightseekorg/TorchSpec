@@ -21,8 +21,8 @@ This converts the checkpoint with `tools/convert_to_hf.py`, starts `vllm serve`,
 greedily, checks the engine's counters, and writes `results/iter_0010000/result.json`. Training
 checkpoints do not contain the draft's config, so pass the one from the training run. An exported
 draft directory or a Hub repo needs no conversion. Each run converts into a new `draft_hf_*`
-directory under the output directory. Delete it when you no longer need it. The tool needs
-vLLM 0.35 or later.
+directory under the output directory. A failed run removes its own. Delete the others when you no
+longer need them. The tool needs vLLM 0.35 or later.
 
 | Need | Flag |
 |---|---|
@@ -121,6 +121,8 @@ itself. Different outputs are reported and never fail the run.
 
 - DFlash and DSpark exports do not record the block size. Pass `--num-speculative-tokens`:
   `training.dflash_block_size` for DSpark, one less for DFlash.
+- Drafts trained with a pruned vocabulary (`draft_vocab_size` below `vocab_size`) cannot be
+  converted yet. An exported one can be benchmarked.
 - EAGLE-3 exports do not record custom `inference.aux_hidden_states_layers`. vLLM then uses its
   default layers, and acceptance drops without an error. Add `eagle_aux_hidden_state_layer_ids` to
   the exported `config.json` and benchmark that directory.

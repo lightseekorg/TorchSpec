@@ -173,6 +173,12 @@ def test_launched_run_with_parity(draft, prompt_file, fake_vllm_binary, tmp_path
     assert parity["baseline_vs_baseline"]["identical"] == len(PROMPTS)
     assert parity["speculative_vs_baseline"]["responses"] == len(PROMPTS)
 
+    logs = result["engine"]["logs"]
+    assert len(logs) == 2 and all((tmp_path / "out" / log).is_file() for log in logs)
+    again = run(draft, prompt_file, tmp_path / "out", "--force")
+    assert not set(logs) & set(again["engine"]["logs"])
+    assert all((tmp_path / "out" / log).is_file() for log in logs)
+
 
 def test_server_that_exits_is_reported(draft, prompt_file, fake_vllm_binary, tmp_path, capsys):
     extra = ["--target-revision", "x", "--engine-args", "--fault crash"]
@@ -380,8 +386,74 @@ def test_training_checkpoint_needs_its_config(prompt_file, tmp_path, capsys):
     (checkpoint / "model").mkdir(parents=True)
     (checkpoint / "model" / ".metadata").touch()
     (checkpoint / "meta.json").write_text("{}")
-    err = fails(capsys, checkpoint, prompt_file, tmp_path / "out")
-    assert '--convert-args "--config' in err
+    # The converter would invent an EAGLE-3 config from the target, whatever the draft is.
+    for convert_args in ("", "--target-model-path target"):
+        err = fails(
+            capsys, checkpoint, prompt_file, tmp_path / "out", "--convert-args", convert_args
+        )
+        assert '--convert-args "--config' in err
+    err = fails(
+        capsys, checkpoint, prompt_file, tmp_path / "out", "--convert-args", "--output-dir x"
+    )
+    assert "cannot set --input-dir or --output-dir" in err
+
+
+def test_unsupported_training_checkpoint_is_not_converted(
+    prompt_file, tmp_path, capsys, monkeypatch
+):
+    checkpoint = tmp_path / "iter_1"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model" / ".metadata").touch()
+    write_config(tmp_path, "LlamaForCausalLMEagle4")
+    monkeypatch.setattr(bench, "convert_checkpoint", None)
+    extra = ["--convert-args", f"--config {tmp_path / 'config.json'}"]
+    err = fails(capsys, checkpoint, prompt_file, tmp_path / "out", *extra)
+    assert "cannot serve a LlamaForCausalLMEagle4 draft" in err
+
+
+def test_failed_run_removes_only_its_own_export(
+    draft, prompt_file, serve, tmp_path, capsys, monkeypatch
+):
+    checkpoint = tmp_path / "iter_1"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model" / ".metadata").touch()
+    write_config(checkpoint, "LlamaForCausalLMEagle3")
+    earlier = tmp_path / "out" / "draft_hf_earlier"
+    earlier.mkdir(parents=True)
+
+    def convert(source, output, *args):
+        shutil.copytree(draft, output, dirs_exist_ok=True)
+        return "convert"
+
+    monkeypatch.setattr(bench, "convert_checkpoint", convert)
+    url = serve(fault="no_metrics").url
+    fails(capsys, checkpoint, prompt_file, tmp_path / "out", "--base-url", url)
+    assert list((tmp_path / "out").glob("draft_hf_*")) == [earlier]
+    assert checkpoint.exists()
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--speculative-config={}",
+        "--speculative_config={}",
+        "-sc {}",
+        "--spec-model x",
+        "--enable-prefix-caching",
+        "--enable-prefix",
+        "--port 1",
+    ],
+)
+def test_engine_args_cannot_change_the_measurement(draft, prompt_file, tmp_path, capsys, flag):
+    err = fails(capsys, draft, prompt_file, tmp_path / "out", f"--engine-args={flag}")
+    assert "the benchmark controls it" in err
+
+
+def test_ordinary_engine_args_are_allowed():
+    args = (
+        "--tensor-parallel-size 4 --gpu-memory-utilization=0.8 --enforce-eager --max-model-len -1"
+    )
+    bench.check_engine_args(bench.VllmEngine(), args.split())
 
 
 # ── Statistics and comparison ────────────────────────────────────────────────
