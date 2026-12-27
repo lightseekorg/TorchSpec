@@ -74,6 +74,11 @@ class FakeLLM:
             for char in prompt["prompt"]:
                 tokens += [-1] * self.IMAGE_TOKENS if char == "I" else [ord(char)]
         limit = (tokenization_kwargs or {}).get("truncate_prompt_tokens")
+        if limit is not None and "I" in prompt.get("prompt", "")[limit:]:
+            # vLLM cuts the text before it expands the images. _matched_updates_from_result then
+            # raises PromptUpdateMismatchError, a subclass, also after the image was marked as sent.
+            self.image_cache_is_stale = True
+            raise VLLMValidationError("Failed to apply prompt replacement for an image")
         if limit is not None and len(tokens) > limit:
             assert tokenization_kwargs["truncation_side"] == "right", "the dataset cuts at the end"
             if -1 in tokens[limit:]:
@@ -229,10 +234,17 @@ def test_a_longer_prompt_is_cut_at_the_end(start_engine, extra_tokens):
     assert engine._engine.stored == [10, MAX_SEQ_LENGTH]
 
 
-def test_a_prompt_that_cannot_be_cut_does_not_cost_its_batch(start_engine, logs):
-    """The cut would go through an image, which vLLM rejects before it stores anything."""
+@pytest.mark.parametrize(
+    "text_tokens",
+    [
+        pytest.param(MAX_SEQ_LENGTH - 50, id="cut-through-the-image"),
+        pytest.param(MAX_SEQ_LENGTH + 50, id="image-cut-away"),
+    ],
+)
+def test_a_prompt_that_cannot_be_cut_does_not_cost_its_batch(start_engine, logs, text_tokens):
+    """vLLM rejects the prompt before it stores anything."""
     engine = start_engine()
-    uncuttable = "x" * (MAX_SEQ_LENGTH - 50) + "I"
+    uncuttable = "x" * text_tokens + "I"
 
     results = engine.generate(
         data_id=["a", "bad", "c"],
