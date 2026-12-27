@@ -56,7 +56,7 @@ jobs:
         #     test_connector_slot_mapping, test_hf_runner, test_mooncake_force_delete,
         #     test_sgl_engine_decode, test_hf_engine, test_offline_replay,
         #     test_offline_sharded_capture, test_save_config, test_dflash,
-        #     test_vllm_engine_length_limits, and the other test_mooncake_* files
+        #     test_vllm_engine_length_limits, test_streaming_loop, and the other test_mooncake_* files
         #   Genuine GPU ops (.cuda(), CUDA memory stats, inductor):
         #     test_build_eagle3_block_mask, test_flex_attention
         run: |
@@ -68,6 +68,7 @@ jobs:
             --ignore=tests/test_mooncake_gpudirect_reads.py \
             --ignore=tests/test_vllm_engine.py \
             --ignore=tests/test_vllm_engine_length_limits.py \
+            --ignore=tests/test_streaming_loop.py \
             --ignore=tests/test_sgl_engine_factory.py \
             --ignore=tests/test_connector_slot_mapping.py \
             --ignore=tests/test_eagle3_trainer.py \
@@ -107,6 +108,7 @@ jobs:
             tests/test_connector_slot_mapping.py tests/test_hf_runner.py \
             tests/test_mooncake_force_delete.py tests/test_sgl_engine_decode.py \
             tests/test_hf_engine.py tests/test_vllm_engine_length_limits.py \
+            tests/test_streaming_loop.py \
             --junit-xml=junit-mooncake.xml \
             --html=report-mooncake.html --self-contained-html
 
