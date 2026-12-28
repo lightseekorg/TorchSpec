@@ -47,6 +47,8 @@ def trimmed_anchor_width(keep_mask: torch.Tensor) -> int:
     collectives would not match the other ranks'. Reading the width waits for the device.
     """
     num_anchors = keep_mask.shape[1]
+    if num_anchors <= ANCHOR_TRIM_BUCKET:
+        return num_anchors
     slot_numbers = torch.arange(1, num_anchors + 1, device=keep_mask.device)
     used = max(int((slot_numbers * keep_mask).max()), 1)
     buckets = (used + ANCHOR_TRIM_BUCKET - 1) // ANCHOR_TRIM_BUCKET

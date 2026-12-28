@@ -163,9 +163,15 @@ def _relative_error(grads, reference):
 def test_width_holds_every_used_slot_in_whole_buckets(used):
     keep = torch.arange(NUM_ANCHORS).unsqueeze(0) < used
     assert trimmed_anchor_width(keep) == WIDTH[used]
-    # The widest row decides, and a small num_anchors is never exceeded.
+    # The widest row decides.
     assert trimmed_anchor_width(torch.cat([keep, torch.zeros_like(keep)])) == WIDTH[used]
-    assert trimmed_anchor_width(keep[:, :6]) == 6
+
+
+@pytest.mark.parametrize("num_anchors", [6, 128])
+def test_one_bucket_of_slots_is_not_read_from_the_device(num_anchors):
+    # Reading a value from a meta tensor raises.
+    keep = torch.ones(1, num_anchors, dtype=torch.bool, device="meta")
+    assert trimmed_anchor_width(keep) == num_anchors
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
