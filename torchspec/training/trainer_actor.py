@@ -25,6 +25,7 @@ from datetime import timedelta
 import torch.distributed as dist
 
 from torchspec import AutoDraftModelConfig
+from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash import DFlashConfig
 from torchspec.models.draft.dflash2 import DFlash2Config
 from torchspec.models.draft.dspark import DSparkConfig
@@ -39,6 +40,13 @@ def _trainer_class_for_config(draft_model_config):
         from torchspec.training.dflash2_trainer import DFlash2Trainer  # noqa: PLC0415
 
         return DFlash2Trainer
+    if isinstance(draft_model_config, DeepseekV41DraftConfig):
+        # Loads only the trainer in use.
+        from torchspec.training.deepseek_v41_trainer import (  # noqa: PLC0415
+            DeepseekV41DSparkTrainer,
+        )
+
+        return DeepseekV41DSparkTrainer
     if isinstance(draft_model_config, DSparkConfig):
         # Loads only the trainer in use.
         from torchspec.training.dspark_trainer import DSparkTrainer  # noqa: PLC0415

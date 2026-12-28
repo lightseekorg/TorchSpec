@@ -27,6 +27,7 @@ from transformers import LlamaConfig, PretrainedConfig, modeling_utils
 from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
 
 from torchspec.models.draft.deepseek_eagle import Eagle3DeepseekV2ForCausalLM
+from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 from torchspec.models.draft.dflash2 import DFlash2Config, DFlash2DraftModel
 from torchspec.models.draft.dspark import (
@@ -103,6 +104,7 @@ class AutoDraftModelConfig:
         "Qwen3DSparkModel": DSparkConfig,
         "DSparkDraftModel": DSparkConfig,
         "K3DSparkModel": K3DSparkConfig,
+        "DeepseekV41DSparkModel": DeepseekV41DraftConfig,
     }
 
     @classmethod

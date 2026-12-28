@@ -50,6 +50,7 @@ from torchspec.config.train_config import (
 )
 from torchspec.config.utils import generate_draft_model_config
 from torchspec.models.draft.auto import AutoDraftModelConfig
+from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
 from torchspec.models.draft.dflash2 import DFlash2Config
 from torchspec.models.draft.dspark import DSparkConfig
@@ -1025,6 +1026,36 @@ def validate_and_configure_dflash(
     return sources
 
 
+def validate_deepseek_v41_training(
+    args: argparse.Namespace, config: DeepseekV41DraftConfig
+) -> None:
+    """Reject settings that ``DeepseekV41DSparkTrainer`` does not support."""
+    required = {
+        # The draft has 14 billion weights, too many for a full copy on each GPU.
+        "training.fsdp_strategy": (str(args.fsdp_strategy).upper(), "FULL_SHARD"),
+        "training.micro_batch_size": (args.micro_batch_size, 1),
+        "training.dflash_block_size": (args.dflash_block_size, config.block_size),
+        "training.anchor_trim": (args.anchor_trim, "none"),
+        "training.compile_model": (args.compile_model, False),
+        "training.train_with_decode": (args.train_with_decode, False),
+        "training.continual_training": (args.continual_training, False),
+        # The initial weights are in the checkpoint of the target.
+        "model.initial_draft_model_path": (args.initial_draft_model_path, None),
+        # The objective applies the final norm of the target itself.
+        "inference.last_hidden_states_prenorm": (args.last_hidden_states_prenorm, True),
+    }
+    if args.attention_backend == "usp":
+        raise ValueError("The DeepSeek V4.1 draft does not support training.attention_backend=usp")
+    wrong = [
+        f"{name}={needed!r} (got {found!r})"
+        for name, (found, needed) in required.items()
+        if found != needed
+    ]
+    if wrong:
+        raise ValueError(f"The DeepSeek V4.1 draft needs {', '.join(wrong)}")
+    config.shape.check_snapshot(args.target_model_path)
+
+
 def validate_eagle3_config(args: argparse.Namespace) -> None:
     """Validate Eagle3-specific training arguments."""
     ttt_length = int(getattr(args, "ttt_length", 7))
@@ -1752,6 +1783,9 @@ def resolve_and_validate_config(
         and flat_args.last_hidden_states_prenorm is not None
     ):
         sources["inference.last_hidden_states_prenorm"] = "derived"
+
+    if isinstance(draft_model_config, DeepseekV41DraftConfig):
+        validate_deepseek_v41_training(flat_args, draft_model_config)
 
     checkpoint_plan, checkpoint_warnings = validate_checkpoint_config(flat_args)
     warnings = [*dflash_warnings, *offline_warnings, *checkpoint_warnings]
