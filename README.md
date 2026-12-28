@@ -66,6 +66,7 @@ Draft models trained with TorchSpec, available from other organizations:
 - [Acceptance Benchmark](#acceptance-benchmark)
 - [Metrics Reporting](#metrics-reporting)
 - [Troubleshooting](#troubleshooting)
+- [Citation](#citation)
 
 ## Architecture Overview
 
@@ -353,3 +354,19 @@ The path must be absolute and writable from all nodes. If `TORCHSPEC_LOG_DIR` is
 | Stuck or failing distributed runs, Ray actor errors | [docs/debugging_ray_jobs.md](docs/debugging_ray_jobs.md) |
 | Ray cluster setup, actor hierarchy, placement groups | [docs/ray.md](docs/ray.md) |
 | Pipeline bottlenecks, slow steps, throughput analysis | [docs/performance_metrics.md](docs/performance_metrics.md) |
+
+## Citation
+
+If you use TorchSpec in your research, please cite:
+
+```bibtex
+@misc{wang2026torchspecframeworkdisaggregatedspeculative,
+      title={TorchSpec: A Framework for Disaggregated Speculative Decode Training},
+      author={Yubo Wang and Yinghui Liu and Qingyang Wu and Doğaç Eldenk and Yineng Zhang},
+      year={2026},
+      eprint={2612.40677},
+      archivePrefix={arXiv},
+      primaryClass={cs.DC},
+      url={https://arxiv.org/abs/2612.40677},
+}
+```
