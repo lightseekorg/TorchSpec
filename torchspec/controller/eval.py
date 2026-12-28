@@ -244,7 +244,11 @@ def run_eval(step: int, train_group, eval_enabled: bool) -> dict:
 
 
 class TrainingCollapsed(RuntimeError):
-    """An evaluation crossed a limit, so the run stopped. Its earlier checkpoints are still there."""
+    """An evaluation crossed a limit, so the run stopped.
+
+    Its earlier checkpoints are still there. Only the checkpoint of the last step is saved before its
+    evaluation, so that one can have the collapsed weights, and then it has no score.
+    """
 
 
 class CollapseGuard:
@@ -264,6 +268,9 @@ class CollapseGuard:
         self._path = None
         if args.checkpoint_dir:
             self._path = Path(args.checkpoint_dir).expanduser() / _EVAL_BASELINE
+        self._load_path = self._path
+        if getattr(args, "load_path", None):
+            self._load_path = Path(args.load_path).expanduser() / _EVAL_BASELINE
         self.baseline: float | None = None
 
     def start(self, start_step: int, evaluate) -> None:
@@ -273,13 +280,16 @@ class CollapseGuard:
         if start_step == 0:
             evaluate(0)
             return
-        saved = _read_checkpoint_metadata(self._path) if self._path else {}
+        saved = _read_checkpoint_metadata(self._load_path) if self._load_path else {}
         self.baseline = saved.get("eval/accept_len")
+        if self.baseline is not None and self._path not in (None, self._load_path):
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            _write_checkpoint_metadata(self._path, saved)  # For the next resume from there.
         if self.baseline is None:
             logger.warning(
                 "No accept length of the initial weights at %s, so training.max_accept_len_drop "
                 "compares with the next evaluation instead",
-                self._path,
+                self._load_path,
             )
 
     def check(self, step: int, metrics: dict) -> None:

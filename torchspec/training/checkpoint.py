@@ -372,6 +372,11 @@ def resolve_resume_model_dir(args: Any) -> Path | None:
     return model_dir
 
 
+def _peak_rates(actor: Any) -> list[float]:
+    common = actor.lr_scheduler.max_lr
+    return [g.get("max_lr", common) for g in actor.lr_scheduler.optimizer.param_groups]
+
+
 def load(actor: Any) -> dict[str, Any] | None:
     """Load checkpoint from disk.
 
@@ -402,6 +407,7 @@ def load(actor: Any) -> dict[str, Any] | None:
 
     # Keep optimizer/LR state out of continual training so it starts fresh.
     load_optimizer = not continual_training and hasattr(actor, "optimizer")
+    configured_rates = _peak_rates(actor) if hasattr(actor, "lr_scheduler") else None
     if load_optimizer and optimizer_dir.exists():
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
@@ -413,7 +419,7 @@ def load(actor: Any) -> dict[str, Any] | None:
             )
             dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir), planner=planner)
             logger.info(f"Loaded optimizer from {optimizer_dir}")
-        except Exception as e:
+        except (Exception, dcp.CheckpointException) as e:
             # The model is already restored but the fp32 masters still hold their pre-load
             # values, and the first step would copy those back over the loaded weights.
             raise RuntimeError(
@@ -445,6 +451,14 @@ def load(actor: Any) -> dict[str, Any] | None:
     elif hasattr(actor, "lr_scheduler"):
         logger.info(
             f"LR scheduler checkpoint not found at {lr_scheduler_dir}, skipping LR scheduler load."
+        )
+
+    if configured_rates is not None and _peak_rates(actor) != configured_rates:
+        logger.warning(
+            "This resume keeps the peak learning rates of the checkpoint, %s, and not the configured "
+            "ones, %s. To train at other rates, start a new run",
+            _peak_rates(actor),
+            configured_rates,
         )
 
     rng_state = None

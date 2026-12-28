@@ -78,11 +78,25 @@ def test_routed_experts_train_at_their_own_rate():
     assert rates[1] == pytest.approx(10 * rates[0])
 
 
+def test_the_minimum_rate_of_experts_is_scaled_too():
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    experts = list(model[1].parameters())
+    settings = dict(min_lr=0.005, decay_style="linear")
+    optimizer = _optimizer(model, expert_params=experts, expert_lr_multiplier=0.1, **settings)
+    for step in range(12):
+        _step(model, optimizer, seed=step)
+        common, expert = (group["lr"] for group in optimizer.optimizer.param_groups)
+        assert expert == pytest.approx(0.1 * common)
+    assert common == pytest.approx(0.005)
+
+
 def test_a_multiplier_needs_routed_experts():
     with pytest.raises(ValueError, match="has no routed experts"):
         _optimizer(torch.nn.Linear(4, 4), expert_lr_multiplier=10)
     with pytest.raises(ValueError, match="must be positive"):
         _optimizer(torch.nn.Linear(4, 4), expert_lr_multiplier=0)
+    with pytest.raises(ValueError, match="positive and finite"):
+        _optimizer(torch.nn.Linear(4, 4), expert_lr_multiplier=float("inf"))
 
 
 def test_fp32_weights_have_no_second_copy_and_train_the_same():
@@ -105,6 +119,16 @@ def test_fp32_weights_have_no_second_copy_and_train_the_same():
     _step(model, optimizer)
     for p, master in zip(model.parameters(), masters, strict=True):
         torch.testing.assert_close(p.detach(), master.detach().to(p.dtype))
+
+
+def test_the_norm_of_all_gradients_is_clipped():
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 8).bfloat16())
+    optimizer = _optimizer(model, max_grad_norm=0.5)
+    _step(model, optimizer)
+    # After one step the first moment is 0.1 times the gradient that AdamW got.
+    moments = [optimizer.optimizer.state[p]["exp_avg"] for p in optimizer.fp32_params]
+    norm = torch.stack([(10 * m).norm() for m in moments]).norm()
+    assert norm == pytest.approx(0.5, rel=1e-3)
 
 
 def test_a_non_finite_gradient_changes_no_weight():

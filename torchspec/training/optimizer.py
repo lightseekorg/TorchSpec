@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import math
+
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
@@ -69,7 +71,7 @@ class BF16Optimizer:
         for mp in self.fp32_params:
             mp.requires_grad = True
         self.optimizer = torch.optim.AdamW(
-            self._param_groups(lr, expert_params, expert_lr_multiplier),
+            self._param_groups(lr, min_lr, expert_params, expert_lr_multiplier),
             lr=lr,
             weight_decay=weight_decay,
             fused=True,
@@ -89,13 +91,13 @@ class BF16Optimizer:
             wsd_decay_style=wsd_decay_style,
         )
 
-    def _param_groups(self, lr, expert_params, expert_lr_multiplier):
+    def _param_groups(self, lr, min_lr, expert_params, expert_lr_multiplier):
         """One group, or a second one for experts that train at another learning rate."""
         if expert_lr_multiplier == 1.0:
             return self.fp32_params
-        if not expert_lr_multiplier > 0:
+        if not 0 < expert_lr_multiplier < math.inf:
             raise ValueError(
-                f"The expert LR multiplier must be positive, got {expert_lr_multiplier}"
+                f"The expert LR multiplier must be positive and finite, got {expert_lr_multiplier}"
             )
         expert_ids = {id(p) for p in expert_params}
         groups = ([], [])
@@ -105,10 +107,14 @@ class BF16Optimizer:
             raise ValueError(
                 "training.moe_expert_lr_multiplier is set, but the draft has no routed experts"
             )
-        # The scheduler takes the ``max_lr`` of a group instead of the common one.
+        # The scheduler takes ``max_lr`` and ``min_lr`` of a group instead of the common ones.
         return [
             {"params": groups[0]},
-            {"params": groups[1], "max_lr": lr * expert_lr_multiplier},
+            {
+                "params": groups[1],
+                "max_lr": lr * expert_lr_multiplier,
+                "min_lr": min_lr * expert_lr_multiplier,
+            },
         ]
 
     def step(self, closure=None):

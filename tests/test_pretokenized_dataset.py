@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from datasets import IterableDataset
 
 from torchspec.data.dataset import (
     _is_pretokenized_dataset,
@@ -175,6 +176,12 @@ def test_json_lines_bypass_rendering_end_to_end(tmp_path):
 
     assert [row["data_id"] for row in loaded] == ["a", "b"]
     assert loaded[0]["packed_loss_mask"] == "2,2,1"
+
+
+@pytest.mark.parametrize("extra", [{}, {"loss_mask": [0, 1]}])
+def test_json_conversations_that_also_have_ids_are_still_rendered(extra):
+    rows = [{"conversations": [], "input_ids": [1, 2], **extra}]
+    assert not _is_pretokenized_dataset(IterableDataset.from_generator(lambda: iter(rows)))
 
 
 def test_pretokenized_dataset_rejects_deferred_tokenization(tmp_path):

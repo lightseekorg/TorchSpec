@@ -896,6 +896,13 @@ def test_a_failed_eval_does_not_lose_the_final_checkpoint(tmp_path):
     assert inference.saved_steps == [1]
 
 
+def test_a_collapse_at_the_final_checkpoint_is_the_reported_error(tmp_path):
+    collapsed = eval_utils.TrainingCollapsed("below the limit")
+    with mock.patch("torchspec.controller.loop.run_eval", side_effect=collapsed):
+        with pytest.raises(eval_utils.TrainingCollapsed, match="below the limit"):
+            _train_with(_Inference([4, 0, 0]), num_steps=5, checkpoint_dir=str(tmp_path))
+
+
 def test_checkpoint_rotation_does_not_count_an_unfinished_checkpoint(tmp_path):
     for iteration in (6, 8, 11):
         (tmp_path / f"iter_{iteration:07d}").mkdir()
@@ -929,6 +936,17 @@ def test_a_run_that_falls_below_its_initial_weights_stops(tmp_path):
 
 def _guard(root, enabled=True, **limits):
     return eval_utils.CollapseGuard(SimpleNamespace(checkpoint_dir=str(root), **limits), enabled)
+
+
+def test_a_resume_into_another_directory_keeps_the_initial_score(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _guard(old, max_accept_len_drop=0.05).check(0, {"eval/accept_len": 3.0})
+    _guard(new, max_accept_len_drop=0.05).check(0, {"eval/accept_len": 2.0})  # Another run.
+    for load_path in (old, new):  # Then a resume from the new directory.
+        guard = _guard(new, max_accept_len_drop=0.05, load_path=str(load_path))
+        guard.start(5, evaluate=None)
+        with pytest.raises(eval_utils.TrainingCollapsed, match="below 3.000"):
+            guard.check(5, {"eval/accept_len": 2.9})
 
 
 def test_a_guard_stops_on_unbalanced_experts(tmp_path):

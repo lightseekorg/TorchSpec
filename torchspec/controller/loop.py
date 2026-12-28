@@ -382,6 +382,8 @@ def training_loop(
                                         evaluate,
                                         best_eval_score,
                                     )
+                                except eval_utils.TrainingCollapsed:
+                                    raise  # More samples would not help this run.
                                 except Exception:
                                     logger.exception(
                                         f"Failed to save or evaluate the final checkpoint at step "

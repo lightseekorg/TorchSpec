@@ -183,6 +183,29 @@ def test_cpu_checkpoint_resume(cpu_checkpoint_dir, expert_lr):
     _round_trip(cpu_checkpoint_dir, torch.device("cpu"), expert_lr=expert_lr)
 
 
+@pytest.mark.parametrize("expert_lr", [10.0, 2.0])
+def test_a_resume_warns_that_it_keeps_the_saved_rates(cpu_checkpoint_dir, expert_lr):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device, expert_lr=10.0)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    other = _make_trainer(cpu_checkpoint_dir, device, expert_lr=expert_lr)
+    with patch.object(checkpoint.logger, "warning") as warning:
+        checkpoint.load(other)
+    warned = any("keeps the peak learning rates" in call.args[0] for call in warning.call_args_list)
+    assert warned == (expert_lr != 10.0)
+
+
+def test_another_expert_multiplier_is_refused_with_advice(cpu_checkpoint_dir):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    other = _make_trainer(cpu_checkpoint_dir, device, expert_lr=10.0)
+    with pytest.raises(RuntimeError, match="training.continual_training=true"):
+        checkpoint.load(other)
+
+
 def test_model_only_checkpoint_requires_continual_training(cpu_checkpoint_dir):
     device = torch.device("cpu")
     trained = _make_trainer(cpu_checkpoint_dir, device)
