@@ -14,11 +14,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  image:
+    name: Read the CI image name
+    # Only the cluster knows which image the tests will use.
+    runs-on: ${{ vars.TORCHSPEC_GPU_DISPATCHER_LABEL }}
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.read.outputs.name }}
+    steps:
+      - name: Read the image name
+        id: read
+        env:
+          TORCHSPEC_CI_IMAGE: ${{ secrets.TORCHSPEC_CI_IMAGE }}
+        run: |
+          set -euo pipefail
+          # The secret names a link that moves to each new image. The file it points at is
+          # named after the image digest.
+          image="$(readlink -e -- "${TORCHSPEC_CI_IMAGE}")" || image=""
+          echo "name=${image##*/}" >> "$GITHUB_OUTPUT"
+
   changes:
-    name: Check recent code changes
+    name: Check for a new image or recent code changes
+    needs: image
     runs-on: ubuntu-latest
     outputs:
       should_run: ${{ steps.detect.outputs.should_run }}
+      image_tested: ${{ steps.tested.outputs.cache-hit }}
     steps:
       - name: Checkout main history
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
@@ -26,14 +47,35 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Detect relevant changes in the preceding 24 hours
+      # The record job saves this entry after the tests pass. If GitHub evicts it, the only
+      # cost is one extra test run.
+      - name: Look up whether this image passed before
+        id: tested
+        if: needs.image.outputs.name != ''
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5
+        with:
+          path: tested-image.txt
+          key: gpu-nightly-tested-${{ needs.image.outputs.name }}
+          lookup-only: true
+
+      - name: Detect a new image or changes in the preceding 24 hours
         id: detect
         shell: bash
+        env:
+          IMAGE_NAME: ${{ needs.image.outputs.name }}
+          IMAGE_TESTED: ${{ steps.tested.outputs.cache-hit }}
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == workflow_dispatch ]]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             echo "Manual dispatch forces the nightly integration." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ "${IMAGE_TESTED}" != true ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "No passing nightly run recorded for image ${IMAGE_NAME:-(name unreadable)}." \
+              >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -48,7 +90,7 @@ jobs:
           )
           if ((${#changed_files[@]} == 0)); then
             echo "should_run=false" >> "$GITHUB_OUTPUT"
-            echo "No relevant code changed in the preceding 24 hours; GPU integration skipped." \
+            echo "Image already tested and no relevant code changed in 24 hours; GPU integration skipped." \
               >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -165,3 +207,20 @@ jobs:
           name: nightly-gpu-4gpu-pp-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/slurm-report
           if-no-files-found: warn
+
+  record:
+    name: Record the tested image
+    needs: [image, changes, integration, pp_convergence]
+    if: needs.image.outputs.name != '' && needs.changes.outputs.image_tested != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the image name
+        env:
+          IMAGE_NAME: ${{ needs.image.outputs.name }}
+        run: echo "${IMAGE_NAME}" > tested-image.txt
+
+      - name: Save the record
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25  # v5
+        with:
+          path: tested-image.txt
+          key: gpu-nightly-tested-${{ needs.image.outputs.name }}
