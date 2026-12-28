@@ -21,6 +21,7 @@ from torchspec.models.draft.keymap import to_export_keys
 from torchspec.models.draft.moe import DraftMoE, update_router_biases
 from torchspec.models.dspark import DSparkModel
 from torchspec.training.checkpoint import ModelState, load_initial_dflash_weights
+from torchspec.utils.logging import logger
 
 H, V, S, BLOCK, ANCHORS, TOP_K = 64, 128, 40, 4, 8, 2
 MLA = dict(q_lora_rank=16, kv_lora_rank=16, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=16)
@@ -147,7 +148,7 @@ def test_resume_restores_the_router_bias(arch, tmp_path):
 def test_dense_warm_start_keeps_the_dense_output(arch, tmp_path, caplog):
     dense, moe = build(arch, moe={}).eval(), build(arch, seed=1).eval()
     save_file(to_export_keys(dense.draft_model.state_dict()), tmp_path / "model.safetensors")
-    with caplog.at_level("INFO"):
+    with caplog.at_level("INFO", logger=logger.name):
         load_initial_dflash_weights(moe.draft_model, str(tmp_path))
     retained = caplog.text.split("retained initialization for")[1]
     assert "layers.1.mlp.experts.w13_weight" in retained and "shared_experts" not in retained
