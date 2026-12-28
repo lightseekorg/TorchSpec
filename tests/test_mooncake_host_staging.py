@@ -49,12 +49,17 @@ class _GpuTensor(torch.Tensor):
         self.meta = meta
         self.on_cpu = on_cpu
 
-    # A CPU build of PyTorch cannot run these three on a CUDA tensor.
+    # A CPU build of PyTorch cannot run these four on a CUDA tensor.
     def __getitem__(self, index):
         return self.gpu.queue(operator.getitem, (self, index), {})
 
     def contiguous(self):
         return self.gpu.queue(torch.Tensor.contiguous, (self,), {})
+
+    def copy_(self, source, non_blocking=False):
+        self.gpu.queue(torch.Tensor.copy_, (self, source), {})
+        self.gpu.check_upload(source, non_blocking)
+        return self
 
     def record_stream(self, stream):
         pass
@@ -155,10 +160,16 @@ class LateGpu(TorchDispatchMode):
             return target
 
         out = self.queue(func, args, kwargs)
-        if name == "_to_copy" and not isinstance(args[0], _GpuTensor):
-            if not (kwargs.get("non_blocking") and args[0].data_ptr() in self._pinned):
-                self._wait("blocking copy to the GPU")
+        if name == "_to_copy":
+            self.check_upload(args[0], kwargs.get("non_blocking"))
         return out
+
+    def check_upload(self, source, non_blocking):
+        """Only a pinned, non-blocking copy from the CPU lets the CPU go on."""
+        if isinstance(source, _GpuTensor):
+            return
+        if not (non_blocking and source.data_ptr() in self._pinned):
+            self._wait("blocking copy to the GPU")
 
     def queue(self, func, args, kwargs):
         """Queue ``func`` on the current stream. Only the result's shape is known yet."""
@@ -303,18 +314,22 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("padded", [False, True], ids=["packed", "padded"])
-@pytest.mark.parametrize("split", [False, True], ids=["one_put", "several_puts"])
-@pytest.mark.parametrize("case", CASES)
-def test_host_staging_publishes_without_waiting_for_the_gpu(monkeypatch, case, split, padded):
-    steps = CASES[case]
+@pytest.fixture
+def gpu(monkeypatch):
     gpu = LateGpu()
     monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: None)
     monkeypatch.setattr(torch.cuda, "Event", gpu.event)
     monkeypatch.setattr(torch.cuda, "stream", gpu.stream)
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch, "tensor", gpu.tensor)
+    return gpu
 
+
+@pytest.mark.parametrize("padded", [False, True], ids=["packed", "padded"])
+@pytest.mark.parametrize("split", [False, True], ids=["one_put", "several_puts"])
+@pytest.mark.parametrize("case", CASES)
+def test_host_staging_publishes_without_waiting_for_the_gpu(gpu, case, split, padded):
+    steps = CASES[case]
     pages = _cache(padded)
     cache = _GpuTensor(gpu, pages.to("meta"), pages)
     raw_store = _RawStore()
@@ -365,4 +380,32 @@ def test_gpu_direct_publishes_the_same_bytes(monkeypatch, case, registered, padd
         pages.fill_(-2.0)
 
     assert synchronized
+    assert raw_store.objects == _expected([request for step in CASES[case] for request in step])
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_send_buffer_waits_only_before_the_put(monkeypatch, gpu, case):
+    """The send buffer needs one wait per put, not one per layer."""
+    sync = SimpleNamespace(synchronize=lambda: gpu._wait("before the put"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: sync)
+    pages = _cache(padded=False)
+    raw_store = _RawStore()
+    connector = _connector(_GpuTensor(gpu, pages.to("meta"), pages), raw_store)
+    memory = torch.zeros(1 << 20, dtype=torch.uint8)
+    buffer = GPUSendBuffer(memory.numel(), device="cuda:0")
+    buffer._tensor = _GpuTensor(gpu, memory.to("meta"), memory)
+    buffer._ptr = memory.data_ptr()
+    buffer._initialized = True
+    store = connector._mooncake_store
+    store._gpu_direct_available = True
+    store._gpu_send_buffer = buffer
+
+    with gpu:
+        for requests in CASES[case]:
+            for req_id, num_tokens, blocks, _ in requests:
+                gpu.launch(lambda args=(req_id, num_tokens, blocks): _write(pages, *args))
+            _finish(connector, requests)
+            gpu.launch(lambda: pages.fill_(-2.0))
+
+    assert gpu.waits == ["before the put"] * len(CASES[case])
     assert raw_store.objects == _expected([request for step in CASES[case] for request in step])
