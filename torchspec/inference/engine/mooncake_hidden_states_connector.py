@@ -104,9 +104,13 @@ def _slot_mapping_from_block_ids(
     device: torch.device,
 ) -> torch.Tensor:
     """Compute a complete slot mapping from finished-request block IDs."""
-    block_ids_gpu = torch.tensor(block_ids, dtype=torch.int64, device=device)
+    ids = torch.tensor(block_ids, dtype=torch.int64)
+    if device.type == "cuda":
+        # A blocking copy would wait for every forward step already queued on the
+        # GPU. PyTorch keeps the pinned memory until the copy has finished.
+        ids = ids.pin_memory().to(device, non_blocking=True)
     offsets = torch.arange(page_size, dtype=torch.int64, device=device)
-    return (block_ids_gpu.unsqueeze(1) * page_size + offsets).flatten()[:num_tokens]
+    return (ids.unsqueeze(1) * page_size + offsets).flatten()[:num_tokens]
 
 
 def _cache_registration_nbytes(cache: torch.Tensor) -> int:
@@ -511,7 +515,6 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if hidden_states_3d.dtype != torch.bfloat16:
             hidden_states_3d = hidden_states_3d.to(torch.bfloat16)
-        input_ids = pending.token_ids.to(hidden_states_3d.device)
         mooncake_key = _sanitize_mooncake_key(pending.req_id)
 
         tensors: list[tuple[str, torch.Tensor]] = []
@@ -520,7 +523,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             tensors.extend(
                 [
                     (f"{layer_key}_hs", hidden_states_3d[:, position, :]),
-                    (f"{layer_key}_ids", input_ids),
+                    # Stays on the CPU: a copy to the GPU would wait for the
+                    # forward steps queued there.
+                    (f"{layer_key}_ids", pending.token_ids),
                 ]
             )
         return tensors
