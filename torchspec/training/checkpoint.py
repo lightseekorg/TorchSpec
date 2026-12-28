@@ -273,7 +273,9 @@ def _load_initial_weights(
             f"missing={sorted(missing)}, unexpected={sorted(unexpected)}, "
             f"shape_mismatch={sorted(mismatched)}"
         )
-    # Validate before modifying the model. Retain only explicitly allowed initialization.
+    # Validate before modifying the model. Retain only explicitly allowed initialization, and the
+    # routed experts that upcycling a dense MLP leaves as the model initialized them.
+    tensors = {key: value for key, value in tensors.items() if value is not expected[key]}
     retained = set(expected) - set(tensors)
     draft_model.load_state_dict({**expected, **tensors}, strict=True)
     logger.info(

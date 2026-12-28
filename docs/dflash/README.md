@@ -270,7 +270,7 @@ with a DeepSeek-V3-style MoE. Add this to the draft config:
 "n_routed_experts": 32,
 "num_experts_per_tok": 2,
 "moe_intermediate_size": 2048,
-"n_shared_experts": 2
+"n_shared_experts": 6
 ```
 
 > **No inference engine loads these drafts yet.** They can be trained, evaluated and resumed in
@@ -283,8 +283,9 @@ with a DeepSeek-V3-style MoE. Add this to the draft config:
   expert moves by `expert_bias_update_rate` (default 0.001, 0 freezes it) towards equal load. Tokens
   of unused anchor slots do not count.
 - To start from a dense draft and keep its output, set `n_shared_experts * moe_intermediate_size`
-  equal to its `intermediate_size`. Both `model.initial_draft_model_path` and
-  `tools/convert_to_torchspec.py` then copy each dense MLP into the shared expert.
+  equal to its `intermediate_size` (6 * 2048 = 12288 above, as in the default DFlash config). Both
+  `model.initial_draft_model_path` and `tools/convert_to_torchspec.py` then copy each dense MLP into
+  the shared expert.
 - Only the `sparse_swiglu` layout with SiLU is supported, and every layer gets a MoE.
 
 ---

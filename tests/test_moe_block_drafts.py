@@ -144,10 +144,13 @@ def test_resume_restores_the_router_bias(arch, tmp_path):
 
 
 @every_draft
-def test_dense_warm_start_keeps_the_dense_output(arch, tmp_path):
+def test_dense_warm_start_keeps_the_dense_output(arch, tmp_path, caplog):
     dense, moe = build(arch, moe={}).eval(), build(arch, seed=1).eval()
     save_file(to_export_keys(dense.draft_model.state_dict()), tmp_path / "model.safetensors")
-    load_initial_dflash_weights(moe.draft_model, str(tmp_path))
+    with caplog.at_level("INFO"):
+        load_initial_dflash_weights(moe.draft_model, str(tmp_path))
+    retained = caplog.text.split("retained initialization for")[1]
+    assert "layers.1.mlp.experts.w13_weight" in retained and "shared_experts" not in retained
     data = batch()
     with torch.no_grad():
         for expected, got in zip(dense(**data)[2:5], moe(**data)[2:5]):
