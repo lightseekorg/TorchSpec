@@ -496,6 +496,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         block_mask=None,
         *,
         position_span: int | None = None,
+        token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -514,7 +515,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         residual = draft_hidden
         draft_hidden = self.post_attention_layernorm(draft_hidden)
         draft_hidden, mlp_kernel = self.mlp_conv.prepare(draft_hidden)
-        draft_hidden = self.mlp(draft_hidden)
+        draft_hidden = self.mlp(draft_hidden, token_mask)
         draft_hidden = self.mlp_conv.finish(draft_hidden, mlp_kernel)
         return residual + draft_hidden
 
@@ -553,6 +554,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         noise_embedding: torch.Tensor | None = None,
         *,
         position_span: int | None = None,
+        token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if noise_embedding is None:
             noise_embedding = self.embed_tokens(draft_input_ids)
@@ -566,4 +568,5 @@ class DFlash2DraftModel(DFlashDraftModel):
             block_mask=block_mask,
             noise_embedding=noise_embedding,
             position_span=position_span,
+            token_mask=token_mask,
         )

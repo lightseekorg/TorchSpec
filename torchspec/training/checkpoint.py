@@ -36,7 +36,7 @@ from torchspec.models.draft.base import Eagle3DraftModel
 from torchspec.models.draft.dflash2 import DFlash2DraftModel
 from torchspec.models.draft.dspark import DSparkDraftModel
 from torchspec.models.draft.keymap import to_internal_keys
-from torchspec.models.draft.moe import stack_latent_experts
+from torchspec.models.draft.moe import stack_latent_experts, upcycle_dense_mlps
 from torchspec.utils.distributed import get_gloo_group
 from torchspec.utils.logging import logger
 
@@ -232,18 +232,6 @@ def _upgrade_to_eagle4(tensors: dict, expected: dict) -> dict:
         tensors.update(zip(qkv, projected.split(sizes)))
         tensors["midlayer.pre_attention_layernorm.weight"] = torch.ones(rank)
 
-    # MoE: routed experts keep their no-op init (zero down projections) and a shared expert as
-    # wide as the dense MLP takes it over. A latent MoE cannot reuse it and starts fresh.
-    dense = [f"layers.0.mlp.{p}_proj.weight" for p in ("gate", "up", "down")]
-    if "midlayer.mlp.gate.weight" in expected and dense[0] in tensors:
-        mlp = {
-            k.replace("layers.0.mlp.", "midlayer.mlp.shared_experts."): tensors.pop(k)
-            for k in dense
-        }
-        tensors.update({k: v for k, v in expected.items() if k.startswith("midlayer.mlp.")})
-        if all(k in expected and expected[k].shape == v.shape for k, v in mlp.items()):
-            tensors.update(mlp)
-
     return tensors
 
 
@@ -263,6 +251,7 @@ def _load_initial_weights(
         tensors = to_internal_keys({key: f.get_tensor(key) for key in f.keys()}, expected)
     if upgrade is not None:
         tensors = upgrade(tensors, expected)
+    tensors = upcycle_dense_mlps(tensors, expected)
 
     present_upgrade = upgrade_keys.intersection(tensors)
     if present_upgrade and present_upgrade != upgrade_keys:

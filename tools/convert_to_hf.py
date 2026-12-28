@@ -62,7 +62,7 @@ from typing_extensions import override
 from torchspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
 from torchspec.models.draft.dflash2 import dflash2_config_for_serving
 from torchspec.models.draft.keymap import DRAFT_WEIGHT_KEY_REMAP
-from torchspec.models.draft.moe import split_latent_experts
+from torchspec.models.draft.moe import refuse_moe_serving, split_latent_experts
 
 logging.basicConfig(
     level=logging.INFO,
@@ -511,6 +511,7 @@ def _convert_fsdp_to_hf(
     cache_dir: Optional[str] = None,
 ) -> None:
     config = AutoDraftModelConfig.from_file(config_path)
+    refuse_moe_serving(config)
     with open(config_path) as f:
         raw_config = json.load(f)
     vocab_size = raw_config["vocab_size"]

@@ -57,6 +57,7 @@ from convert_to_hf import _EmptyStateDictLoadPlanner, _WrappedStorageReader  # n
 
 from torchspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel  # noqa: E402
 from torchspec.models.draft.keymap import DRAFT_WEIGHT_KEY_REMAP  # noqa: E402
+from torchspec.models.draft.moe import upcycle_dense_mlps  # noqa: E402
 from torchspec.training.checkpoint import ModelState  # noqa: E402
 
 
@@ -179,7 +180,7 @@ def main():
     model_keys = set(model.state_dict().keys())
 
     raw, src = _load_flat(args.input)
-    remapped = _remap_to_model(raw, model_keys)
+    remapped = upcycle_dense_mlps(_remap_to_model(raw, model_keys), model.state_dict())
     matched = {k: v.to(dtype) for k, v in remapped.items() if k in model_keys}
     result = model.load_state_dict(matched, strict=False)
 

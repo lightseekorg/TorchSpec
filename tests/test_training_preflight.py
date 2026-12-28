@@ -1085,6 +1085,23 @@ def test_dspark_rejects_negative_loss_weight_in_preflight(monkeypatch):
         )
 
 
+def test_dspark_moe_warns_that_no_engine_loads_it_and_refuses_live_decode(monkeypatch, tmp_path):
+    monkeypatch.chdir(ROOT)
+    recipe = "configs/sglang_qwen3_8b_dspark.yaml"
+    dense = json.loads(Path("torchspec/config/dspark_draft_config.json").read_text())
+    moe = dict(enable_moe=True, n_routed_experts=8, num_experts_per_tok=2)
+    config = {**dense, **moe, "moe_intermediate_size": 64}
+    path = tmp_path / "draft.json"
+    path.write_text(json.dumps(config))
+    cli_args = [f"model.draft_model_config={path}"]
+    _, _, report = resolve_and_validate_config(config_path=recipe, cli_args=cli_args)
+    assert any("No inference engine loads a DSpark draft" in w for w in report.warnings)
+    with pytest.raises(ValueError, match="No inference engine loads"):
+        resolve_and_validate_config(
+            config_path=recipe, cli_args=[*cli_args, "training.train_with_decode=true"]
+        )
+
+
 def test_dspark_rejects_confidence_only_weight_when_confidence_head_disabled():
     draft = _make_small_dspark_draft(
         enable_confidence_head=False,

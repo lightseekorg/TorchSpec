@@ -28,10 +28,10 @@ import torch.nn.functional as F
 from transformers import LlamaConfig
 
 from torchspec.models.draft.auto import AutoDraftModelConfig, AutoEagle3DraftModel
-from torchspec.models.draft.dflash import DFlashDraftModel
 from torchspec.models.draft.moe import (
     LATENT_MOE,
     DraftMoE,
+    build_mlp,
     split_latent_experts,
     stack_latent_experts,
     update_router_biases,
@@ -154,6 +154,16 @@ class TestDraftMoE(unittest.TestCase):
         self.assertTrue(torch.equal(step.sign(), (load.float().mean() - load).sign()))
         self.assertEqual(int(moe.gate.load.sum()), 0)
 
+    def test_masked_tokens_are_routed_but_not_counted(self):
+        moe = _moe(n_group=1, topk_group=1).train()
+        x, mask = torch.randn(2, 6, 32), torch.tensor([[True] * 4 + [False] * 2, [False] * 6])
+        moe(x[:1, :4])
+        expected = moe.gate.load.clone()
+        moe.gate.load.zero_()
+        out = moe(x, mask)
+        self.assertTrue(torch.equal(moe.gate.load, expected))
+        torch.testing.assert_close(out, moe.eval()(x))
+
     def test_routers_step_together_with_one_all_reduce(self):
         # Two ranks whose summed loads tip the balance the other way from the local ones.
         layers = torch.nn.ModuleList([_moe(), _moe()])
@@ -211,8 +221,7 @@ _DRAFT = dict(
     mask_token_id=1,
 )
 _MLA = dict(q_lora_rank=16, kv_lora_rank=16, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=16)
-_DENSE_ONLY = {
-    "Eagle3DeepseekV2ForCausalLM": _MLA,
+_BLOCK_DRAFTS = {
     "DFlashDraftModel": {},
     "DFlash2DraftModel": dict(block_size=4, selector_rank=8),
     "Qwen3DSparkModel": dict(markov_rank=8),
@@ -226,25 +235,35 @@ class TestMoEConfig(unittest.TestCase):
             {"architectures": [architecture], **_DRAFT, **overrides}
         )
 
-    def test_dense_only_drafts_refuse_enable_moe(self):
+    def test_mla_eagle_refuses_enable_moe(self):
+        architecture = "Eagle3DeepseekV2ForCausalLM"
         moe = {k: v for k, v in _MOE.items() if k != "hidden_size"}
-        for architecture, extra in _DENSE_ONLY.items():
-            with self.subTest(architecture=architecture):
-                with self.assertRaisesRegex(ValueError, "enable_moe is not supported"):
-                    self._load(architecture, **extra, **moe)
-                # A config object that skipped AutoDraftModelConfig is caught by the layer.
-                config = self._load(architecture, **extra)
-                AutoEagle3DraftModel.from_config(config)
-                config.enable_moe = True
-                with self.assertRaisesRegex(ValueError, "enable_moe is not supported"):
-                    AutoEagle3DraftModel.from_config(config)
-
-    def test_a_dflash_draft_built_from_a_llama_config_refuses_enable_moe(self):
-        config = dict(vocab_size=64, intermediate_size=64, num_hidden_layers=1, num_target_layers=1)
-        config.update(num_attention_heads=4, num_key_value_heads=2)
-        DFlashDraftModel(LlamaConfig(**config, hidden_size=32))
         with self.assertRaisesRegex(ValueError, "enable_moe is not supported"):
-            DFlashDraftModel(LlamaConfig(**config, **_MOE))
+            self._load(architecture, **_MLA, **moe)
+        # A config object that skipped AutoDraftModelConfig is caught by the layer.
+        config = self._load(architecture, **_MLA)
+        AutoEagle3DraftModel.from_config(config)
+        config.enable_moe = True
+        with self.assertRaisesRegex(ValueError, "enable_moe is not supported"):
+            AutoEagle3DraftModel.from_config(config)
+
+    def test_a_layer_that_did_not_opt_in_refuses_enable_moe(self):
+        with self.assertRaisesRegex(ValueError, "decoder layers that use Identity"):
+            build_mlp(LlamaConfig(**_MOE), torch.nn.Identity)
+
+    def test_block_drafts_refuse_settings_they_would_ignore(self):
+        moe = {k: v for k, v in _MOE.items() if k != "hidden_size"}
+        latent = {k: v for k, v in _LATENT.items() if k not in ("hidden_size", "hidden_act")}
+        for architecture, extra in _BLOCK_DRAFTS.items():
+            self._load(architecture, **extra, **moe, first_k_dense_replace=0, moe_layer_freq=1)
+            for overrides, message in (
+                (latent, "only supported for EAGLE drafts"),
+                ({"first_k_dense_replace": 1}, "every draft layer gets a MoE"),
+                ({"moe_layer_freq": 2}, "every draft layer gets a MoE"),
+            ):
+                with self.subTest(architecture=architecture, **overrides):
+                    with self.assertRaisesRegex(ValueError, message):
+                        self._load(architecture, **{**extra, **moe, **overrides})
 
     def test_invalid_settings_are_refused(self):
         self._load("LlamaForCausalLMEagle4", **_MOE)
@@ -278,7 +297,7 @@ class TestMoEConfig(unittest.TestCase):
     def test_expert_sizes_without_the_switch_stay_dense(self):
         moe = {k: v for k, v in _MOE.items() if k not in ("hidden_size", "enable_moe")}
         for architecture in ("LlamaForCausalLMEagle3", "Eagle3DeepseekV2ForCausalLM"):
-            extra = _DENSE_ONLY.get(architecture, {})
+            extra = _MLA if "Deepseek" in architecture else {}
             draft = AutoEagle3DraftModel.from_config(self._load(architecture, **extra, **moe))
             self.assertNotIsInstance(draft.midlayer.mlp, DraftMoE)
 

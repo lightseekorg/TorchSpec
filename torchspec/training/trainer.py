@@ -40,7 +40,7 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.data.utils import DataCollatorWithPadding
-from torchspec.models.draft.moe import update_router_biases
+from torchspec.models.draft.moe import refuse_moe_serving, update_router_biases
 from torchspec.training import checkpoint
 from torchspec.training.data_fetcher import MooncakeDataFetcher, PrefetchedDataFetcher
 from torchspec.training.fsdp import init_empty_weights
@@ -558,11 +558,12 @@ class Trainer(abc.ABC):
 
     def save_draft_model_for_serving(self, output_dir: str) -> None:
         """Save draft model in HuggingFace format for serving update."""
-        os.makedirs(output_dir, exist_ok=True)
-
         model = self.draft_model
         if hasattr(model, "module"):
             model = model.module
+        refuse_moe_serving(getattr(model, "config", None))
+        os.makedirs(output_dir, exist_ok=True)
+
         custom_schema = hasattr(model, "config_for_serving") or hasattr(
             model, "state_dict_for_serving"
         )
