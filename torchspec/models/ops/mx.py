@@ -27,7 +27,8 @@ bytes, signed zeros included. Codes and scales are returned as raw ``uint8``; a 
 another label for the same bytes, such as ``int8`` or ``float8_e4m3fn``, can ``view`` them.
 
 Weights are finite, so both directions raise ``ValueError`` on NaN and overflow. Encoding also
-refuses magnitudes above 2^127, which could round to 2^128.
+refuses magnitudes above 2^127, which could round to 2^128. Results below 2^-126 are subnormal and
+are lost under ``torch.set_flush_denormal(True)``.
 """
 
 import math
@@ -94,6 +95,7 @@ class MXFormat:
 MX_FORMATS = {
     "mxfp4": MXFormat("e2m1", (1, 32), 6.0, 7.0, partial_blocks=False),
     "mxfp8": MXFormat("e4m3", (1, 32), 448.0, 464.0, partial_blocks=False),
+    # DeepSeek-V3 checkpoints use another FP8 layout: 128x128 tiles with FP32 scales.
     "deepseek_fp8": MXFormat("e4m3", (32, 32), 448.0, 464.0, partial_blocks=True),
 }
 
@@ -116,10 +118,18 @@ def _scale_bytes(scales: torch.Tensor, expected_shape: tuple[int, ...]) -> torch
     return _as_bytes(scales, "E8M0 scales", torch.float8_e8m0fnu)
 
 
+def _scale_values(scale_bytes: torch.Tensor) -> torch.Tensor:
+    scales = _E8M0_VALUES.to(scale_bytes.device)[scale_bytes.int()]
+    # Byte 0 is subnormal. Read as zero, it would turn the encoder's division into NaN codes.
+    if (scales == 0).any():
+        raise ValueError("E8M0 scale 2^-127 is flushed to zero; turn off torch.set_flush_denormal")
+    return scales
+
+
 def _expand_scales(scale_bytes: torch.Tensor, fmt: MXFormat, weight_shape) -> torch.Tensor:
     """FP32 scales, one per element of the weight."""
     rows, cols = weight_shape[-2:]
-    scales = _E8M0_VALUES.to(scale_bytes.device)[scale_bytes.int()]
+    scales = _scale_values(scale_bytes)
     scales = scales.repeat_interleave(fmt.block[0], -2)[..., :rows, :]
     return scales.repeat_interleave(fmt.block[1], -1)[..., :cols]
 
@@ -208,8 +218,7 @@ def encode_mx(
             raise ValueError("E8M0 scales contain NaN (0xFF)")
         if scale_policy == "preserve":
             amax = _block_amax(magnitude, layout, scales_shape)
-            current = _E8M0_VALUES.to(scale_bytes.device)[scale_bytes.int()]
-            saturated = amax / current >= layout.rescale_from
+            saturated = amax / _scale_values(scale_bytes) >= layout.rescale_from
             grown = _ceil_pow2_scales(amax, layout.max_value)
             scale_bytes = torch.where(saturated, grown, scale_bytes)
         else:

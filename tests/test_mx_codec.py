@@ -413,6 +413,23 @@ def test_refuses_mismatched_arguments(fmt):
         decode_mx(codes, scales.float(), fmt)
 
 
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_refuses_a_scale_that_is_flushed_to_zero(fmt):
+    weight = one_block(fmt, [1.0])
+    codes, scales = encode_mx(weight, fmt, scale_policy="ceil_pow2")
+    if not torch.set_flush_denormal(True):
+        pytest.skip("This CPU cannot flush subnormals")
+    try:
+        assert torch.equal(decode_mx(codes, scales, fmt), weight)
+        with pytest.raises(ValueError, match="flushed to zero"):
+            decode_mx(codes, one_scale(0), fmt)
+        for policy in ("preserve", "fixed"):
+            with pytest.raises(ValueError, match="flushed to zero"):
+                encode_mx(weight, fmt, scale_policy=policy, scales=one_scale(0))
+    finally:
+        torch.set_flush_denormal(False)
+
+
 def test_unknown_format():
     for call in (
         lambda: get_mx_format("mxfp6"),
