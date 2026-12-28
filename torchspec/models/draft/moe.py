@@ -25,6 +25,9 @@ or a ``DraftMoE`` when the config sets ``enable_moe``. The config names are thos
 EAGLE-4 drafts. EAGLE-4 loaders read the latent layout, one key per expert, which
 ``split_latent_experts`` writes; the packed ``sparse_swiglu`` weights are exported as trained.
 
+DFlash, DFlash2 and DSpark drafts use the ``sparse_swiglu`` layout, for training only: no
+inference engine loads them with a MoE yet, so ``refuse_moe_serving`` stops every serving export.
+
 A new router score is an entry in ``SCORE_FUNCTIONS``; a new expert nonlinearity goes in
 ``ExpertBank.activate``. ``expert_bias_update_rate: 0`` freezes the selection bias.
 """
@@ -36,8 +39,10 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import LlamaConfig
+from transformers import DeepseekV3Config, LlamaConfig
 from transformers.activations import ACT2FN
+
+from torchspec.utils.logging import logger
 
 SPARSE_MOE = "sparse_swiglu"
 LATENT_MOE = "nemotron_latent_relu2"
@@ -49,8 +54,9 @@ _PER_EXPERT_LATENT = re.compile(r"(.*\.experts)\.(\d+)\.(up_proj|down_proj)\.wei
 
 def _unsupported(what: str) -> ValueError:
     return ValueError(
-        f"enable_moe is not supported for {what}, only for Llama-style EAGLE drafts. Earlier "
-        "versions ignored it and trained a dense MLP; remove enable_moe to keep that."
+        f"enable_moe is not supported for {what}, only for Llama-style EAGLE, DFlash, DFlash2 and "
+        "DSpark drafts. Earlier versions ignored it and trained a dense MLP; remove enable_moe to "
+        "keep that."
     )
 
 
@@ -67,8 +73,18 @@ def validate_moe_config(config) -> None:
     """
     if not getattr(config, "enable_moe", False):
         return
-    if not isinstance(config, LlamaConfig):
+    if isinstance(config, DeepseekV3Config):
         raise _unsupported(f"{type(config).__name__} drafts")
+    if not isinstance(config, LlamaConfig):
+        if getattr(config, "moe_architecture", None) == LATENT_MOE:
+            raise ValueError(f"moe_architecture={LATENT_MOE!r} is only supported for EAGLE drafts")
+        # Their dense MLP is always SiLU, and a warm start must keep its output.
+        if getattr(config, "hidden_act", None) not in (None, "silu"):
+            raise ValueError(f"enable_moe needs hidden_act='silu', got {config.hidden_act!r}")
+        # These drafts have several layers, and all of them get a MoE.
+        for name, every_layer in (("first_k_dense_replace", 0), ("moe_layer_freq", 1)):
+            if getattr(config, name, None) not in (None, every_layer):
+                raise ValueError(f"{name} is not supported: every draft layer gets a MoE")
 
     def positive(name):
         value = getattr(config, name, None)
@@ -108,6 +124,18 @@ def validate_moe_config(config) -> None:
         )
 
 
+def refuse_moe_serving(config) -> None:
+    """Raise for a MoE draft that no inference engine loads. Call before writing one to serve.
+
+    An engine that skips unknown weights would serve such a draft with an uninitialized MLP.
+    """
+    if getattr(config, "enable_moe", False) and not isinstance(config, LlamaConfig):
+        raise ValueError(
+            f"No inference engine loads a {type(config).__name__} draft with enable_moe yet, so it "
+            "cannot be exported or served. It can be trained, evaluated and resumed in TorchSpec"
+        )
+
+
 def build_mlp(config, dense_cls, *, supports_moe: bool = False) -> nn.Module:
     """The MLP of one draft decoder layer: ``dense_cls``, or a MoE when the config enables it.
 
@@ -118,8 +146,17 @@ def build_mlp(config, dense_cls, *, supports_moe: bool = False) -> nn.Module:
     if not getattr(config, "enable_moe", False):
         return dense_cls(config)
     if not supports_moe:
-        raise _unsupported(f"decoder layers that use {dense_cls.__name__}")
+        raise _unsupported(f"{dense_cls.__name__} layers built from a {type(config).__name__}")
     return DraftMoE(config)
+
+
+# DFlashConfig declares neither field.
+def _init_std(config) -> float:
+    return getattr(config, "initializer_range", 0.02)
+
+
+def _activation(config) -> nn.Module:
+    return ACT2FN[getattr(config, "hidden_act", None) or "silu"]
 
 
 class ExpertRouter(nn.Module):
@@ -135,7 +172,7 @@ class ExpertRouter(nn.Module):
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
         self.score = SCORE_FUNCTIONS[getattr(config, "scoring_func", None) or "sigmoid"]
         self.weight = nn.Parameter(
-            nn.init.normal_(torch.empty(n, config.hidden_size), std=config.initializer_range)
+            nn.init.normal_(torch.empty(n, config.hidden_size), std=_init_std(config))
         )
         self.register_buffer("e_score_correction_bias", torch.zeros(n))
         self.register_buffer("load", torch.zeros(n, dtype=torch.long), persistent=False)
@@ -198,11 +235,11 @@ class ExpertBank(nn.Module):
     def __init__(self, config, width, latent):
         super().__init__()
         self.gated = not latent
-        self.act_fn = ACT2FN[config.hidden_act]
+        self.act_fn = _activation(config)
         self.weight_names = ("up_proj", "down_proj") if latent else ("w13_weight", "w2_weight")
         n, inter = config.n_routed_experts, config.moe_intermediate_size
         up = torch.empty(n, inter if latent else 2 * inter, width)
-        up = nn.Parameter(nn.init.normal_(up, std=config.initializer_range))
+        up = nn.Parameter(nn.init.normal_(up, std=_init_std(config)))
         # Zero down projections make a new routed bank a no-op, so an upcycled draft starts
         # from its dense output.
         down = nn.Parameter(torch.zeros(n, width, inter))
@@ -273,18 +310,25 @@ class DraftMoE(nn.Module):
         )
         self.shared_experts = (
             SharedExpert(
-                hidden, shared_inter * n_shared, ACT2FN[config.hidden_act], gated=not self.latent
+                hidden, shared_inter * n_shared, _activation(config), gated=not self.latent
             )
             if n_shared
             else None
         )
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states, token_mask=None):
+        """``token_mask`` [B, T] is False for padding, which does not count towards the load."""
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         idx, weights = self.gate(x)
-        counts = torch.bincount(idx.flatten(), minlength=self.gate.weight.shape[0])
+        # Not bincount: its output shape is dynamic, which breaks the torch.compile graph.
+        flat = idx.flatten()
+        counts = torch.zeros_like(self.gate.load).scatter_add_(0, flat, torch.ones_like(flat))
         if self.training:
-            self.gate.load += counts
+            load = counts
+            if token_mask is not None:
+                real = token_mask.reshape(-1, 1).expand_as(idx).flatten().long()
+                load = torch.zeros_like(counts).scatter_add_(0, flat, real)
+            self.gate.load += load
 
         h = self.fc1_latent_proj(x) if self.latent else x
         out = self.experts(h, idx, weights, counts)
@@ -318,4 +362,31 @@ def stack_latent_experts(tensors: dict) -> dict:
         else:
             out[key] = value
     out.update({k: torch.stack([g[i] for i in sorted(g)]) for k, g in groups.items()})
+    return out
+
+
+def upcycle_dense_mlps(tensors: dict, expected: dict) -> dict:
+    """Start the MoE layers of the state dict ``expected`` from a checkpoint's dense MLPs.
+
+    Routed experts keep their no-op init (zero down projections) and a shared expert as wide as
+    the dense MLP takes it over, so the draft first computes what the dense one did.
+    """
+    out, suffix = dict(tensors), ".gate.e_score_correction_bias"
+    for prefix in [k.removesuffix(suffix) for k in expected if k.endswith(suffix)]:
+        # A dense EAGLE MLP keeps its serving name, since the MoE draft has no such key.
+        for source in (prefix, prefix.replace("midlayer.", "layers.0.")):
+            names = [f"{p}_proj.weight" for p in ("gate", "up", "down")]
+            if any(f"{source}.{name}" not in out for name in names):
+                continue
+            dense = {f"{prefix}.shared_experts.{n}": out.pop(f"{source}.{n}") for n in names}
+            out.update({k: v for k, v in expected.items() if k.startswith(f"{prefix}.")})
+            if all(k in expected and expected[k].shape == v.shape for k, v in dense.items()):
+                out.update(dense)
+            else:
+                logger.warning(
+                    f"{prefix}: the checkpoint's dense MLP is dropped and the MoE starts from "
+                    "random weights. Keeping it needs SwiGLU shared experts as wide as that MLP: "
+                    "n_shared_experts * moe_intermediate_size == intermediate_size"
+                )
+            break
     return out

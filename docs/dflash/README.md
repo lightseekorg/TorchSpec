@@ -271,6 +271,34 @@ Defined in `torchspec/config/dflash_draft_config.json`:
 - Hidden size: 4096, 32 attention heads, 8 KV heads (GQA)
 - Target layer IDs: [1, 9, 17, 25, 33] (evenly spaced across Qwen3-8B's 36 layers)
 
+### Mixture-of-Experts MLP (training only)
+
+DFlash, DFlash2 and DSpark drafts (GQA or MLA attention) can replace the dense MLP of every layer
+with a DeepSeek-V3-style MoE. Add this to the draft config:
+
+```json
+"enable_moe": true,
+"n_routed_experts": 32,
+"num_experts_per_tok": 2,
+"moe_intermediate_size": 2048,
+"n_shared_experts": 6
+```
+
+> **No inference engine loads these drafts yet.** They can be trained, evaluated and resumed in
+> TorchSpec, but not served: `tools/convert_to_hf.py` refuses to export them, and
+> `training.train_with_decode` refuses to start. An engine that skips the expert weights would
+> otherwise run with an uninitialized MLP. SGLang does serve some MoE DSpark drafts, but those are
+> separate models for specific targets, with other layer and weight names.
+
+- Expert load is balanced without an extra loss. After each optimizer step, the router bias of every
+  expert moves by `expert_bias_update_rate` (default 0.001, 0 freezes it) towards equal load. Tokens
+  of unused anchor slots do not count.
+- To start from a dense draft and keep its output, set `n_shared_experts * moe_intermediate_size`
+  equal to its `intermediate_size` (6 * 2048 = 12288 above, as in the default DFlash config). Both
+  `model.initial_draft_model_path` and `tools/convert_to_torchspec.py` then copy each dense MLP into
+  the shared expert.
+- Only the `sparse_swiglu` layout with SiLU is supported, and every layer gets a MoE.
+
 ---
 
 ## Troubleshooting

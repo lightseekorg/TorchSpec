@@ -292,6 +292,26 @@ def test_dflash_export_loads_in_transformers(tmp_path: Path, monkeypatch):
     assert AutoConfig.from_pretrained(output_dir).model_type == "qwen3"
 
 
+@pytest.mark.parametrize(
+    ("architecture", "extra"),
+    [
+        ("DFlashDraftModel", {}),
+        ("DFlash2DraftModel", {"block_size": 4, "selector_rank": 4}),
+        ("Qwen3DSparkModel", {"markov_rank": 4}),
+        ("K3DSparkModel", {"markov_rank": 4}),
+    ],
+)
+def test_block_draft_with_moe_is_not_exported(tmp_path: Path, monkeypatch, architecture, extra):
+    config = {**_MOE, "architectures": [architecture], "mask_token_id": 1, **extra}
+    config.pop("model_type")
+    config_path, output_dir = tmp_path / "config.json", tmp_path / "output"
+    config_path.write_text(json.dumps(config))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", None)  # refused before the load
+    with pytest.raises(ValueError, match="No inference engine loads"):
+        convert_to_hf._convert_fsdp_to_hf(str(config_path), "checkpoint", str(output_dir))
+    assert not output_dir.exists()
+
+
 def test_pruning_refuses_a_draft_without_a_head(tmp_path: Path, monkeypatch):
     config_path = _dflash_checkpoint(tmp_path, monkeypatch)
     monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", None)  # refused before the load

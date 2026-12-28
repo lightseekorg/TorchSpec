@@ -426,6 +426,7 @@ class DFlashModel(nn.Module):
             block_mask=block_mask,
             noise_embedding=noise_embedding,
             position_span=max(seq_len, self.block_size),
+            token_mask=block_keep_mask.repeat_interleave(self.block_size, dim=1),
         )
 
         if head_blocks < n_blocks:

@@ -9,6 +9,8 @@ Covers:
 """
 
 import math
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -958,6 +960,19 @@ class TestMoELoadBalancing(unittest.TestCase):
         self.assertGreater(int((bias != 0).sum()), 0)
         self.assertTrue(torch.equal(bias.abs(), 0.5 * (bias != 0).float()))
         self.assertEqual(int(loads[0].sum()), 0)
+
+    def test_a_moe_draft_is_not_written_for_an_engine(self):
+        # Importing the trainer needs Mooncake, which this module must load without.
+        from torchspec.training.dflash_trainer import DFlashTrainer
+
+        trainer = object.__new__(DFlashTrainer)
+        trainer.draft_model = mock.Mock(spec=["config"])
+        trainer.draft_model.config = DFlashConfig(enable_moe=True)
+        with tempfile.TemporaryDirectory() as root:
+            output_dir = os.path.join(root, "draft")
+            with self.assertRaisesRegex(ValueError, "No inference engine loads"):
+                trainer.save_draft_model_for_serving(output_dir)
+            self.assertFalse(os.path.exists(output_dir))
 
 
 class TestDFlashVerifierNorm(unittest.TestCase):

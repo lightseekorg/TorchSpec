@@ -53,6 +53,7 @@ from torchspec.models.draft.auto import AutoDraftModelConfig
 from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
 from torchspec.models.draft.dflash2 import DFlash2Config
 from torchspec.models.draft.dspark import DSparkConfig
+from torchspec.models.draft.moe import refuse_moe_serving
 from torchspec.models.ops.anchors import validate_anchor_trim
 from torchspec.models.ops.loss import validate_dflash_loss_weights, validate_dspark_loss_weights
 from torchspec.offline.dataset import check_training_capture, configure_offline_args
@@ -969,6 +970,13 @@ def validate_and_configure_dflash(
 
     if is_dflash2 and getattr(args, "attention_backend", None) == "usp":
         raise ValueError("DFlash2 does not support training.attention_backend=usp.")
+    if getattr(args, "train_with_decode", False):
+        refuse_moe_serving(draft_model_config)
+    if warnings is not None and getattr(draft_model_config, "enable_moe", False):
+        warnings.append(
+            f"No inference engine loads a {algo} draft with enable_moe yet: this run can train and "
+            "evaluate it, but tools/convert_to_hf.py will refuse to export it."
+        )
 
     engine_type = getattr(args, "inference_engine_type", "hf")
     if engine_type not in ("vllm", "sgl", "trtllm", "offline"):

@@ -321,3 +321,22 @@ def test_config_accepts_anchor_trim(draft):
 def test_config_refuses_anchor_trim_for_eagle(config):
     with pytest.raises(ValueError, match="only supported for DFlash, DFlash2 and DSpark"):
         resolve_and_validate_config(f"configs/{config}.yaml", ["training.anchor_trim=head"])
+
+
+@pytest.mark.parametrize("kind", ["dflash", "dflash2", "dspark"])
+def test_trimming_keeps_the_moe_load_and_output(kind):
+    moe = dict(enable_moe=True, n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=16)
+    batch, used = _batch((40, 9)), 40 + 9
+    results = {}
+    for mode in ("none", "head", "both"):
+        model = _model(kind, mode, **moe).train()
+        layers = model.draft_model.layers
+        for layer in layers:
+            torch.nn.init.normal_(layer.mlp.experts.w2_weight, std=0.1)
+        out, _, _ = _step(model, batch)
+        loads = torch.stack([layer.mlp.gate.load for layer in layers])
+        assert (loads.sum(-1) == used * BLOCK * 2).all()
+        results[mode] = out[-1][0], loads
+    for loss, loads in results.values():
+        assert torch.equal(loads, results["none"][1])
+        torch.testing.assert_close(loss, results["none"][0], rtol=1e-4, atol=0)
