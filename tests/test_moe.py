@@ -259,6 +259,8 @@ class TestMoEConfig(unittest.TestCase):
             ({"topk_method": "greedy"}, "topk_method"),
             ({"expert_bias_update_rate": None}, "expert_bias_update_rate"),
             ({"expert_bias_update_rate": "1e-3"}, "expert_bias_update_rate"),
+            ({"expert_bias_update_rate": True}, "expert_bias_update_rate"),
+            ({"expert_bias_update_rate": False}, "expert_bias_update_rate"),
             ({"moe_router_bias_update_rate": -1e-3}, "expert_bias_update_rate"),
             ({"n_group": 3}, "cannot be routed"),
             ({"n_group": 8}, "cannot be routed"),

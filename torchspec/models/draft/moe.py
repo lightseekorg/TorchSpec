@@ -87,7 +87,7 @@ def validate_moe_config(config) -> None:
     one_of("scoring_func", "sigmoid", SCORE_FUNCTIONS)
     one_of("topk_method", "noaux_tc", ("noaux_tc",))
     rate = _bias_update_rate(config)
-    if not isinstance(rate, (int, float)) or not 0 <= rate < float("inf"):
+    if type(rate) not in (int, float) or not 0 <= rate < float("inf"):  # bool is an int.
         raise ValueError(f"expert_bias_update_rate must be a number of at least 0, got {rate!r}")
     if one_of("moe_architecture", SPARSE_MOE, (SPARSE_MOE, LATENT_MOE)) == LATENT_MOE:
         positive("moe_latent_size")
