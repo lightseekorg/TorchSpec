@@ -119,11 +119,12 @@ def _scale_bytes(scales: torch.Tensor, expected_shape: tuple[int, ...]) -> torch
 
 
 def _scale_values(scale_bytes: torch.Tensor) -> torch.Tensor:
-    scales = _E8M0_VALUES.to(scale_bytes.device)[scale_bytes.int()]
-    # Byte 0 is subnormal. Read as zero, it would turn the encoder's division into NaN codes.
-    if (scales == 0).any():
+    values = _E8M0_VALUES.to(scale_bytes.device)
+    # Byte 0 is subnormal. Read as zero, it would turn the encoder's division into NaN codes. The
+    # flush mode is per thread, so test bytes, and one element, which stays on this thread.
+    if (scale_bytes == 0).any() and (values[:1] == 0).item():
         raise ValueError("E8M0 scale 2^-127 is flushed to zero; turn off torch.set_flush_denormal")
-    return scales
+    return values[scale_bytes.int()]
 
 
 def _expand_scales(scale_bytes: torch.Tensor, fmt: MXFormat, weight_shape) -> torch.Tensor:
