@@ -285,7 +285,7 @@ with a DeepSeek-V3-style MoE. Add this to the draft config:
 - To start from a dense draft and keep its output, set `n_shared_experts * moe_intermediate_size`
   equal to its `intermediate_size`. Both `model.initial_draft_model_path` and
   `tools/convert_to_torchspec.py` then copy each dense MLP into the shared expert.
-- Only the `sparse_swiglu` layout is supported, and every layer gets a MoE.
+- Only the `sparse_swiglu` layout with SiLU is supported, and every layer gets a MoE.
 
 ---
 

@@ -180,7 +180,10 @@ def main():
     model_keys = set(model.state_dict().keys())
 
     raw, src = _load_flat(args.input)
-    remapped = upcycle_dense_mlps(_remap_to_model(raw, model_keys), model.state_dict())
+    fresh = model.state_dict()
+    remapped = upcycle_dense_mlps(_remap_to_model(raw, model_keys), fresh)
+    # Count and report the routed experts that keep the model's own init as fresh, not matched.
+    remapped = {k: v for k, v in remapped.items() if v is not fresh.get(k)}
     matched = {k: v.to(dtype) for k, v in remapped.items() if k in model_keys}
     result = model.load_state_dict(matched, strict=False)
 

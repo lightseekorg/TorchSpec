@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from transformers import LlamaConfig
 
 from torchspec.models.draft.auto import AutoDraftModelConfig, AutoEagle3DraftModel
+from torchspec.models.draft.dflash import DFlashDraftModel
 from torchspec.models.draft.moe import (
     LATENT_MOE,
     DraftMoE,
@@ -248,8 +249,16 @@ class TestMoEConfig(unittest.TestCase):
             AutoEagle3DraftModel.from_config(config)
 
     def test_a_layer_that_did_not_opt_in_refuses_enable_moe(self):
-        with self.assertRaisesRegex(ValueError, "decoder layers that use Identity"):
+        with self.assertRaisesRegex(ValueError, "Identity layers built from a LlamaConfig"):
             build_mlp(LlamaConfig(**_MOE), torch.nn.Identity)
+
+    def test_a_dflash_draft_built_from_a_llama_config_refuses_enable_moe(self):
+        """It would skip the checks, and the export refusal, that go by config class."""
+        config = dict(vocab_size=64, intermediate_size=64, num_hidden_layers=1, num_target_layers=1)
+        config.update(num_attention_heads=4, num_key_value_heads=2)
+        DFlashDraftModel(LlamaConfig(**config, hidden_size=32))
+        with self.assertRaisesRegex(ValueError, "DFlashMLP layers built from a LlamaConfig"):
+            DFlashDraftModel(LlamaConfig(**config, **_MOE))
 
     def test_block_drafts_refuse_settings_they_would_ignore(self):
         moe = {k: v for k, v in _MOE.items() if k != "hidden_size"}
@@ -257,6 +266,7 @@ class TestMoEConfig(unittest.TestCase):
         for architecture, extra in _BLOCK_DRAFTS.items():
             self._load(architecture, **extra, **moe, first_k_dense_replace=0, moe_layer_freq=1)
             for overrides, message in (
+                ({"hidden_act": "gelu"}, "hidden_act"),
                 (latent, "only supported for EAGLE drafts"),
                 ({"first_k_dense_replace": 1}, "every draft layer gets a MoE"),
                 ({"moe_layer_freq": 2}, "every draft layer gets a MoE"),

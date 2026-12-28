@@ -297,7 +297,8 @@ class DFlashDecoderLayer(nn.Module):
     def __init__(self, config: PretrainedConfig):
         super().__init__()
         self.self_attn = self.attention_class(config)
-        self.mlp = build_mlp(config, DFlashMLP, supports_moe=True)
+        # The MoE checks for these drafts go by config class, so a LlamaConfig stays dense.
+        self.mlp = build_mlp(config, DFlashMLP, supports_moe=isinstance(config, DFlashConfig))
         self.input_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 

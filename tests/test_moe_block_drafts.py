@@ -166,25 +166,44 @@ def test_warm_start_from_a_dense_mlp_of_another_width_warns(tmp_path, caplog):
     assert torch.equal(moe.draft_model.layers[0].mlp.shared_experts.up_proj.weight, before)
 
 
-def test_convert_to_torchspec_keeps_dense_mlps(tmp_path, monkeypatch):
-    """The documented DFlash -> DSpark warm start, into a MoE draft."""
-    dense = build("DFlashDraftModel", moe={})
-    save_file(to_export_keys(dense.draft_model.state_dict()), tmp_path / "model.safetensors")
+def import_draft(source, arch, tmp_path, monkeypatch):
+    """Run tools/convert_to_torchspec.py on ``source`` weights and return the MoE draft it wrote."""
+    save_file(to_export_keys(source), tmp_path / "model.safetensors")
     config, output = tmp_path / "config.json", tmp_path / "init"
-    config.write_text(json.dumps(draft_config("Qwen3DSparkModel")))
+    config.write_text(json.dumps(draft_config(arch)))
     argv = ["", "--input", str(tmp_path), "--config", str(config), "--output", str(output)]
     monkeypatch.setattr(sys, "argv", [*argv, "--dtype", "float32"])
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         monkeypatch.setenv("MASTER_PORT", str(s.getsockname()[1]))
-    convert_to_torchspec.main()
+    try:
+        convert_to_torchspec.main()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    model, checkpoint = build(arch, seed=1), output / "iter_0000001" / "model"
+    dcp.load({"model_state": ModelState(model)}, checkpoint_id=checkpoint, no_dist=True)
+    return model
 
-    moe = build("Qwen3DSparkModel", seed=1)
-    checkpoint = output / "iter_0000001" / "model"
-    dcp.load({"model_state": ModelState(moe)}, checkpoint_id=checkpoint, no_dist=True)
+
+@every_draft
+def test_convert_to_torchspec_keeps_dense_mlps(arch, tmp_path, monkeypatch, capsys):
+    """The documented warm start from a dense DFlash draft; K3 needs one that has MLA attention."""
+    source = arch if arch == "K3DSparkModel" else "DFlashDraftModel"
+    dense = build(source, moe={}).draft_model
+    moe = import_draft(dense.state_dict(), arch, tmp_path, monkeypatch).draft_model
     x = torch.randn(2, 3, H)
-    for a, b in zip(dense.draft_model.layers, moe.draft_model.layers):
+    for a, b in zip(dense.layers, moe.layers):
         torch.testing.assert_close(b.mlp(x), a.mlp(x))
+    fresh = next(li for li in capsys.readouterr().out.splitlines() if "fresh init" in li)
+    assert "layers.0.mlp.experts.w13_weight" in fresh and "shared_experts" not in fresh
+
+
+def test_convert_to_torchspec_does_not_count_fresh_experts_as_matched(tmp_path, monkeypatch):
+    state = build("DFlashDraftModel", moe={}).draft_model.state_dict()
+    source = {k: v for k, v in state.items() if ".mlp." in k or "layernorm" in k}
+    with pytest.raises(SystemExit, match="refusing to write a half-initialized init"):
+        import_draft(source, "DFlashDraftModel", tmp_path, monkeypatch)
 
 
 def _fsdp_rank(rank, port):

@@ -78,6 +78,9 @@ def validate_moe_config(config) -> None:
     if not isinstance(config, LlamaConfig):
         if getattr(config, "moe_architecture", None) == LATENT_MOE:
             raise ValueError(f"moe_architecture={LATENT_MOE!r} is only supported for EAGLE drafts")
+        # Their dense MLP is always SiLU, and a warm start must keep its output.
+        if getattr(config, "hidden_act", None) not in (None, "silu"):
+            raise ValueError(f"enable_moe needs hidden_act='silu', got {config.hidden_act!r}")
         # These drafts have several layers, and all of them get a MoE.
         for name, every_layer in (("first_k_dense_replace", 0), ("moe_layer_freq", 1)):
             if getattr(config, name, None) not in (None, every_layer):
@@ -143,7 +146,7 @@ def build_mlp(config, dense_cls, *, supports_moe: bool = False) -> nn.Module:
     if not getattr(config, "enable_moe", False):
         return dense_cls(config)
     if not supports_moe:
-        raise _unsupported(f"decoder layers that use {dense_cls.__name__}")
+        raise _unsupported(f"{dense_cls.__name__} layers built from a {type(config).__name__}")
     return DraftMoE(config)
 
 
@@ -153,7 +156,7 @@ def _init_std(config) -> float:
 
 
 def _activation(config) -> nn.Module:
-    return ACT2FN[getattr(config, "hidden_act", "silu")]
+    return ACT2FN[getattr(config, "hidden_act", None) or "silu"]
 
 
 class ExpertRouter(nn.Module):
