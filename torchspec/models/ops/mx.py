@@ -129,13 +129,18 @@ def _pow2_factors(exponent: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def _times_pow2(x: torch.Tensor, exponent: torch.Tensor, fmt: MXFormat) -> torch.Tensor:
     """``x * 2^exponent`` with one exponent per block."""
     rows, cols = x.shape[-2:]
-    for factor in _pow2_factors(exponent):
+
+    def expand(factor):
         factor = factor.repeat_interleave(fmt.block[0], -2)[..., :rows, :]
-        x = x * factor.repeat_interleave(fmt.block[1], -1)[..., :cols]
-    return x
+        return factor.repeat_interleave(fmt.block[1], -1)[..., :cols]
+
+    first, second = _pow2_factors(exponent)
+    # In place on the product, to save a copy the size of the weight.
+    return (x * expand(first)).mul_(expand(second))
 
 
-def _block_amax(magnitude: torch.Tensor, fmt: MXFormat, scales_shape) -> torch.Tensor:
+def _block_amax(weight: torch.Tensor, fmt: MXFormat, scales_shape) -> torch.Tensor:
+    magnitude = weight.abs()
     rows, cols = magnitude.shape[-2:]
     (block_rows, block_cols), (n_rows, n_cols) = fmt.block, scales_shape[-2:]
     if fmt.partial_blocks:
@@ -206,17 +211,16 @@ def encode_mx(
         raise TypeError(f"Expected an FP32, BF16 or FP16 weight, got {weight.dtype}")
     scales_shape = layout.scales_shape(weight.shape)
     weight = weight.to(torch.float32)
-    magnitude = weight.abs()
-    if not (magnitude <= _MAX_WEIGHT).all():
+    if not (weight.abs() <= _MAX_WEIGHT).all():
         raise ValueError(f"Cannot encode NaN, inf or a magnitude above 2^127 as {fmt}")
 
     if scale_policy == "ceil_pow2":
-        amax = _block_amax(magnitude, layout, scales_shape)
+        amax = _block_amax(weight, layout, scales_shape)
         scale_bytes = _ceil_pow2_scales(amax, layout.max_value)
     else:
         scale_bytes = _scale_bytes(scales, scales_shape)
         if scale_policy == "preserve":
-            amax = _block_amax(magnitude, layout, scales_shape)
+            amax = _block_amax(weight, layout, scales_shape)
             low, high = _pow2_factors(_E8M0_BIAS - scale_bytes.int())
             saturated = amax * low * high >= layout.rescale_from
             grown = _ceil_pow2_scales(amax, layout.max_value)
@@ -226,7 +230,7 @@ def encode_mx(
 
     scaled = _times_pow2(weight, _E8M0_BIAS - scale_bytes.int(), layout)
     # Clamping first keeps E4M3 from rounding an overflow to NaN.
-    scaled = scaled.clamp(-layout.max_value, layout.max_value)
+    scaled.clamp_(-layout.max_value, layout.max_value)
     if layout.element == "e4m3":
         return scaled.to(torch.float8_e4m3fn).view(torch.uint8), scale_bytes
     codes = torch.bucketize(
