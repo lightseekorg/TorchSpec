@@ -44,7 +44,7 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from torchspec.models.deepseek_v41.config import DeepseekV41DSparkConfig
-from torchspec.models.deepseek_v41.quant import clamp_mxfp4_, fake_quantize
+from torchspec.models.deepseek_v41.quant import clamp_to_range_, fake_quantize
 from torchspec.models.deepseek_v41.visibility import anchor_positions, history_index
 
 
@@ -68,6 +68,13 @@ class V41Linear(nn.Module):
         if self.fake_quant:
             return fake_quantize(weight, self.scales, "deepseek_fp8", dtype)
         return weight
+
+    @torch.no_grad()
+    def clamp_to_scales_(self) -> None:
+        """Clamp the rows of this rank to the range of their scales."""
+        _, offset = local_region(self.weight)
+        local = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        clamp_to_range_(local, self.scales, "deepseek_fp8", first_row=offset[0])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.effective_weight(x.dtype))
@@ -288,20 +295,18 @@ class V41RoutedExperts(nn.Module):
         return weight
 
     @torch.no_grad()
-    def clamp_to_scales_(self) -> torch.Tensor:
-        """Clamp this rank's experts to the range of their scales. Returns how many moved.
+    def clamp_to_scales_(self) -> None:
+        """Clamp this rank's experts to the range of their scales.
 
         Outside of it the fake quantization passes no gradient, so a weight could not come back.
         """
-        moved = torch.zeros((), dtype=torch.int64, device=self.w1.device)
         for name in ("w1", "w2", "w3"):
             param, scales = getattr(self, name), self.scales[name]
             shape, offset = local_region(param)
             scales = scales[offset[0] : offset[0] + shape[0]]
             local = param.to_local() if isinstance(param, DTensor) else param
             if local.numel():
-                moved += clamp_mxfp4_(local, scales)
-        return moved
+                clamp_to_range_(local, scales, "mxfp4")
 
     def forward(
         self, x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor
@@ -354,7 +359,6 @@ class V41DSparkBlock(nn.Module):
     def __init__(self, c: DeepseekV41DSparkConfig, stage: int):
         super().__init__()
         self.c = c
-        self.stage = stage
         d, hc = c.hidden_size, c.hc_mult
         self.attn = V41DSparkAttention(c)
         self.ffn = V41MoE(c)
@@ -492,9 +496,6 @@ class V41DSparkDraft(nn.Module):
         in FP32. The same holds for the weights outside of all units. The modules round the others.
         """
         return [m for layer in self.layers for m in (layer.attn, layer.ffn.gate)]
-
-    def routed_experts(self) -> list[V41RoutedExperts]:
-        return [layer.ffn.experts for layer in self.layers]
 
     def set_fake_quant(self, enabled: bool) -> None:
         """Compute with the weights as the export stores them. Needs ``attach_quant_scales``."""

@@ -38,13 +38,13 @@ from argparse import Namespace
 import torch
 import torch.distributed as dist
 
-from torchspec.models.deepseek_v41 import (
-    V41DSparkDraft,
+from torchspec.models.deepseek_v41.anchors import kept_positions, plan_anchors
+from torchspec.models.deepseek_v41.loader import (
     attach_quant_scales,
     load_draft_weights,
     load_frozen_assets,
 )
-from torchspec.models.deepseek_v41.anchors import kept_positions, plan_anchors
+from torchspec.models.deepseek_v41.model import V41DSparkDraft, V41Linear, V41RoutedExperts
 from torchspec.models.deepseek_v41.wrapper import V41DSparkWrapper
 from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.training.dspark_trainer import DSparkTrainer
@@ -100,8 +100,9 @@ class DeepseekV41DSparkTrainer(DSparkTrainer):
         )
 
     def _constrain_weights(self) -> None:
-        for experts in self.draft_model.routed_experts():
-            experts.clamp_to_scales_()
+        for module in self.draft_model.modules():
+            if isinstance(module, (V41Linear, V41RoutedExperts)):
+                module.clamp_to_scales_()
 
     # ------------------------------------------------------------------
     # Forward / backward
@@ -111,7 +112,7 @@ class DeepseekV41DSparkTrainer(DSparkTrainer):
         """The inputs of each forward for a batch of one conversation.
 
         All ranks get as many as the one that needs the most, since FSDP gathers the weights
-        together. The added ones have no loss.
+        together, and at least one, so that every update has gradients. The added ones have no loss.
         """
         config = self.draft_model.config
         mask = batch["loss_mask"].reshape(1, -1)
@@ -130,7 +131,7 @@ class DeepseekV41DSparkTrainer(DSparkTrainer):
             packs.append(self._pack(batch, mask, positions[first:stop], anchors - first))
         count = torch.tensor(len(packs), device=mask.device)
         dist.all_reduce(count, op=dist.ReduceOp.MAX, group=self.dp_group)
-        while len(packs) < int(count):
+        while len(packs) < max(1, int(count)):
             nothing = torch.arange(config.block_size + 1, device=mask.device) % mask.shape[1]
             packs.append(self._pack(batch, mask, nothing, None))
         return packs

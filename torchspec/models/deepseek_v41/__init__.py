@@ -20,32 +20,10 @@
 
 """The DSpark draft of DeepSeek V4.1 Flash: model, loader, training objective and export.
 
-The objective is not exported here, because it imports the other drafts, whose registry imports
-this package.
+Only the config is exported here. The draft registry imports it, and so every use of TorchSpec
+does. The other modules are for the trainer and the converter.
 """
 
-from torchspec.models.deepseek_v41.config import (
-    MODEL_ID,
-    MODEL_REVISION,
-    DeepseekV41DSparkConfig,
-)
-from torchspec.models.deepseek_v41.export import export_draft
-from torchspec.models.deepseek_v41.loader import (
-    FrozenAssets,
-    attach_quant_scales,
-    load_draft_weights,
-    load_frozen_assets,
-)
-from torchspec.models.deepseek_v41.model import V41DSparkDraft
+from torchspec.models.deepseek_v41.config import MODEL_ID, DeepseekV41DSparkConfig
 
-__all__ = [
-    "MODEL_ID",
-    "MODEL_REVISION",
-    "DeepseekV41DSparkConfig",
-    "FrozenAssets",
-    "V41DSparkDraft",
-    "attach_quant_scales",
-    "export_draft",
-    "load_draft_weights",
-    "load_frozen_assets",
-]
+__all__ = ["MODEL_ID", "DeepseekV41DSparkConfig"]

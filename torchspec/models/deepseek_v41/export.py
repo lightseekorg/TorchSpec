@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import shutil
+import uuid
 from pathlib import Path
 
 import torch
@@ -137,12 +138,29 @@ def _write(
     output: Path,
 ) -> dict:
     snapshot = Path(checkpoint.path)
-    # Complete or absent: nobody can load half an export.
-    partial = output.with_name(f".{output.name}.partial")
     if output.exists():
         raise FileExistsError(f"{output} already exists")
-    shutil.rmtree(partial, ignore_errors=True)
+    if snapshot.resolve() in output.resolve().parents:
+        raise ValueError(f"{output} is inside of the checkpoint that it would link to")
+    # Complete or absent: nobody can load half an export, or one that two runs wrote.
+    partial = output.with_name(f".{output.name}.{uuid.uuid4().hex}.partial")
     partial.mkdir(parents=True)
+    try:
+        return _fill(partial, checkpoint, shards, data, changed, output)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+
+
+def _fill(
+    partial: Path,
+    checkpoint: Checkpoint,
+    shards: list[str],
+    data: dict[str, bytes],
+    changed: dict[str, int],
+    output: Path,
+) -> dict:
+    snapshot = Path(checkpoint.path)
     digests = {}
     for shard in shards:
         source = checkpoint.file(shard)

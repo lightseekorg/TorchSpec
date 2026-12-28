@@ -32,9 +32,10 @@ from tests.deepseek_v41.fixtures import (
     random_frozen,
     tiny_config,
 )
-from torchspec.models.deepseek_v41 import MODEL_ID, DeepseekV41DSparkConfig, V41DSparkDraft
+from torchspec.models.deepseek_v41 import MODEL_ID, DeepseekV41DSparkConfig
 from torchspec.models.deepseek_v41.config import _HF_NAMES
 from torchspec.models.deepseek_v41.keymap import V41KeyMap
+from torchspec.models.deepseek_v41.model import V41DSparkDraft
 
 
 @pytest.fixture(scope="module")

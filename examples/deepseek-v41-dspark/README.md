@@ -23,14 +23,18 @@ code, and cover the export, resuming, and training on two ranks.
 
 On GB200 nodes with the real checkpoint, these also ran:
 
-- Capture with vLLM, on one node. The target predicts the next tokens as well from these hidden
-  states as from those of DeepSeek's inference code, and the released draft scores the same on both.
-- Training on a vLLM capture, resuming, and exporting, on one node, for a few updates and with fewer
-  anchors per forward.
+- Capture with vLLM, on one node. On 48 conversations, the target's loss on the next tokens is
+  1.0800 from these hidden states and 1.0802 from those of DeepSeek's inference code. The accept
+  length of the released draft is 2.498 and 2.499.
+- Steps 1 to 3 of this guide with a small sample, on one node. A repeated capture skipped the saved
+  conversations.
+- Training, resuming and exporting, on one node, for a few updates and with fewer anchors per
+  forward.
 - Four passes over a larger set of long conversations, on 4 nodes. Many of them needed several
-  forwards, so that run used 64 per update instead of 128. See [Data size](#data-size).
+  forwards. The settings differed from `config.yaml` in `max_seq_length` (102400), the warmup, the
+  sample pool and Mooncake (RDMA, with more memory).
 
-Other GPU counts and learning rates are untested.
+Other GPU counts and learning rates are untested, and so is an export in a serving engine.
 
 ## Requirements
 
@@ -45,8 +49,8 @@ Other GPU counts and learning rates are untested.
   the [TorchSpec vLLM image](../../docker/vllm/v0.35.0/Dockerfile).
 - The checkpoint, the captured data and the output directory must be on storage that all nodes see.
 - The captured hidden states take 40 KiB for each token of the conversations.
-- A training checkpoint takes about 230 GB. The run keeps the latest one and the best one, and
-  needs space for a third while it saves.
+- A training checkpoint takes about 230 GB, and the run keeps one for each of its 4 passes.
+  `training.max_checkpoints` limits that, but it keeps the newest ones and can delete the best one.
 
 Download the checkpoint at the revision that this recipe was made for:
 
@@ -150,11 +154,11 @@ with the best accept length. Set `logging.report_to=wandb` to record the metrics
 
 ### Data size
 
-One update uses 128 conversations: 1 for each of the 16 GPUs, times
+One update uses 64 conversations: 1 for each of the 16 GPUs, times
 `training.draft_accumulation_steps`. A pass leaves out the last conversations that do not fill an
-update. With little data, or with conversations that need several forwards each, lower
-`draft_accumulation_steps` to get more updates. Conversations with
-fewer than 10 supervised tokens count but do not train the draft.
+update. This was tested with long conversations. If yours are short, an update has less to learn
+from, and 8 steps may suit you better. Conversations with fewer than 10 supervised tokens
+count but do not train the draft.
 
 In each pass, the anchors of a conversation are chosen so that every supervised token is predicted
 about once. An anchor is the token that a draft block starts from. `training.dspark_num_anchors`
@@ -173,16 +177,18 @@ Training stops with an error in these cases:
 - One expert takes more than `training.max_expert_share` of the choices of a layer. Each token
   chooses three experts, so the largest possible share is 1/3.
 
-If that happens, lower `training.learning_rate` or `training.moe_expert_lr_multiplier`.
+If that happens, lower `training.learning_rate` or `training.moe_expert_lr_multiplier`, and start
+again with a new `output_dir`. A resumed run keeps the learning rates that it started with.
 
 ### Memory
 
 - **GPU**: the routed experts are most of the draft, and all of them train, so the FP32 weights,
   gradients and optimizer state need about 210 GiB over all GPUs. Each forward also needs a whole
   layer. If a GPU runs out of memory, lower `training.dspark_num_anchors`.
-  With 2,048 anchors on 16 GPUs, a run used up to 133 GiB of each.
-- **CPU**: `mooncake.global_segment_size` must hold the samples of one update on the node that starts
-  the training. That is about 5 GB for each 1,000 tokens in the average conversation.
+  With 2,048 anchors on 16 GPUs, `nvidia-smi` showed up to 133 GiB in use on each.
+- **CPU**: `mooncake.global_segment_size` must hold the samples of one update on the node that
+  starts the training, and the `inference.max_sample_pool_size` samples that wait. That is about 4
+  GB for each 1,000 tokens in the average conversation.
 
 ### Resume
 

@@ -29,7 +29,6 @@ from pathlib import Path
 import torch
 
 MODEL_ID = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-MODEL_REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
 
 # Names in the ``text_config`` of the released config.json.
 _HF_NAMES = {

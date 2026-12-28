@@ -31,13 +31,10 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from torchspec.models.deepseek_v41 import (
-    DeepseekV41DSparkConfig,
-    FrozenAssets,
-    V41DSparkDraft,
-    load_draft_weights,
-)
+from torchspec.models.deepseek_v41 import DeepseekV41DSparkConfig
 from torchspec.models.deepseek_v41.keymap import V41KeyMap
+from torchspec.models.deepseek_v41.loader import FrozenAssets, load_draft_weights
+from torchspec.models.deepseek_v41.model import V41DSparkDraft
 
 OFFICIAL_MODEL = Path(__file__).parent / "official_1214" / "model.py"
 OFFICIAL_SHA256 = "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"
@@ -87,7 +84,6 @@ def random_frozen(config: DeepseekV41DSparkConfig, seed: int = 1) -> FrozenAsset
         embed=torch.randn(matrix, generator=g).bfloat16(),
         head=(0.2 * torch.randn(matrix, generator=g)).bfloat16(),
         norm=(1 + 0.1 * torch.randn(config.hidden_size, generator=g)).bfloat16(),
-        sha256={},
     )
 
 

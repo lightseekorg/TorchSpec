@@ -25,7 +25,6 @@ With FSDP2, each rank reads and decodes only the rows of its own shards.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 
 import torch
@@ -44,7 +43,6 @@ class FrozenAssets:
     embed: torch.Tensor  # [V, d]
     head: torch.Tensor  # [V, d]
     norm: torch.Tensor  # [d], the final norm of the target
-    sha256: dict[str, str]
 
 
 def open_checkpoint(config: DeepseekV41DSparkConfig, path: str) -> tuple[Checkpoint, V41KeyMap]:
@@ -100,14 +98,13 @@ def load_frozen_assets(
 ) -> FrozenAssets:
     checkpoint = Checkpoint(path)
     matrix = (config.vocab_size, config.hidden_size)
-    tensors, digests = {}, {}
+    tensors = {}
     for name, shape in (("embed", matrix), ("head", matrix), ("norm", matrix[1:])):
         tensor = checkpoint.get(f"{name}.weight")
         if tensor.dtype != torch.bfloat16 or tuple(tensor.shape) != shape:
             raise ValueError(f"{name}.weight is {tensor.dtype} {tuple(tensor.shape)}")
-        digests[name] = hashlib.sha256(tensor.view(torch.uint8).numpy()).hexdigest()
         tensors[name] = tensor.to(device)
-    return FrozenAssets(**tensors, sha256=digests)
+    return FrozenAssets(**tensors)
 
 
 def attach_quant_scales(

@@ -96,6 +96,27 @@ def test_render_marks_what_the_model_generated(tokenizer, mode, text, trained):
     assert "".join(t for t, keep in zip(tokens, mask, strict=True) if keep) == trained
 
 
+def test_a_bad_row_leaves_the_previous_output(tokenizer, tmp_path, monkeypatch):
+    prepare, output = load_prepare_data(), tmp_path / "tokens.jsonl"
+    source = tmp_path / "chats.jsonl"
+    arguments = ["prepare_data.py", "--snapshot=x", f"--input={source}", f"--output={output}"]
+    monkeypatch.setattr("sys.argv", arguments)
+    monkeypatch.setattr(prepare.AutoTokenizer, "from_pretrained", lambda _: tokenizer)
+    good = json.dumps({"messages": CHAT}) + "\n"
+    source.write_text(good * 2)
+    prepare.main()
+    written = output.read_text()
+    assert len(written.splitlines()) == 2
+    source.write_text(good + "{}\n")
+    with pytest.raises(KeyError):
+        prepare.main()
+    assert output.read_text() == written
+    monkeypatch.setattr("sys.argv", [*arguments[:-1], f"--output={source}"])
+    with pytest.raises(SystemExit):
+        prepare.main()
+    assert source.read_text() == good + "{}\n"
+
+
 def test_the_capture_saves_what_the_draft_takes(tmp_path):
     draft = DeepseekV41DSparkConfig()
     (tmp_path / "config.json").write_text(

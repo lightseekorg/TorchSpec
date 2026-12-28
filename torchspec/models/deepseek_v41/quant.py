@@ -129,18 +129,28 @@ def fake_quantize(
 
 
 @torch.no_grad()
-def clamp_mxfp4_(
-    weight: torch.Tensor, scales: torch.Tensor, chunk_elements: int = CHUNK_ELEMENTS
-) -> torch.Tensor:
-    """Clamp ``weight`` in place to the MXFP4 range of its ``scales``. Returns how many moved."""
-    max_value = get_mx_format("mxfp4").max_value
-    rows, scale_rows = _as_rows(weight, scales, "mxfp4")
-    moved = torch.zeros((), dtype=torch.int64, device=weight.device)
-    for index, scale in _chunks(rows, scale_rows, "mxfp4", chunk_elements):
-        limit = scale * max_value
-        moved += (rows[index].abs() > limit).sum()
-        rows[index].clamp_(min=-limit, max=limit)
-    return moved
+def clamp_to_range_(
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    fmt: str,
+    first_row: int = 0,
+    chunk_elements: int = CHUNK_ELEMENTS,
+) -> None:
+    """Clamp ``weight`` in place to the range of its ``scales``.
+
+    ``weight`` can be some rows of the whole matrix that ``scales`` belongs to. They start at
+    ``first_row``, which may be inside a block.
+    """
+    max_value = get_mx_format(fmt).max_value
+    block_rows, block_cols = get_mx_format(fmt).block
+    rows, scale_rows = weight.view(-1, weight.shape[-1]), scales.view(-1, scales.shape[-1])
+    step = max(1, chunk_elements // rows.shape[1])
+    for start in range(0, rows.shape[0], step):
+        part = rows[start : start + step]
+        blocks = torch.arange(len(part), device=scales.device).add_(first_row + start) // block_rows
+        limit = _scale_values(scale_rows[blocks]).repeat_interleave(block_cols, 1)
+        limit = limit[:, : rows.shape[1]] * max_value
+        part.clamp_(min=-limit, max=limit)
 
 
 def encode_like(

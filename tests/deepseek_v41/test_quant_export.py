@@ -31,13 +31,10 @@ from tests.deepseek_v41.fixtures import (
     tiny_config,
     write_snapshot,
 )
-from torchspec.models.deepseek_v41 import (
-    attach_quant_scales,
-    export_draft,
-    load_frozen_assets,
-)
+from torchspec.models.deepseek_v41.export import export_draft
 from torchspec.models.deepseek_v41.keymap import V41KeyMap
-from torchspec.models.deepseek_v41.quant import clamp_mxfp4_, encode_like, fake_quantize
+from torchspec.models.deepseek_v41.loader import attach_quant_scales, load_frozen_assets
+from torchspec.models.deepseek_v41.quant import clamp_to_range_, encode_like, fake_quantize
 from torchspec.models.deepseek_v41.wrapper import V41DSparkWrapper
 from torchspec.models.ops.mx import MX_FORMATS, decode_mx, encode_mx
 
@@ -79,12 +76,17 @@ def test_fake_quant_equals_the_codec(fmt, chunk_elements):
     assert torch.equal(weight.grad, 3.0 * inside)
 
 
-def test_clamp_brings_experts_back_into_range():
-    weight, scales, grid = _weight_and_scales("mxfp4")
+@pytest.mark.parametrize("fmt", ["mxfp4", "deepseek_fp8"])
+@pytest.mark.parametrize("chunk_elements", [1, 500, 1 << 20])
+def test_clamp_brings_weights_back_into_range(fmt, chunk_elements):
+    weight, scales, grid = _weight_and_scales(fmt)
+    limit = grid * MX_FORMATS[fmt].max_value
     clamped = weight.clone()
-    moved = clamp_mxfp4_(clamped, scales, chunk_elements=1)
-    assert moved == (weight.abs() > 6 * grid).sum() > 0
-    assert torch.equal(clamped, torch.minimum(torch.maximum(weight, -6 * grid), 6 * grid))
+    for first, last in ((0, 37), (37, 70)):  # Two ranks, split inside of an FP8 block.
+        part = clamped[first:last]
+        clamp_to_range_(part, scales, fmt, first_row=first, chunk_elements=chunk_elements)
+    assert (weight.abs() > limit).any()
+    assert torch.equal(clamped, torch.minimum(torch.maximum(weight, -limit), limit))
 
 
 def test_a_zero_keeps_its_original_sign():
@@ -106,6 +108,9 @@ def test_an_untrained_draft_exports_the_same_bytes(snapshot, tmp_path):
         assert (tmp_path / "out" / name).is_symlink() == (name not in DRAFT_SHARDS)
     with pytest.raises(RuntimeError, match="already exists"):
         export_draft(load_draft(tiny_config(), root), str(root), str(tmp_path / "out"))
+    with pytest.raises(RuntimeError, match="inside of the checkpoint"):
+        export_draft(load_draft(tiny_config(), root), str(root), str(root / "out"))
+    assert not list(root.glob(".out*")) and not list(tmp_path.glob(".out*"))
 
 
 def test_export_decodes_to_the_weights_of_the_trained_forward(snapshot, tmp_path):

@@ -79,9 +79,12 @@ def main() -> None:
     parser.add_argument("--thinking-mode", choices=["chat", "thinking"], default="chat")
     args = parser.parse_args()
 
+    if Path(args.output).exists() and Path(args.output).samefile(args.input):
+        parser.error("--output is the same file as --input")
     tokenizer = AutoTokenizer.from_pretrained(args.snapshot)
     written, too_long, without_answer = 0, 0, 0
-    with open(args.input, encoding="utf-8") as lines, open(args.output, "w") as output:
+    partial = Path(f"{args.output}.partial")  # A bad row must not leave a short output behind.
+    with open(args.input, encoding="utf-8") as lines, open(partial, "w") as output:
         for number, line in enumerate(lines):
             row = json.loads(line)
             input_ids, mask = render(
@@ -99,6 +102,7 @@ def main() -> None:
                 record = dict(data_id=data_id, input_ids=input_ids, packed_loss_mask=packed)
                 output.write(json.dumps(record) + "\n")
                 written += 1
+    partial.replace(args.output)
     print(
         f"Wrote {written} conversations to {args.output}. Skipped {too_long} with more than "
         f"{args.max_tokens} tokens and {without_answer} without an answer to train on."

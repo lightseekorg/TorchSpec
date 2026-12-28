@@ -112,7 +112,9 @@ class V41DSparkWrapper(nn.Module):
         row, anchor, slot = torch.nonzero(counts, as_tuple=True)
         at = (row, anchor, slot)
         hidden, labels = hidden[at], labels[at]
-        weight = torch.exp(-slot.float() / self.decay_gamma)
+        weight = torch.ones_like(slot, dtype=torch.float32)
+        if self.decay_gamma is not None and self.decay_gamma > 0:
+            weight = torch.exp(-slot.float() / self.decay_gamma)
 
         normed = last.norm(hidden)
         markov = draft.markov(previous[at])

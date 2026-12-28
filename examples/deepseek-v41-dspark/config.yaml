@@ -21,7 +21,7 @@ training:
   fsdp_strategy: FULL_SHARD
   max_seq_length: 32768    # At least --max-tokens of prepare_data.py.
   micro_batch_size: 1
-  draft_accumulation_steps: 8   # An update has 8 conversations per GPU, so 128 in total.
+  draft_accumulation_steps: 4   # An update has 4 conversations per GPU, so 64 in total.
   max_concurrent_batches: 1
   num_epochs: 4
 
@@ -45,7 +45,7 @@ training:
 
   save_interval: 0
   save_per_epoch: true
-  max_checkpoints: 1       # The newest one. The best one stays too.
+  max_checkpoints: 0       # Keep all. A limit keeps the newest ones and can delete the best one.
 
 inference:
   inference_engine_type: vllm
