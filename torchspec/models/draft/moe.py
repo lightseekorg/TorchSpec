@@ -54,6 +54,11 @@ def _unsupported(what: str) -> ValueError:
     )
 
 
+def _bias_update_rate(config):
+    fallback = getattr(config, "moe_router_bias_update_rate", 1e-3)
+    return getattr(config, "expert_bias_update_rate", fallback)
+
+
 def validate_moe_config(config) -> None:
     """Reject MoE settings the draft would otherwise ignore or misread.
 
@@ -81,6 +86,9 @@ def validate_moe_config(config) -> None:
     positive("moe_intermediate_size")
     one_of("scoring_func", "sigmoid", SCORE_FUNCTIONS)
     one_of("topk_method", "noaux_tc", ("noaux_tc",))
+    rate = _bias_update_rate(config)
+    if not isinstance(rate, (int, float)) or not 0 <= rate < float("inf"):
+        raise ValueError(f"expert_bias_update_rate must be a number of at least 0, got {rate!r}")
     if one_of("moe_architecture", SPARSE_MOE, (SPARSE_MOE, LATENT_MOE)) == LATENT_MOE:
         positive("moe_latent_size")
         if getattr(config, "n_shared_experts", None):
@@ -131,11 +139,7 @@ class ExpertRouter(nn.Module):
         )
         self.register_buffer("e_score_correction_bias", torch.zeros(n))
         self.register_buffer("load", torch.zeros(n, dtype=torch.long), persistent=False)
-        self.update_rate = getattr(
-            config,
-            "expert_bias_update_rate",
-            getattr(config, "moe_router_bias_update_rate", 1e-3),
-        )
+        self.update_rate = _bias_update_rate(config)
 
     def _apply(self, fn, recurse=True):
         # The bias stays fp32 through model.to(bf16): bf16 cannot take 1e-3 steps past |0.25|.

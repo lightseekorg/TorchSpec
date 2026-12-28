@@ -249,6 +249,7 @@ class TestMoEConfig(unittest.TestCase):
     def test_invalid_settings_are_refused(self):
         self._load("LlamaForCausalLMEagle4", **_MOE)
         self._load("LlamaForCausalLMEagle4", **_LATENT)
+        self._load("LlamaForCausalLMEagle4", **_MOE, expert_bias_update_rate=0)
         for overrides, message in (
             ({"n_routed_experts": None}, "n_routed_experts"),
             ({"num_experts_per_tok": 0}, "num_experts_per_tok"),
@@ -256,6 +257,9 @@ class TestMoEConfig(unittest.TestCase):
             ({"moe_architecture": "latent"}, "moe_architecture"),
             ({"scoring_func": "softmax"}, "scoring_func"),
             ({"topk_method": "greedy"}, "topk_method"),
+            ({"expert_bias_update_rate": None}, "expert_bias_update_rate"),
+            ({"expert_bias_update_rate": "1e-3"}, "expert_bias_update_rate"),
+            ({"moe_router_bias_update_rate": -1e-3}, "expert_bias_update_rate"),
             ({"n_group": 3}, "cannot be routed"),
             ({"n_group": 8}, "cannot be routed"),
             ({"topk_group": 5}, "cannot be routed"),
