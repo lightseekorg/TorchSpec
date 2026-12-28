@@ -49,6 +49,7 @@ EVAL_CACHE_IDLE_TIMEOUT = 300.0
 _BEST_SCORE_KEYS = ("eval/accept_len", "eval/simulated_acc_len")
 _BEST_TRACKER = "best_checkpointed_iteration.txt"
 _BEST_METADATA = "best_meta.json"
+_EVAL_BASELINE = "eval_baseline.json"
 _LOCAL_DATASET_SUFFIXES = (".json", ".jsonl", ".parquet", ".arrow")
 
 
@@ -240,6 +241,79 @@ def run_eval(step: int, train_group, eval_enabled: bool) -> dict:
             f"sim_acc_len={eval_metrics.get('eval/simulated_acc_len', 0):.2f}"
         )
     return eval_metrics
+
+
+class TrainingCollapsed(RuntimeError):
+    """An evaluation crossed a limit, so the run stopped. Its earlier checkpoints are still there."""
+
+
+class CollapseGuard:
+    """Stops a run by the limits ``training.max_accept_len_drop`` and ``training.max_expert_share``.
+
+    Too high a learning rate can make the draft much worse, or make a MoE router send almost every
+    token to the same experts. More training does not undo either one.
+    """
+
+    def __init__(self, args, eval_enabled: bool):
+        self.max_drop = getattr(args, "max_accept_len_drop", 0.0)
+        self.max_share = getattr(args, "max_expert_share", 0.0)
+        if (self.max_drop or self.max_share) and not eval_enabled:
+            raise ValueError(
+                "training.max_accept_len_drop and training.max_expert_share need an eval dataset"
+            )
+        self._path = None
+        if args.checkpoint_dir:
+            self._path = Path(args.checkpoint_dir).expanduser() / _EVAL_BASELINE
+        self.baseline: float | None = None
+
+    def start(self, start_step: int, evaluate) -> None:
+        """Score the initial weights, or read their score if this run resumes."""
+        if not self.max_drop:
+            return
+        if start_step == 0:
+            evaluate(0)
+            return
+        saved = _read_checkpoint_metadata(self._path) if self._path else {}
+        self.baseline = saved.get("eval/accept_len")
+        if self.baseline is None:
+            logger.warning(
+                "No accept length of the initial weights at %s, so training.max_accept_len_drop "
+                "compares with the next evaluation instead",
+                self._path,
+            )
+
+    def check(self, step: int, metrics: dict) -> None:
+        if self.max_drop:
+            score = self._metric(metrics, "eval/accept_len", "max_accept_len_drop")
+            if self.baseline is None:
+                self.baseline = score
+                if self._path is not None:
+                    self._path.parent.mkdir(parents=True, exist_ok=True)
+                    _write_checkpoint_metadata(self._path, {"eval/accept_len": score, "step": step})
+            # Written so that NaN also stops the run.
+            if not score >= self.baseline - self.max_drop:
+                raise TrainingCollapsed(
+                    f"Stopped at step {step}: eval/accept_len is {score:.3f}, more than "
+                    f"training.max_accept_len_drop={self.max_drop} below {self.baseline:.3f}, "
+                    "where it started"
+                )
+        if self.max_share:
+            shares = {k: v for k, v in metrics.items() if k.startswith("eval/max_expert_share")}
+            name = max(shares, key=shares.get, default="eval/max_expert_share")
+            share = self._metric(shares, name, "max_expert_share")
+            if share > self.max_share:
+                raise TrainingCollapsed(
+                    f"Stopped at step {step}: {name} is {share:.3f}, above "
+                    f"training.max_expert_share={self.max_share}"
+                )
+
+    @staticmethod
+    def _metric(metrics: dict, name: str, setting: str) -> float:
+        if name not in metrics:
+            raise ValueError(
+                f"training.{setting} needs {name}, which this evaluation does not have"
+            )
+        return metrics[name]
 
 
 def _eval_source_fingerprint(data_source: str, *, offline: bool) -> list | None:

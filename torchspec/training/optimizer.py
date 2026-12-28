@@ -50,16 +50,26 @@ class BF16Optimizer:
         min_lr=0.0,
         wsd_decay_steps=None,
         wsd_decay_style=None,
+        expert_params=(),
+        expert_lr_multiplier=1.0,
     ):
         self.model = model
         self.model_params = [p for p in model.parameters() if p.requires_grad]
         self.max_grad_norm = max_grad_norm
-        self.fp32_params = [p.detach().clone().to(torch.float32) for p in self.model_params]
-        self.fp32_grads = [torch.zeros_like(mp) for mp in self.fp32_params]
+        # An FP32 weight is its own master copy, so it needs no second one, nor a copy of its
+        # gradient.
+        self.fp32_params = [
+            p if p.dtype == torch.float32 else p.detach().clone().to(torch.float32)
+            for p in self.model_params
+        ]
+        self.fp32_grads = [
+            None if mp is p else torch.zeros_like(mp)
+            for p, mp in zip(self.model_params, self.fp32_params, strict=True)
+        ]
         for mp in self.fp32_params:
             mp.requires_grad = True
         self.optimizer = torch.optim.AdamW(
-            self.fp32_params,
+            self._param_groups(lr, expert_params, expert_lr_multiplier),
             lr=lr,
             weight_decay=weight_decay,
             fused=True,
@@ -79,6 +89,28 @@ class BF16Optimizer:
             wsd_decay_style=wsd_decay_style,
         )
 
+    def _param_groups(self, lr, expert_params, expert_lr_multiplier):
+        """One group, or a second one for experts that train at another learning rate."""
+        if expert_lr_multiplier == 1.0:
+            return self.fp32_params
+        if not expert_lr_multiplier > 0:
+            raise ValueError(
+                f"The expert LR multiplier must be positive, got {expert_lr_multiplier}"
+            )
+        expert_ids = {id(p) for p in expert_params}
+        groups = ([], [])
+        for p, mp in zip(self.model_params, self.fp32_params, strict=True):
+            groups[id(p) in expert_ids].append(mp)
+        if not groups[1]:
+            raise ValueError(
+                "training.moe_expert_lr_multiplier is set, but the draft has no routed experts"
+            )
+        # The scheduler takes the ``max_lr`` of a group instead of the common one.
+        return [
+            {"params": groups[0]},
+            {"params": groups[1], "max_lr": lr * expert_lr_multiplier},
+        ]
+
     def step(self, closure=None):
         """Perform optimizer step with gradient clipping.
 
@@ -92,6 +124,8 @@ class BF16Optimizer:
             grad_destinations = []
             grad_sources = []
             for p, mp, g in zip(self.model_params, self.fp32_params, self.fp32_grads):
+                if mp is p:
+                    continue
                 if p.grad is not None:
                     grad_destinations.append(g)
                     grad_sources.append(p.grad)
@@ -120,7 +154,7 @@ class BF16Optimizer:
         self.optimizer.zero_grad()
         self.scheduler.step()
         with torch.no_grad():
-            _copy_tensors_(self.model_params, self.fp32_params)
+            self._copy_weights(to_model=True)
             for p in self.model_params:
                 p.grad = None
 
@@ -141,7 +175,18 @@ class BF16Optimizer:
     def sync_fp32_params_from_model(self):
         """Reinitialize fp32_params from model params. Call after loading model checkpoint."""
         with torch.no_grad():
-            _copy_tensors_(self.fp32_params, self.model_params)
+            self._copy_weights(to_model=False)
+
+    def _copy_weights(self, *, to_model):
+        pairs = [
+            (p, mp)
+            for p, mp in zip(self.model_params, self.fp32_params, strict=True)
+            if mp is not p
+        ]
+        if pairs:
+            model_params, masters = zip(*pairs, strict=True)
+            destinations, sources = (model_params, masters) if to_model else (masters, model_params)
+            _copy_tensors_(destinations, sources)
 
     def state_dict(self):
         return self.optimizer.state_dict()

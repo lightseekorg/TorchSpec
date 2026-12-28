@@ -119,17 +119,20 @@ class OptimizerState(Stateful):
 class _BF16OptimizerLoadPlanner(dcp.DefaultLoadPlanner):
     """Provide DCP destinations for AdamW state created lazily on the first update."""
 
+    def __init__(self, optimizer):
+        super().__init__()
+        self._optimizer = optimizer
+
     def set_up_planner(self, state_dict, metadata, is_coordinator=False):
         optimizer_state = state_dict["optim_state"]
         optim = optimizer_state["optim"]
-        # BF16Optimizer has one AdamW group over the fp32 masters in model order.
-        masters = dict(
-            zip(
-                optim["param_groups"][0]["params"],
-                optimizer_state["fp32_params"].values(),
-                strict=True,
+        masters = {
+            param_id: master
+            for saved, group in zip(
+                optim["param_groups"], self._optimizer.param_groups, strict=True
             )
-        )
+            for param_id, master in zip(saved["params"], group["params"], strict=True)
+        }
         moments = {}
         for key, path in metadata.planner_data.items():
             if len(path) != 5 or path[:3] != ("optim_state", "optim", "state"):
@@ -403,7 +406,11 @@ def load(actor: Any) -> dict[str, Any] | None:
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
         try:
-            planner = _BF16OptimizerLoadPlanner() if optimizer_state._is_bf16_optimizer else None
+            planner = (
+                _BF16OptimizerLoadPlanner(actor.optimizer)
+                if optimizer_state._is_bf16_optimizer
+                else None
+            )
             dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir), planner=planner)
             logger.info(f"Loaded optimizer from {optimizer_dir}")
         except Exception as e:

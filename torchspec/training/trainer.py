@@ -110,6 +110,10 @@ class Trainer(abc.ABC):
     logic via ``init_model``, ``_train_step``, and ``_aggregate_metrics``.
     """
 
+    # FSDP keeps whole, unsharded gradients between micro-batches that do not sync. A large draft
+    # saves that memory by syncing each one.
+    _sync_every_micro_batch = False
+
     def __init__(self, args: Namespace):
         self.args = args
 
@@ -453,7 +457,7 @@ class Trainer(abc.ABC):
                 self._log_batch_debug(batch, step, batch_idx, num_batches)
 
             if _set_grad_sync is not None:
-                _set_grad_sync(is_last)
+                _set_grad_sync(is_last or self._sync_every_micro_batch)
                 ctx = nullcontext()
             else:
                 ctx = _no_sync() if (_no_sync is not None and not is_last) else nullcontext()
@@ -488,6 +492,7 @@ class Trainer(abc.ABC):
         self.global_step += 1
 
         if all_step_metrics:
+            self._constrain_weights()
             self._balance_moe_load(step)
 
         metrics = self._aggregate_metrics(all_step_metrics, step, grad_norm=grad_norm)
@@ -512,6 +517,9 @@ class Trainer(abc.ABC):
                 )
 
         return metrics
+
+    def _constrain_weights(self) -> None:
+        """Put the updated weights back into the range that the draft allows, if it has one."""
 
     def _balance_moe_load(self, step: int) -> None:
         """Step the draft's MoE router biases, if it has any. Runs on every rank."""

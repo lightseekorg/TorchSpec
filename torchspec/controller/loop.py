@@ -147,11 +147,11 @@ def _cleanup_old_checkpoints(
     return best_score
 
 
-def _save_final_checkpoint(args, step, train_group, eval_enabled, best_eval_score) -> None:
+def _save_final_checkpoint(args, step, train_group, evaluate, best_eval_score) -> None:
     logger.info(f"Saving final checkpoint at step {step}...")
     # Save first, so that a failed eval does not lose the checkpoint.
     train_group.save_model(step, force_sync=True)
-    eval_metrics = run_eval(step, train_group, eval_enabled)
+    eval_metrics = evaluate(step)
     best_eval_score = update_checkpoint_eval_meta(
         args.checkpoint_dir, step, eval_metrics, best_eval_score
     )
@@ -261,6 +261,12 @@ def training_loop(
     eval_interval = eval_state.eval_interval
     eval_enabled = eval_state.eval_enabled
     best_eval_score = eval_state.best_eval_score
+    guard = eval_utils.CollapseGuard(args, eval_enabled)
+
+    def evaluate(step: int) -> dict:
+        eval_metrics = run_eval(step, train_group, eval_enabled)
+        guard.check(step, eval_metrics)
+        return eval_metrics
 
     dp_size = (
         getattr(args, "dp_size", None) or args.training_num_nodes * args.training_num_gpus_per_node
@@ -280,6 +286,7 @@ def training_loop(
     start_step = ray.get(train_group._actor_handlers[0].get_global_step.remote())
     resume_epoch = start_step // steps_per_epoch if steps_per_epoch > 0 else 0
     resume_skip = (start_step % steps_per_epoch) * args.global_batch_size if start_step > 0 else 0
+    guard.start(start_step, evaluate)
     ray.get(controller.submit_training_dataset.remote(epoch=resume_epoch, skip=resume_skip))
 
     logger.info(
@@ -372,7 +379,7 @@ def training_loop(
                                         args,
                                         completed_steps,
                                         train_group,
-                                        eval_enabled,
+                                        evaluate,
                                         best_eval_score,
                                     )
                                 except Exception:
@@ -486,7 +493,7 @@ def training_loop(
             # Skip if a checkpoint save is about to run (it will eval anyway)
             save_due = _is_save_interval_step(completed_steps, args.save_interval)
             if eval_interval > 0 and completed_steps % eval_interval == 0 and not save_due:
-                run_eval(completed_steps, train_group, eval_enabled)
+                evaluate(completed_steps)
 
             steps_in_current_epoch += 1
             dispatch_attempts = 0
@@ -513,7 +520,7 @@ def training_loop(
             progress.update(1)
 
             if _is_save_interval_step(completed_steps, args.save_interval):
-                eval_metrics = run_eval(completed_steps, train_group, eval_enabled)
+                eval_metrics = evaluate(completed_steps)
                 logger.info(f"Saving checkpoint at step {completed_steps}...")
                 train_group.save_model(completed_steps)
                 last_saved_step = completed_steps
@@ -538,7 +545,7 @@ def training_loop(
                     and args.checkpoint_dir
                     and last_saved_step != completed_steps
                 ):
-                    eval_metrics = run_eval(completed_steps, train_group, eval_enabled)
+                    eval_metrics = evaluate(completed_steps)
                     logger.info(
                         f"Saving checkpoint at end of epoch {current_epoch} "
                         f"(step {completed_steps})..."
@@ -588,7 +595,7 @@ def training_loop(
 
     # Always save a final checkpoint unless saved.
     if args.checkpoint_dir and last_saved_step != completed_steps:
-        _save_final_checkpoint(args, completed_steps, train_group, eval_enabled, best_eval_score)
+        _save_final_checkpoint(args, completed_steps, train_group, evaluate, best_eval_score)
 
     final_status = ray.get(controller.get_full_status.remote())
     logger.info(

@@ -226,11 +226,19 @@ def update_router_biases(model: nn.Module) -> torch.Tensor | None:
     return load.amax(-1) / mean.squeeze(-1)
 
 
+def routed_expert_parameters(model: nn.Module) -> list[nn.Parameter]:
+    """Parameters of the routed experts of a draft. Routers and shared experts are not included."""
+    banks = [m for m in model.modules() if getattr(m, "holds_routed_experts", False)]
+    return [parameter for bank in banks for parameter in bank.parameters()]
+
+
 class ExpertBank(nn.Module):
     """All routed experts packed into two weights, run as one grouped GEMM per projection.
 
     SwiGLU experts are stored as w13 (gate | up) and w2, latent ReLU^2 ones as up and down.
     """
+
+    holds_routed_experts = True
 
     def __init__(self, config, width, latent):
         super().__init__()

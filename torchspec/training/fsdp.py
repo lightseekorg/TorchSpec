@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 from contextlib import contextmanager
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 import torch
 import torch.distributed as dist
@@ -149,6 +149,8 @@ def apply_fsdp2(
     cpu_offload=False,
     args=None,
     modules_to_shard: Optional[List[nn.Module]] = None,
+    fp32_modules: Sequence[nn.Module] = (),
+    cast_forward_inputs: bool = True,
 ):
     """Apply FSDP v2 or DDP to a model.
 
@@ -160,6 +162,10 @@ def apply_fsdp2(
         modules_to_shard: Explicit list of sub-modules to individually shard
             before sharding the root model.  When *None* the root model is
             sharded as a single unit.
+        fp32_modules: Those of ``modules_to_shard``, or ``model`` itself, whose
+            parameters FULL_SHARD gathers in FP32 for the forward.
+        cast_forward_inputs: Whether FULL_SHARD casts floating-point inputs of a
+            sharded module to the dtype of its parameters.
     """
 
     strategy = getattr(args, "fsdp_strategy", "REPLICATE") if args else "REPLICATE"
@@ -208,18 +214,13 @@ def apply_fsdp2(
         f"FSDP MixedPrecision Policy: param_dtype={param_dtype}, reduce_dtype={reduce_dtype}"
     )
 
-    fsdp_kwargs = {
-        "mp_policy": MixedPrecisionPolicy(
-            param_dtype=param_dtype,
+    fp32_ids = {id(module) for module in fp32_modules}
+    for module in [*(modules_to_shard or []), model]:
+        policy = MixedPrecisionPolicy(
+            param_dtype=torch.float32 if id(module) in fp32_ids else param_dtype,
             reduce_dtype=reduce_dtype,
-        ),
-        "offload_policy": offload_policy,
-        "mesh": mesh,
-    }
-
-    for module in modules_to_shard or []:
-        fully_shard(module, **fsdp_kwargs)
-
-    fully_shard(model, **fsdp_kwargs)
+            cast_forward_inputs=cast_forward_inputs,
+        )
+        fully_shard(module, mesh=mesh, mp_policy=policy, offload_policy=offload_policy)
 
     return model

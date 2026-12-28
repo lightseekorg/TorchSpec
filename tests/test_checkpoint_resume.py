@@ -17,7 +17,7 @@ from torchspec.training.optimizer import BF16Optimizer
 from torchspec.utils.distributed import init_gloo_group
 
 
-def _make_trainer(root, device, strategy=None, continual=False):
+def _make_trainer(root, device, strategy=None, continual=False, expert_lr=1.0):
     model = torch.nn.Linear(8, 8, dtype=torch.bfloat16, device=device)
     if device.type == "cpu":
         # A trainable parameter with no gradient must keep its lazy Adam state.
@@ -34,7 +34,13 @@ def _make_trainer(root, device, strategy=None, continual=False):
     if strategy:
         mesh = dist.device_mesh.init_device_mesh("cuda", (dist.get_world_size(),))
         model = apply_fsdp2(model, mesh=mesh, args=args)
-    optimizer = BF16Optimizer(model, lr=0.01 if not continual else 0.025, total_steps=16)
+    optimizer = BF16Optimizer(
+        model,
+        lr=0.01 if not continual else 0.025,
+        total_steps=16,
+        expert_params=[model.weight],
+        expert_lr_multiplier=expert_lr,
+    )
     return SimpleNamespace(
         model=model,
         optimizer=optimizer,
@@ -84,9 +90,9 @@ def _check_resume(trainer, reference):
     assert trainer.global_step == reference.global_step
 
 
-def _round_trip(root, device, strategy=None):
+def _round_trip(root, device, strategy=None, expert_lr=1.0):
     torch.manual_seed(42)
-    reference = _make_trainer(root, device, strategy)
+    reference = _make_trainer(root, device, strategy, expert_lr=expert_lr)
     _update(reference, device)
     _update(reference, device)
     torch.manual_seed(700 + dist.get_rank())
@@ -96,7 +102,7 @@ def _round_trip(root, device, strategy=None):
 
     # Continual training takes the checkpoint weights and fp32 masters but
     # retains its own schedule, random stream and empty optimizer state.
-    continual = _make_trainer(root, device, strategy, continual=True)
+    continual = _make_trainer(root, device, strategy, continual=True, expert_lr=expert_lr)
     schedule = continual.lr_scheduler.state_dict()
     groups = continual.optimizer.state_dict()["param_groups"]
     fresh_rng = torch.get_rng_state()
@@ -113,7 +119,7 @@ def _round_trip(root, device, strategy=None):
     _check_weights(continual, reference)
 
     torch.manual_seed(1234)
-    resumed = _make_trainer(root, device, strategy)
+    resumed = _make_trainer(root, device, strategy, expert_lr=expert_lr)
     assert not resumed.optimizer.state
     payload = checkpoint.load(resumed)
     checkpoint.finalize_load(resumed, payload)
@@ -171,8 +177,10 @@ def cpu_checkpoint_dir(tmp_path, monkeypatch):
         dist.destroy_process_group()
 
 
-def test_cpu_checkpoint_resume(cpu_checkpoint_dir):
-    _round_trip(cpu_checkpoint_dir, torch.device("cpu"))
+# The first weight in a second group changes the order of the weights in the optimizer.
+@pytest.mark.parametrize("expert_lr", [1.0, 10.0])
+def test_cpu_checkpoint_resume(cpu_checkpoint_dir, expert_lr):
+    _round_trip(cpu_checkpoint_dir, torch.device("cpu"), expert_lr=expert_lr)
 
 
 def test_model_only_checkpoint_requires_continual_training(cpu_checkpoint_dir):

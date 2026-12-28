@@ -260,6 +260,8 @@ def _run_mock_training_loop(
     checkpoint_dir=None,
     save_interval=0,
     save_error=None,
+    eval_scores=None,
+    **training,
 ):
     args = SimpleNamespace(
         training_num_nodes=1,
@@ -276,6 +278,7 @@ def _run_mock_training_loop(
         checkpoint_dir=checkpoint_dir,
         save_per_epoch=False,
         train_with_decode=False,
+        **training,
     )
     events = []
     results = iter(dispatch_results) if dispatch_results is not None else None
@@ -325,11 +328,18 @@ def _run_mock_training_loop(
             raise save_error
 
     train_group.save_model.side_effect = save
+    scores = iter(eval_scores or ())
+
+    def run_eval():
+        events.append("eval")
+        return [{"eval/accept_len": next(scores)}]
+
+    train_group.run_eval.side_effect = run_eval
 
     eval_state = eval_utils.EvalSetupState(
-        eval_interval=0,
-        eval_enabled=False,
-        eval_cache_loaded=False,
+        eval_interval=0 if eval_scores is None else 1,
+        eval_enabled=eval_scores is not None,
+        eval_cache_loaded=True,
         eval_cache_path=None,
         best_eval_score=0.0,
         eval_dispatch_bs=0,
@@ -894,3 +904,47 @@ def test_checkpoint_rotation_does_not_count_an_unfinished_checkpoint(tmp_path):
     loop._cleanup_old_checkpoints(str(tmp_path), max_checkpoints=1)
 
     assert sorted(d.name for d in tmp_path.glob("iter_*")) == ["iter_0000008", "iter_0000011"]
+
+
+def test_a_run_that_falls_below_its_initial_weights_stops(tmp_path):
+    def train(scores, **settings):
+        return _run_mock_training_loop(
+            prefetch_depth=0,
+            num_steps=4,
+            steps_per_epoch=4,
+            checkpoint_dir=str(tmp_path),
+            eval_scores=scores,
+            max_accept_len_drop=0.05,
+            **settings,
+        )[0]
+
+    with pytest.raises(eval_utils.TrainingCollapsed, match="step 2: eval/accept_len is 2.940"):
+        train([3.0, 2.96, 2.94])
+    # A resumed run still compares with the initial weights, without scoring them again.
+    with pytest.raises(eval_utils.TrainingCollapsed, match="step 3.*below 3.000"):
+        train([2.94], start_step=2)
+    events = train([3.0, 2.96, 3.2, 3.1, 3.1, 3.1])
+    assert events[0] == "eval" and events.count("eval") == 6 and "train:3" in events
+
+
+def _guard(root, enabled=True, **limits):
+    return eval_utils.CollapseGuard(SimpleNamespace(checkpoint_dir=str(root), **limits), enabled)
+
+
+def test_a_guard_stops_on_unbalanced_experts(tmp_path):
+    guard = _guard(tmp_path, max_expert_share=0.3)
+    guard.check(1, {"eval/max_expert_share_0": 0.1, "eval/max_expert_share_1": 0.3})
+    with pytest.raises(eval_utils.TrainingCollapsed, match="share_1 is 0.310"):
+        guard.check(2, {"eval/max_expert_share_0": 0.1, "eval/max_expert_share_1": 0.31})
+    with pytest.raises(ValueError, match="needs eval/max_expert_share"):
+        guard.check(3, {"eval/accept_len": 2.0})
+
+
+def test_a_guard_stops_on_nan_and_needs_an_eval_dataset(tmp_path):
+    guard = _guard(tmp_path, max_accept_len_drop=0.05)
+    guard.check(0, {"eval/accept_len": 2.0})
+    with pytest.raises(eval_utils.TrainingCollapsed):
+        guard.check(1, {"eval/accept_len": float("nan")})
+    with pytest.raises(ValueError, match="need an eval dataset"):
+        _guard(tmp_path, enabled=False, max_accept_len_drop=0.05)
+    _guard(tmp_path, enabled=False)  # Off by default.
