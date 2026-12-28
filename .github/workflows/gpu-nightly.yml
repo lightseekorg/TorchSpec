@@ -103,7 +103,7 @@ jobs:
 
   integration:
     name: Qwen3.8 Eagle3 + DSpark + DFlash2 GPU training
-    needs: changes
+    needs: [image, changes]
     if: needs.changes.outputs.should_run == 'true'
     runs-on: ${{ vars.TORCHSPEC_GPU_DISPATCHER_LABEL }}
     timeout-minutes: 720
@@ -114,6 +114,8 @@ jobs:
       TORCHSPEC_SLURM_ROOT: ${{ secrets.TORCHSPEC_SLURM_ROOT }}
       # ARM64 .sqsh built from lightseekorg/torchspec:nightly-vllm.
       TORCHSPEC_CI_IMAGE: ${{ secrets.TORCHSPEC_CI_IMAGE }}
+      # Both jobs must test the image that the record job names.
+      TORCHSPEC_CI_IMAGE_NAME: ${{ needs.image.outputs.name }}
       TORCHSPEC_CI_MODEL_CACHE_HOST: ${{ secrets.TORCHSPEC_CI_MODEL_CACHE_HOST }}
     steps:
       - name: Checkout trusted dispatcher
@@ -155,7 +157,7 @@ jobs:
 
   pp_convergence:
     name: Nightly Eagle3 TP vs PP convergence (GB200, 4 GPUs)
-    needs: changes
+    needs: [image, changes]
     if: needs.changes.outputs.should_run == 'true'
     runs-on: ${{ vars.TORCHSPEC_GPU_DISPATCHER_LABEL }}
     timeout-minutes: 720
@@ -165,6 +167,8 @@ jobs:
       TORCHSPEC_CI_SOURCE_SHA: ${{ github.sha }}
       TORCHSPEC_SLURM_ROOT: ${{ secrets.TORCHSPEC_SLURM_ROOT }}
       TORCHSPEC_CI_IMAGE: ${{ secrets.TORCHSPEC_CI_IMAGE }}
+      # Both jobs must test the image that the record job names.
+      TORCHSPEC_CI_IMAGE_NAME: ${{ needs.image.outputs.name }}
       TORCHSPEC_CI_MODEL_CACHE_HOST: ${{ secrets.TORCHSPEC_CI_MODEL_CACHE_HOST }}
       TORCHSPEC_CI_GPU_COUNT: 4
       TORCHSPEC_CI_RUN_SCRIPT: tools/ci/run_2gpu_training_smoke.sh

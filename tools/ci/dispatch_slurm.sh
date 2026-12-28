@@ -55,10 +55,18 @@ esac
   echo "Trusted Slurm batch script is missing" >&2
   exit 2
 }
+# The path can be a link that moves to a newer image while the job waits in the queue, so
+# submit the file it points at. TORCHSPEC_CI_IMAGE_NAME selects one file in that directory.
+image="$(readlink -e -- "${image}")" || image=""
+if [[ -n "${image}" && -n "${TORCHSPEC_CI_IMAGE_NAME:-}" ]]; then
+  image="${image%/*}/${TORCHSPEC_CI_IMAGE_NAME}"
+fi
 [[ -f "${image}" ]] || {
-  echo "TorchSpec container image is missing: ${image}" >&2
+  echo "TorchSpec container image is missing: ${TORCHSPEC_CI_IMAGE_NAME:-${TORCHSPEC_CI_IMAGE}}" >&2
   exit 2
 }
+# Actions masks only the path in the secret, not the directory it resolves to.
+echo "::add-mask::${image%/*}"
 model_snapshot="${model_cache_host}/snapshots/${model_revision}"
 [[ -d "${model_snapshot}" ]] || {
   echo "Pinned Qwen3.8 snapshot is missing: ${model_snapshot}" >&2
@@ -123,6 +131,7 @@ sacct -j "${job_id}" -X --format=State,ExitCode,Elapsed,AllocTRES -P \
   echo
   echo "- Final state: \`${final_state}\`"
   echo "- Source SHA: \`${TORCHSPEC_CI_SOURCE_SHA:-${GITHUB_SHA:-unknown}}\`"
+  echo "- CI image: \`${image##*/}\`"
   echo "- Model revision: \`${model_revision}\`"
   echo "- Expected vLLM commit: \`${expected_vllm_commit}\`"
   echo "- Expected vLLM image: \`${expected_vllm_image_tag}\`"
