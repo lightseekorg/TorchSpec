@@ -97,6 +97,17 @@ def _extract_from_kv_cache(
     ][:num_tokens]
 
 
+def _copy_without_waiting(ids: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Copy CPU IDs to ``device`` without waiting for the work queued there.
+
+    A blocking copy would wait for every forward step already queued on the GPU.
+    PyTorch keeps the pinned memory until the copy has finished.
+    """
+    if device.type == "cuda":
+        ids = ids.pin_memory()
+    return ids.to(device, non_blocking=True)
+
+
 def _slot_mapping_from_block_ids(
     block_ids: list[int],
     page_size: int,
@@ -104,9 +115,9 @@ def _slot_mapping_from_block_ids(
     device: torch.device,
 ) -> torch.Tensor:
     """Compute a complete slot mapping from finished-request block IDs."""
-    block_ids_gpu = torch.tensor(block_ids, dtype=torch.int64, device=device)
+    ids = _copy_without_waiting(torch.tensor(block_ids, dtype=torch.int64), device)
     offsets = torch.arange(page_size, dtype=torch.int64, device=device)
-    return (block_ids_gpu.unsqueeze(1) * page_size + offsets).flatten()[:num_tokens]
+    return (ids.unsqueeze(1) * page_size + offsets).flatten()[:num_tokens]
 
 
 def _cache_registration_nbytes(cache: torch.Tensor) -> int:
@@ -488,6 +499,7 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         pending: _PendingSave,
         local_positions: list[int],
+        ids_on_gpu: bool = False,
     ) -> list[tuple[str, torch.Tensor]]:
         assert self._kv_cache is not None
 
@@ -511,7 +523,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if hidden_states_3d.dtype != torch.bfloat16:
             hidden_states_3d = hidden_states_3d.to(torch.bfloat16)
-        input_ids = pending.token_ids.to(hidden_states_3d.device)
+        input_ids = pending.token_ids
+        if ids_on_gpu:
+            input_ids = _copy_without_waiting(input_ids, hidden_states_3d.device)
         mooncake_key = _sanitize_mooncake_key(pending.req_id)
 
         tensors: list[tuple[str, torch.Tensor]] = []
@@ -536,6 +550,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             self._publish_pending_saves_from_registered_cache(pending_saves, local_positions)
             return
         capacity = int(self._mooncake_store.config.host_buffer_size)
+        # Host staging takes the token IDs from the CPU. The GPU send buffer needs
+        # them on the GPU once, or every layer would make its own blocking copy.
+        ids_on_gpu = self._mooncake_store.stages_on_gpu
         keys: list[str] = []
         tensors: list[torch.Tensor] = []
         used_bytes = 0
@@ -549,7 +566,7 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             used_bytes = 0
 
         for pending in pending_saves:
-            for key, tensor in self._pending_save_tensors(pending, local_positions):
+            for key, tensor in self._pending_save_tensors(pending, local_positions, ids_on_gpu):
                 tensor_bytes = tensor.numel() * tensor.element_size()
                 if tensor_bytes > capacity:
                     raise RuntimeError(
