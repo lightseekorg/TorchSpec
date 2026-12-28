@@ -797,6 +797,19 @@ def test_samples_left_from_an_earlier_pass_do_not_hide_that_all_samples_fail():
     assert inference.passes == 3
 
 
+def test_a_sample_that_arrives_after_the_last_step_of_an_epoch_does_not_count_as_new():
+    """Saving a checkpoint at the end of an epoch gives such samples time to arrive."""
+    inference = _Inference([4, 0])
+
+    def last_sample_arrives(*_):
+        inference.pool += 1
+
+    with mock.patch("torchspec.controller.loop._maybe_sync_draft_weights", last_sample_arrives):
+        with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+            _train_with(inference, num_steps=5, steps_per_epoch=1)
+    assert inference.passes == 2
+
+
 @pytest.mark.parametrize("where", ["queue", "taken"])
 def test_training_waits_for_slow_later_samples(where):
     inference = _Inference([4, 4, 4], duration=3000, where=where)

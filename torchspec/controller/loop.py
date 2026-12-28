@@ -513,6 +513,8 @@ def training_loop(
                 if completed_steps < num_steps:
                     current_epoch += 1
                     steps_in_current_epoch = 0
+                    # Samples can arrive during a checkpoint save, so read the pool size again.
+                    status = ray.get(controller.get_full_status.remote())
                     pool_size_before_pass = status["sample_pool_size"]
                     idle_checks, is_full_pass, pass_has_batch = 0, True, False
                     logger.info(f"Dataset exhausted, reloading (epoch {current_epoch})...")
