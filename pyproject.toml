@@ -74,6 +74,8 @@ version = {file = "version.txt"}
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# The unmodified reference model of the DeepSeek V4.1 tests.
+extend-exclude = ["tests/deepseek_v41/official_1214"]
 
 [tool.ruff.lint]
 # PLC0415: imports go at the top of a module. Mark an exception with the reason, such as an
