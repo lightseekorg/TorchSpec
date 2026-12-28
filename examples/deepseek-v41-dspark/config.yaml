@@ -32,6 +32,8 @@ training:
   warmup_ratio: 0.05
   weight_decay: 0
   max_grad_norm: 0.5
+  # The forwards differ in size, and without this the unused gaps between them fill the GPU.
+  train_env_vars: '{"PYTORCH_ALLOC_CONF": "expandable_segments:True"}'
 
   dflash_block_size: 5
   dspark_num_target_layers: 3
@@ -56,6 +58,8 @@ inference:
   aux_hidden_states_layers: [36, 37, 38]
   store_last_hidden_states: true
   last_hidden_states_prenorm: true
+  offline:
+    storage_backend: segment  # A capture that stopped can then go on without repeating work.
   vllm:
     tp_size: 4
     init_timeout: 3600
