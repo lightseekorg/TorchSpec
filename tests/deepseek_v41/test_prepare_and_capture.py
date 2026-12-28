@@ -98,7 +98,7 @@ def test_render_marks_what_the_model_generated(tokenizer, mode, text, trained):
 
 def test_a_bad_row_leaves_the_previous_output(tokenizer, tmp_path, monkeypatch):
     prepare, output = load_prepare_data(), tmp_path / "tokens.jsonl"
-    source = tmp_path / "chats.jsonl"
+    source = tmp_path / "tokens.jsonl.partial"  # Not the name of a staging file.
     arguments = ["prepare_data.py", "--snapshot=x", f"--input={source}", f"--output={output}"]
     monkeypatch.setattr("sys.argv", arguments)
     monkeypatch.setattr(prepare.AutoTokenizer, "from_pretrained", lambda _: tokenizer)
@@ -111,6 +111,7 @@ def test_a_bad_row_leaves_the_previous_output(tokenizer, tmp_path, monkeypatch):
     with pytest.raises(KeyError):
         prepare.main()
     assert output.read_text() == written
+    assert set(tmp_path.iterdir()) == {source, output}
     monkeypatch.setattr("sys.argv", [*arguments[:-1], f"--output={source}"])
     with pytest.raises(SystemExit):
         prepare.main()

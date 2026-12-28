@@ -83,12 +83,12 @@ def _is_pretokenized_dataset(dataset, prompt_key: str = "conversations") -> bool
     columns = getattr(dataset, "column_names", None)
     typed = columns is not None
     if not typed:  # A stream of a JSON file does not know its columns, so the first row decides.
-        columns = next(iter(dataset), {})
+        columns = first = next(iter(dataset), {})
     columns = set(columns)
     has_ids = "input_ids" in columns
     has_mask = bool(columns & {"packed_loss_mask", "loss_mask"})
     if not typed:  # Rows with a conversation are rendered, whatever else they have.
-        return has_ids and has_mask and prompt_key not in columns
+        return has_ids and has_mask and not first.get(prompt_key)
     if has_ids != has_mask:
         raise ValueError(
             "Pretokenized datasets must provide input_ids together with "

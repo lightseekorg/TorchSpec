@@ -122,6 +122,10 @@ def _write_inputs(root: Path) -> None:
         sample = _sample(number, length)
         mask = serialize_packed_loss_mask(pack_loss_mask(sample.pop("loss_mask")[0]))
         dataset.append("train", data_id=str(number), tensors=sample, packed_loss_mask=mask)
+    for number in range(16):  # One for each GPU of the example.
+        sample = _sample(1000 + number, 20)
+        mask = serialize_packed_loss_mask(pack_loss_mask(sample.pop("loss_mask")[0]))
+        dataset.append("eval", data_id=f"eval-{number}", tensors=sample, packed_loss_mask=mask)
 
 
 def _args(root: Path, *overrides: str):
@@ -259,8 +263,13 @@ def test_the_capture_refuses_a_wrong_setting_before_it_starts(inputs, tmp_path, 
 
 
 def test_a_limit_that_the_evaluation_cannot_check_is_refused(inputs):
+    # A replay evaluates on the capture, whatever the path is. It has 16 eval samples.
+    _args(inputs, "dataset.eval_data_path=null")
+    with pytest.raises(ValueError, match="each of the 20 training GPUs, but the capture has 16"):
+        _args(inputs, "training.training_num_nodes=5")
+    live = "inference.inference_engine_type=vllm"
     with pytest.raises(ValueError, match="max_accept_len_drop needs dataset.eval_data_path"):
-        _args(inputs, "dataset.eval_data_path=null")
+        _args(inputs, live, "dataset.eval_data_path=null")
     with pytest.raises(ValueError, match="max_expert_share must be 0"):
         _args(inputs, "training.max_expert_share=-1")
     args = _args(inputs)

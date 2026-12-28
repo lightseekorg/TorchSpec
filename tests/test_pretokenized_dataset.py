@@ -180,8 +180,15 @@ def test_json_lines_bypass_rendering_end_to_end(tmp_path):
 
 @pytest.mark.parametrize("extra", [{}, {"loss_mask": [0, 1]}])
 def test_json_conversations_that_also_have_ids_are_still_rendered(extra):
-    rows = [{"conversations": [], "input_ids": [1, 2], **extra}]
+    message = {"role": "user", "content": "Hi"}
+    rows = [{"conversations": [message], "input_ids": [1, 2], **extra}]
     assert not _is_pretokenized_dataset(IterableDataset.from_generator(lambda: iter(rows)))
+
+
+@pytest.mark.parametrize("conversations", [None, []])
+def test_json_tokens_with_an_empty_conversation_are_not_rendered(conversations):
+    rows = [{"conversations": conversations, "input_ids": [1, 2], "loss_mask": [0, 1]}]
+    assert _is_pretokenized_dataset(IterableDataset.from_generator(lambda: iter(rows)))
 
 
 def test_pretokenized_dataset_rejects_deferred_tokenization(tmp_path):

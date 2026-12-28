@@ -1105,7 +1105,16 @@ def validate_collapse_limits(args: argparse.Namespace, draft_config: Any) -> Non
     for name, limit in limits.items():
         if not limit >= 0:
             raise ValueError(f"{name} must be 0 (off) or positive, got {limit}")
-        if limit and not args.eval_data_path:
+        if limit and args.inference_engine_type == "offline":
+            # A replay evaluates on the eval split of the capture, and never reads eval_data_path.
+            found = len(open_training_dataset(args.offline_data_path).rows("eval"))
+            needed = args.training_num_nodes * args.training_num_gpus_per_node
+            if found < needed:
+                raise ValueError(
+                    f"{name} needs an eval sample for each of the {needed} training GPUs, but the "
+                    f"capture has {found}"
+                )
+        elif limit and not args.eval_data_path:
             raise ValueError(f"{name} needs dataset.eval_data_path")
     if args.max_accept_len_drop and not isinstance(draft_config, (DFlashConfig, DSparkConfig)):
         raise ValueError(

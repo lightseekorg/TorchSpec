@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -83,26 +84,30 @@ def main() -> None:
         parser.error("--output is the same file as --input")
     tokenizer = AutoTokenizer.from_pretrained(args.snapshot)
     written, too_long, without_answer = 0, 0, 0
-    partial = Path(f"{args.output}.partial")  # A bad row must not leave a short output behind.
-    with open(args.input, encoding="utf-8") as lines, open(partial, "w") as output:
-        for number, line in enumerate(lines):
-            row = json.loads(line)
-            input_ids, mask = render(
-                tokenizer,
-                row.get("conversations") or row["messages"],
-                thinking_mode=args.thinking_mode,
-            )
-            if len(input_ids) > args.max_tokens:
-                too_long += 1
-            elif not (mask[:-1] & mask[1:]).any():
-                without_answer += 1
-            else:
-                packed = serialize_packed_loss_mask(pack_loss_mask(mask))
-                data_id = str(row.get("id", f"{Path(args.input).stem}-{number}"))
-                record = dict(data_id=data_id, input_ids=input_ids, packed_loss_mask=packed)
-                output.write(json.dumps(record) + "\n")
-                written += 1
-    partial.replace(args.output)
+    # A bad row must not leave a short output behind.
+    partial = Path(f"{args.output}.{uuid.uuid4().hex}.partial")
+    try:
+        with open(args.input, encoding="utf-8") as lines, open(partial, "x") as output:
+            for number, line in enumerate(lines):
+                row = json.loads(line)
+                input_ids, mask = render(
+                    tokenizer,
+                    row.get("conversations") or row["messages"],
+                    thinking_mode=args.thinking_mode,
+                )
+                if len(input_ids) > args.max_tokens:
+                    too_long += 1
+                elif not (mask[:-1] & mask[1:]).any():
+                    without_answer += 1
+                else:
+                    packed = serialize_packed_loss_mask(pack_loss_mask(mask))
+                    data_id = str(row.get("id", f"{Path(args.input).stem}-{number}"))
+                    record = dict(data_id=data_id, input_ids=input_ids, packed_loss_mask=packed)
+                    output.write(json.dumps(record) + "\n")
+                    written += 1
+        partial.replace(args.output)
+    finally:
+        partial.unlink(missing_ok=True)
     print(
         f"Wrote {written} conversations to {args.output}. Skipped {too_long} with more than "
         f"{args.max_tokens} tokens and {without_answer} without an answer to train on."
