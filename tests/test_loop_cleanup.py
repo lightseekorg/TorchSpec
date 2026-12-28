@@ -876,3 +876,21 @@ def test_a_failed_save_does_not_hide_why_training_stops(tmp_path):
             save_error=RuntimeError("disk full"),
         )
     assert inference.saved_steps == [1]
+
+
+def test_a_failed_eval_does_not_lose_the_final_checkpoint(tmp_path):
+    inference = _Inference([4, 0, 0])
+    with mock.patch("torchspec.controller.loop.run_eval", side_effect=RuntimeError("eval failed")):
+        with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+            _train_with(inference, num_steps=5, checkpoint_dir=str(tmp_path))
+    assert inference.saved_steps == [1]
+
+
+def test_checkpoint_rotation_does_not_count_an_unfinished_checkpoint(tmp_path):
+    for iteration in (6, 8, 11):
+        (tmp_path / f"iter_{iteration:07d}").mkdir()
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("8")
+
+    loop._cleanup_old_checkpoints(str(tmp_path), max_checkpoints=1)
+
+    assert sorted(d.name for d in tmp_path.glob("iter_*")) == ["iter_0000008", "iter_0000011"]

@@ -125,8 +125,19 @@ def _cleanup_old_checkpoints(
         key=lambda d: int(d.name.removeprefix("iter_")),
     )
 
+    # An interrupted save can leave a directory newer than the latest finished checkpoint. It must
+    # not take the place of a finished one.
+    newer_dirs = []
+    tracker = base_dir / "latest_checkpointed_iteration.txt"
+    if tracker.is_file():
+        latest = int(tracker.read_text())
+        newer_dirs = [d for d in iter_dirs if int(d.name.removeprefix("iter_")) > latest]
+        iter_dirs = iter_dirs[: len(iter_dirs) - len(newer_dirs)]
+
     # Publish the new best before deleting the checkpoint the old pointer may name.
-    best_score = eval_utils.refresh_best_checkpoint(base_dir, iter_dirs[-max_checkpoints:])
+    best_score = eval_utils.refresh_best_checkpoint(
+        base_dir, iter_dirs[-max_checkpoints:] + newer_dirs
+    )
     for old_dir in iter_dirs[:-max_checkpoints]:
         logger.info(f"Removing old checkpoint: {old_dir}")
         try:
@@ -137,9 +148,10 @@ def _cleanup_old_checkpoints(
 
 
 def _save_final_checkpoint(args, step, train_group, eval_enabled, best_eval_score) -> None:
-    eval_metrics = run_eval(step, train_group, eval_enabled)
     logger.info(f"Saving final checkpoint at step {step}...")
+    # Save first, so that a failed eval does not lose the checkpoint.
     train_group.save_model(step, force_sync=True)
+    eval_metrics = run_eval(step, train_group, eval_enabled)
     best_eval_score = update_checkpoint_eval_meta(
         args.checkpoint_dir, step, eval_metrics, best_eval_score
     )
@@ -365,7 +377,8 @@ def training_loop(
                                     )
                                 except Exception:
                                     logger.exception(
-                                        f"Failed to save a checkpoint at step {completed_steps}"
+                                        f"Failed to save or evaluate the final checkpoint at step "
+                                        f"{completed_steps}"
                                     )
                             raise RuntimeError(
                                 f"Training cannot continue after step {completed_steps}: inference "
