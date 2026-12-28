@@ -125,8 +125,19 @@ def _cleanup_old_checkpoints(
         key=lambda d: int(d.name.removeprefix("iter_")),
     )
 
+    # An interrupted save can leave a directory newer than the latest finished checkpoint. It must
+    # not take the place of a finished one.
+    newer_dirs = []
+    tracker = base_dir / "latest_checkpointed_iteration.txt"
+    if tracker.is_file():
+        latest = int(tracker.read_text())
+        newer_dirs = [d for d in iter_dirs if int(d.name.removeprefix("iter_")) > latest]
+        iter_dirs = iter_dirs[: len(iter_dirs) - len(newer_dirs)]
+
     # Publish the new best before deleting the checkpoint the old pointer may name.
-    best_score = eval_utils.refresh_best_checkpoint(base_dir, iter_dirs[-max_checkpoints:])
+    best_score = eval_utils.refresh_best_checkpoint(
+        base_dir, iter_dirs[-max_checkpoints:] + newer_dirs
+    )
     for old_dir in iter_dirs[:-max_checkpoints]:
         logger.info(f"Removing old checkpoint: {old_dir}")
         try:
@@ -134,6 +145,19 @@ def _cleanup_old_checkpoints(
         except OSError as e:
             logger.warning(f"Failed to remove old checkpoint {old_dir}: {e}")
     return best_score
+
+
+def _save_final_checkpoint(args, step, train_group, eval_enabled, best_eval_score) -> None:
+    logger.info(f"Saving final checkpoint at step {step}...")
+    # Save first, so that a failed eval does not lose the checkpoint.
+    train_group.save_model(step, force_sync=True)
+    eval_metrics = run_eval(step, train_group, eval_enabled)
+    best_eval_score = update_checkpoint_eval_meta(
+        args.checkpoint_dir, step, eval_metrics, best_eval_score
+    )
+    _cleanup_old_checkpoints(
+        args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
+    )
 
 
 def _safe_training_cleanup(
@@ -338,6 +362,24 @@ def training_loop(
                     pool_size = status["sample_pool_size"] if status is not None else 0
                     if idle_checks >= 2 and pool_size < status["dispatch_batch_size"]:
                         if is_full_pass and pool_size <= pool_size_before_pass:
+                            # The trainers still work, so keep the steps since the last save.
+                            if args.checkpoint_dir and completed_steps not in (
+                                start_step,
+                                last_saved_step,
+                            ):
+                                try:
+                                    _save_final_checkpoint(
+                                        args,
+                                        completed_steps,
+                                        train_group,
+                                        eval_enabled,
+                                        best_eval_score,
+                                    )
+                                except Exception:
+                                    logger.exception(
+                                        f"Failed to save or evaluate the final checkpoint at step "
+                                        f"{completed_steps}"
+                                    )
                             raise RuntimeError(
                                 f"Training cannot continue after step {completed_steps}: inference "
                                 "has processed the whole training dataset and produced no new "
@@ -546,15 +588,7 @@ def training_loop(
 
     # Always save a final checkpoint unless saved.
     if args.checkpoint_dir and last_saved_step != completed_steps:
-        eval_metrics = run_eval(completed_steps, train_group, eval_enabled)
-        logger.info(f"Saving final checkpoint at step {completed_steps}...")
-        train_group.save_model(completed_steps, force_sync=True)
-        best_eval_score = update_checkpoint_eval_meta(
-            args.checkpoint_dir, completed_steps, eval_metrics, best_eval_score
-        )
-        _cleanup_old_checkpoints(
-            args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
-        )
+        _save_final_checkpoint(args, completed_steps, train_group, eval_enabled, best_eval_score)
 
     final_status = ray.get(controller.get_full_status.remote())
     logger.info(

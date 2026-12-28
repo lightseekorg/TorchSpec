@@ -257,6 +257,9 @@ def _run_mock_training_loop(
     dispatch_results=None,
     start_step: int = 0,
     inference=None,
+    checkpoint_dir=None,
+    save_interval=0,
+    save_error=None,
 ):
     args = SimpleNamespace(
         training_num_nodes=1,
@@ -269,8 +272,8 @@ def _run_mock_training_loop(
         per_dp_rank_batch_size=1,
         prefetch_depth=prefetch_depth,
         enable_perf_metrics=False,
-        save_interval=0,
-        checkpoint_dir=None,
+        save_interval=save_interval,
+        checkpoint_dir=checkpoint_dir,
         save_per_epoch=False,
         train_with_decode=False,
     )
@@ -314,6 +317,14 @@ def _run_mock_training_loop(
     actor.train_from_queue.remote.side_effect = train
     train_group = mock.MagicMock()
     train_group._actor_handlers = [actor]
+
+    def save(step, force_sync=False):
+        if inference is not None:
+            inference.saved_steps.append(step)
+        if save_error is not None:
+            raise save_error
+
+    train_group.save_model.side_effect = save
 
     eval_state = eval_utils.EvalSetupState(
         eval_interval=0,
@@ -686,6 +697,7 @@ class _Inference:
     def __init__(self, produced, duration=0, where="taken"):
         self.produced, self.duration, self.where = list(produced), duration, where
         self.passes = self.finished = self.pool = self.waiting = self.attempts = 0
+        self.saved_steps = []
 
     def submit(self, **_):
         self.passes += 1
@@ -723,13 +735,14 @@ class _Inference:
         return {"prompts_done": 3 * (self.passes - (self.waiting > 0))}
 
 
-def _train_with(inference, start_step=0, num_steps=1, steps_per_epoch=None):
+def _train_with(inference, start_step=0, num_steps=1, steps_per_epoch=None, **settings):
     return _run_mock_training_loop(
         prefetch_depth=0,
         num_steps=start_step + num_steps,
         steps_per_epoch=steps_per_epoch or start_step + num_steps,
         start_step=start_step,
         inference=inference,
+        **settings,
     )[0]
 
 
@@ -825,3 +838,59 @@ def test_later_batches_can_need_several_passes():
     inference = _Inference([5, 1, 1, 1, 3, 1])
     assert _train_with(inference, num_steps=3) == ["train:0", "train:1", "train:2"]
     assert inference.passes == 6
+
+
+@pytest.mark.parametrize(
+    ("save_interval", "saved_steps"),
+    [(0, [5]), (4, [4, 5]), (5, [5])],
+    ids=["no-periodic-save", "steps-since-last-save", "just-saved"],
+)
+def test_training_saves_a_checkpoint_before_it_stops(tmp_path, save_interval, saved_steps):
+    inference = _Inference([8, 0, 0])
+    with pytest.raises(RuntimeError, match="after step 5.*produced no new samples"):
+        _train_with(
+            inference,
+            start_step=3,
+            num_steps=6,
+            checkpoint_dir=str(tmp_path),
+            save_interval=save_interval,
+        )
+    assert inference.saved_steps == saved_steps
+
+
+@pytest.mark.parametrize("start_step", [0, 3])
+def test_training_that_stops_without_a_new_step_saves_nothing(tmp_path, start_step):
+    inference = _Inference([0, 0])
+    with pytest.raises(RuntimeError, match="produced no new samples"):
+        _train_with(inference, start_step=start_step, checkpoint_dir=str(tmp_path))
+    assert inference.saved_steps == []
+
+
+def test_a_failed_save_does_not_hide_why_training_stops(tmp_path):
+    inference = _Inference([4, 0, 0])
+    with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+        _train_with(
+            inference,
+            num_steps=5,
+            checkpoint_dir=str(tmp_path),
+            save_error=RuntimeError("disk full"),
+        )
+    assert inference.saved_steps == [1]
+
+
+def test_a_failed_eval_does_not_lose_the_final_checkpoint(tmp_path):
+    inference = _Inference([4, 0, 0])
+    with mock.patch("torchspec.controller.loop.run_eval", side_effect=RuntimeError("eval failed")):
+        with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+            _train_with(inference, num_steps=5, checkpoint_dir=str(tmp_path))
+    assert inference.saved_steps == [1]
+
+
+def test_checkpoint_rotation_does_not_count_an_unfinished_checkpoint(tmp_path):
+    for iteration in (6, 8, 11):
+        (tmp_path / f"iter_{iteration:07d}").mkdir()
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("8")
+
+    loop._cleanup_old_checkpoints(str(tmp_path), max_checkpoints=1)
+
+    assert sorted(d.name for d in tmp_path.glob("iter_*")) == ["iter_0000008", "iter_0000011"]

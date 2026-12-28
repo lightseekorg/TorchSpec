@@ -164,7 +164,7 @@ def test_warm_start_from_a_dense_mlp_of_another_width_warns(tmp_path, caplog):
     moe = build("DFlashDraftModel", moe={**MOE, "n_shared_experts": 1})
     before = moe.draft_model.layers[0].mlp.shared_experts.up_proj.weight.clone()
     save_file(to_export_keys(dense.draft_model.state_dict()), tmp_path / "model.safetensors")
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("WARNING", logger=logger.name):
         load_initial_dflash_weights(moe.draft_model, str(tmp_path))
     assert "layers.0.mlp: the checkpoint's dense MLP is dropped" in caplog.text
     assert torch.equal(moe.draft_model.layers[0].mlp.shared_experts.up_proj.weight, before)

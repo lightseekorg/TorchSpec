@@ -169,6 +169,10 @@ class TrainingConfig:
     dflash_num_anchors: int = 512
     dflash_num_target_layers: int = 5
 
+    # DFlash, DFlash2 and DSpark: crop unused anchor slots from training batches.
+    # "none", "head" (LM head and losses) or "both" (draft layers too).
+    anchor_trim: str = "none"
+
     # DFlash2-specific parameters (used by DFlash2 trainer only)
     dflash2_selector_loss_alpha: float = 1.0
 

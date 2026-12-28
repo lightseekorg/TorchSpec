@@ -246,10 +246,21 @@ Trained on 800K PerfectBlend for 3 epochs with WSD (Warmup-Stable-Decay) LR sche
 |-----------|---------|-------------|
 | `dflash_block_size` | 16 | Tokens predicted per block |
 | `dflash_num_anchors` | 512 | Anchor positions per sequence (biggest speed lever) |
+| `anchor_trim` | none | Crop unused anchor slots: `none`, `head` or `both`; see [Anchor Trimming](#anchor-trimming) |
 | `dflash_loss_objective` | decay | Position-weighting objective: `decay` for static exponential decay, `dpace` for dynamic D-PACE weights |
 | `dflash_dpace_alpha` | 0.5 | D-PACE smoothing factor used only when computing dynamic position weights |
 | `dflash_loss_decay_gamma` | 7.0 | Exponential decay rate for position-wise loss weighting |
 | `dflash_num_target_layers` | 5 | Number of target model layers to project from |
+
+### Anchor Trimming
+
+Every sample is padded to `dflash_num_anchors` anchor slots (`dspark_num_anchors` for DSpark). A sample with fewer supervised tokens than slots leaves the rest unused, but they still run through the draft layers and the LM head. `training.anchor_trim` crops them:
+
+- `none` (default): compute every slot.
+- `head`: crop before the LM head and losses. The draft layers keep a fixed shape.
+- `both`: crop before the draft layers too. This saves the most, but FlexAttention compiles again for new widths.
+
+The width is that of the widest sample in the micro-batch, rounded up to a multiple of 128, so it has no effect with 128 slots or fewer, or when most responses are longer than the slot count. The same anchors are trained, but losses and gradients can differ by rounding, so runs with and without it drift apart; compare acceptance length before relying on it. Evaluation always computes every slot. It works with DFlash, DFlash2 and DSpark; other drafts refuse it.
 
 ### Draft Model Architecture
 

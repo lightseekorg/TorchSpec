@@ -54,6 +54,7 @@ from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
 from torchspec.models.draft.dflash2 import DFlash2Config
 from torchspec.models.draft.dspark import DSparkConfig
 from torchspec.models.draft.moe import refuse_moe_serving
+from torchspec.models.ops.anchors import validate_anchor_trim
 from torchspec.models.ops.loss import validate_dflash_loss_weights, validate_dspark_loss_weights
 from torchspec.offline.dataset import check_training_capture, configure_offline_args
 from torchspec.offline.shards import (
@@ -1002,6 +1003,7 @@ def validate_and_configure_dflash(
     num_anchors = int(getattr(args, num_anchors_key, 512))
     if num_anchors <= 0:
         raise ValueError(f"training.{num_anchors_key} must be positive, got {num_anchors}.")
+    validate_anchor_trim(getattr(args, "anchor_trim", "none"))
 
     min_loss = getattr(args, "min_loss_tokens", 0)
     if min_loss < 2 * block_size:
@@ -1037,6 +1039,11 @@ def validate_eagle3_config(args: argparse.Namespace) -> None:
     num_anchors = int(getattr(args, "eagle3_num_anchors", 0))
     if num_anchors < 0:
         raise ValueError(f"training.eagle3_num_anchors must be >= 0, got {num_anchors}.")
+
+    if validate_anchor_trim(getattr(args, "anchor_trim", "none")) != "none":
+        raise ValueError(
+            "training.anchor_trim is only supported for DFlash, DFlash2 and DSpark drafts."
+        )
 
     ploss_weights = getattr(args, "ploss_weights", None)
     if ploss_weights is not None:
@@ -1525,6 +1532,7 @@ def _build_preflight_report(
     if isinstance(draft_model_config, DSparkConfig):
         add("Objective", "training.dflash_block_size", flat_args.dflash_block_size)
         add("Objective", "training.dspark_num_anchors", flat_args.dspark_num_anchors)
+        add("Objective", "training.anchor_trim", flat_args.anchor_trim)
         add("Objective", "training.dspark_num_target_layers", flat_args.dspark_num_target_layers)
         add("Objective", "training.dspark_loss_decay_gamma", flat_args.dspark_loss_decay_gamma)
         add("Objective", "training.dspark_ce_loss_alpha", flat_args.dspark_ce_loss_alpha)
@@ -1542,6 +1550,7 @@ def _build_preflight_report(
     elif isinstance(draft_model_config, DFlashConfig):
         add("Objective", "training.dflash_block_size", flat_args.dflash_block_size)
         add("Objective", "training.dflash_num_anchors", flat_args.dflash_num_anchors)
+        add("Objective", "training.anchor_trim", flat_args.anchor_trim)
         add("Objective", "training.dflash_num_target_layers", flat_args.dflash_num_target_layers)
         add("Objective", "training.dflash_loss_objective", flat_args.dflash_loss_objective)
         add("Objective", "training.dflash_loss_decay_gamma", flat_args.dflash_loss_decay_gamma)
