@@ -1,5 +1,19 @@
 # TorchSpec
 
+<p align="center">
+  <a href="https://arxiv.org/abs/2612.40677"><b>Paper</b></a> |
+  <a href="https://lightseek.org/blog/"><b>Blog</b></a> |
+  <a href="https://www.youtube.com/watch?v=M7fbxwBSIeI"><b>Talk</b></a> |
+  <a href="docs/"><b>Docs</b></a> |
+  <a href="https://huggingface.co/lightseekorg"><b>Models</b></a>
+</p>
+
+<p align="center">
+  <a href="https://hub.docker.com/r/lightseekorg/torchspec"><img src="https://img.shields.io/docker/pulls/lightseekorg/torchspec?logo=docker&label=docker" alt="Docker pulls"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/lightseekorg/TorchSpec" alt="License"></a>
+  <a href="https://github.com/lightseekorg/TorchSpec/commits/main"><img src="https://img.shields.io/github/commit-activity/w/lightseekorg/TorchSpec" alt="Commit activity"></a>
+</p>
+
 TorchSpec is a torch-native speculative decoding training framework. We introduce a disaggregated way of training speculative decoding draft models where inference and training are fully decoupled and stream hidden states directly from inference engine groups to distributed training workers via [Mooncake](https://github.com/kvcache-ai/Mooncake) store, allowing each side to scale independently.
 
 ## Adoption
@@ -32,6 +46,7 @@ Draft models trained with TorchSpec, available from other organizations:
 
 ## 🚀 Blogs and Announcements
 
+- 📄 [TorchSpec: A Framework for Disaggregated Speculative Decode Training](https://arxiv.org/abs/2612.40677) (arXiv, Dec 2026)
 - TorchSpec now integrates [SMG](https://github.com/smg-project/smg) for chat templating and tokenization in supported text training paths. (Oct 2026)
 - 🔥 [TorchSpec: Speculative Decoding Training at Scale](https://www.youtube.com/watch?v=M7fbxwBSIeI) (Youtube Video, Ray Summit 2026)
 - [Releasing Kimi K3 Draft Collection: Efficient Draft Training in TorchSpec](https://lightseek.org/blog/kimi-k3-draft-collection.html) (Sep 2026)
