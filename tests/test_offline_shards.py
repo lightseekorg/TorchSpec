@@ -597,8 +597,9 @@ def test_an_empty_shard_that_cannot_be_read_is_refused(tmp_path, monkeypatch):
         _locate(monkeypatch, index, directories)
 
 
+@pytest.mark.parametrize("content", ["{", "null", "[]"])
 @pytest.mark.parametrize("name", ["shard.json", "shard_plan.json"])
-def test_a_damaged_shard_file_is_refused(tmp_path, monkeypatch, name):
+def test_a_damaged_shard_file_is_refused(tmp_path, monkeypatch, name, content):
     """The node could hold new samples, so a warning is not enough."""
     empty, full = tmp_path / "empty", tmp_path / "full"
     shards = [
@@ -606,7 +607,7 @@ def test_a_damaged_shard_file_is_refused(tmp_path, monkeypatch, name):
         write_shard(_dataset(full, ["a"]), "shard-01"),
     ]
     index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
-    (empty / name).write_text("{")
+    (empty / name).write_text(content)
     with pytest.raises(ValueError, match="node ip-x, shard.json or shard_plan.json is damaged"):
         _locate(monkeypatch, index, {"x": empty, "y": full})
 

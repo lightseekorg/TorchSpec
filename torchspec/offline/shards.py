@@ -281,9 +281,12 @@ def _parse_index(path: Path, payload: dict[str, Any]) -> ShardIndex:
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    if not isinstance(value, dict):  # A null would look like a missing file.
+        raise ValueError(f"{path} does not hold a JSON object")
+    return value
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
