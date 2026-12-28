@@ -1,6 +1,10 @@
 # TorchSpec
 
 <p align="center">
+  <img src="docs/torchspec_logo.svg" alt="TorchSpec: a cycle of Collect Data, Training Experiments and Update Deployment" width="360">
+</p>
+
+<p align="center">
   <a href="https://arxiv.org/abs/2612.40677"><b>Paper</b></a> |
   <a href="https://lightseek.org/blog/"><b>Blog</b></a> |
   <a href="https://www.youtube.com/watch?v=M7fbxwBSIeI"><b>Talk</b></a> |
