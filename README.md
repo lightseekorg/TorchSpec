@@ -4,7 +4,7 @@
   <a href="https://arxiv.org/abs/2612.40677"><b>Paper</b></a> |
   <a href="https://lightseek.org/blog/"><b>Blog</b></a> |
   <a href="https://www.youtube.com/watch?v=M7fbxwBSIeI"><b>Talk</b></a> |
-  <a href="docs/"><b>Docs</b></a> |
+  <a href="docs/"><b>All docs</b></a> |
   <a href="https://huggingface.co/lightseekorg"><b>Models</b></a>
 </p>
 
