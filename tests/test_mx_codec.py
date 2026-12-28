@@ -357,6 +357,28 @@ def test_empty_weights(fmt, shape):
     assert decode_mx(codes, scales, fmt).shape == shape
 
 
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("policy", ["preserve", "fixed"])
+def test_flush_to_zero_only_affects_subnormal_weights(fmt, policy):
+    # Enough rows to use several threads. All weights are zero or normal FP32 values.
+    weight = torch.zeros(80000, 32)
+    weight[:, 1:5] = torch.tensor([2.0**-126, -(2.0**-125), 1.5 * 2.0**-125, -0.0])
+    for byte in (0, 1, 254):
+        scales = torch.full(MX_FORMATS[fmt].scales_shape(weight.shape), byte, dtype=torch.uint8)
+        # This also starts the worker threads, which keep the flush mode they start with.
+        expected = encode_mx(weight, fmt, scale_policy=policy, scales=scales)
+        decoded = decode_mx(*expected, fmt)
+        if not torch.set_flush_denormal(True):
+            pytest.skip("This CPU cannot flush subnormals")
+        try:
+            actual = encode_mx(weight, fmt, scale_policy=policy, scales=scales)
+            assert all(map(torch.equal, actual, expected))
+            assert same_bits(decode_mx(*actual, fmt), decoded)
+        finally:
+            torch.set_flush_denormal(False)
+        assert torch.equal(decoded, weight if byte < 254 else torch.zeros_like(weight))
+
+
 # ---- Bad input ----
 
 
@@ -411,44 +433,6 @@ def test_refuses_mismatched_arguments(fmt):
         decode_mx(codes.view(torch.float8_e5m2), scales, fmt)
     with pytest.raises(TypeError, match="E8M0"):
         decode_mx(codes, scales.float(), fmt)
-
-
-@pytest.mark.parametrize("fmt", FORMATS)
-def test_refuses_a_scale_that_is_flushed_to_zero(fmt):
-    weight = one_block(fmt, [1.0])
-    codes, scales = encode_mx(weight, fmt, scale_policy="ceil_pow2")
-    if not torch.set_flush_denormal(True):
-        pytest.skip("This CPU cannot flush subnormals")
-    try:
-        assert torch.equal(decode_mx(codes, scales, fmt), weight)
-        with pytest.raises(ValueError, match="flushed to zero"):
-            decode_mx(codes, one_scale(0), fmt)
-        for policy in ("preserve", "fixed"):
-            with pytest.raises(ValueError, match="flushed to zero"):
-                encode_mx(weight, fmt, scale_policy=policy, scales=one_scale(0))
-    finally:
-        torch.set_flush_denormal(False)
-
-
-@pytest.mark.parametrize("policy", ["preserve", "fixed"])
-def test_flushed_scale_is_found_by_every_thread(policy):
-    # The flush mode is set per thread, and this many scales are split between threads.
-    weight = torch.zeros(80000, 32)
-    scales = torch.full((80000, 1), ONE, dtype=torch.uint8)
-    threads = torch.get_num_threads()
-    torch.set_num_threads(2)
-    try:
-        encode_mx(weight, "mxfp8", scale_policy=policy, scales=scales)  # Starts the workers.
-        if not torch.set_flush_denormal(True):
-            pytest.skip("This CPU cannot flush subnormals")
-        for row in (0, 79999):
-            flushed = scales.clone()
-            flushed[row] = 0
-            with pytest.raises(ValueError, match="flushed to zero"):
-                encode_mx(weight, "mxfp8", scale_policy=policy, scales=flushed)
-    finally:
-        torch.set_flush_denormal(False)
-        torch.set_num_threads(threads)
 
 
 def test_unknown_format():

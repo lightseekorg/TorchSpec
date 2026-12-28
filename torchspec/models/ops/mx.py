@@ -27,8 +27,8 @@ bytes, signed zeros included. Codes and scales are returned as raw ``uint8``; a 
 another label for the same bytes, such as ``int8`` or ``float8_e4m3fn``, can ``view`` them.
 
 Weights are finite, so both directions raise ``ValueError`` on NaN and overflow. Encoding also
-refuses magnitudes above 2^127, which could round to 2^128. Results below 2^-126 are subnormal and
-are lost under ``torch.set_flush_denormal(True)``.
+refuses magnitudes above 2^127, which could round to 2^128. Weights below 2^-126 are subnormal and
+are lost under ``torch.set_flush_denormal(True)``; everything else is the same in that mode.
 """
 
 import math
@@ -43,9 +43,7 @@ SCALE_POLICIES = ("preserve", "ceil_pow2", "fixed")
 # E8M0: byte b is 2^(b - 127), and 0xFF is NaN.
 _E8M0_BIAS = 127
 _E8M0_NAN = 0xFF
-_E8M0_VALUES = torch.tensor(
-    [2.0 ** (b - _E8M0_BIAS) for b in range(_E8M0_NAN)] + [math.nan], dtype=torch.float32
-)
+_POW2 = torch.tensor([2.0**e for e in range(-64, 65)], dtype=torch.float32)
 
 # E2M1: a sign bit above three magnitude bits. It has no inf or NaN.
 _E2M1_MAGNITUDES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
@@ -115,24 +113,26 @@ def _as_bytes(t: torch.Tensor, what: str, *labels: torch.dtype) -> torch.Tensor:
 def _scale_bytes(scales: torch.Tensor, expected_shape: tuple[int, ...]) -> torch.Tensor:
     if tuple(scales.shape) != expected_shape:
         raise ValueError(f"Expected scales of shape {expected_shape}, got {tuple(scales.shape)}")
-    return _as_bytes(scales, "E8M0 scales", torch.float8_e8m0fnu)
+    scale_bytes = _as_bytes(scales, "E8M0 scales", torch.float8_e8m0fnu)
+    if (scale_bytes == _E8M0_NAN).any():
+        raise ValueError("E8M0 scales contain NaN (0xFF)")
+    return scale_bytes
 
 
-def _scale_values(scale_bytes: torch.Tensor) -> torch.Tensor:
-    values = _E8M0_VALUES.to(scale_bytes.device)
-    # Byte 0 is subnormal. Read as zero, it would turn the encoder's division into NaN codes. The
-    # flush mode is per thread, so test bytes, and one element, which stays on this thread.
-    if (scale_bytes == 0).any() and (values[:1] == 0).item():
-        raise ValueError("E8M0 scale 2^-127 is flushed to zero; turn off torch.set_flush_denormal")
-    return values[scale_bytes.int()]
+def _pow2_factors(exponent: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two factors of 2^exponent. 2^-127 itself is subnormal and can be flushed to zero."""
+    half = exponent >> 1
+    pow2 = _POW2.to(exponent.device)
+    return pow2[half + 64], pow2[exponent - half + 64]
 
 
-def _expand_scales(scale_bytes: torch.Tensor, fmt: MXFormat, weight_shape) -> torch.Tensor:
-    """FP32 scales, one per element of the weight."""
-    rows, cols = weight_shape[-2:]
-    scales = _scale_values(scale_bytes)
-    scales = scales.repeat_interleave(fmt.block[0], -2)[..., :rows, :]
-    return scales.repeat_interleave(fmt.block[1], -1)[..., :cols]
+def _times_pow2(x: torch.Tensor, exponent: torch.Tensor, fmt: MXFormat) -> torch.Tensor:
+    """``x * 2^exponent`` with one exponent per block."""
+    rows, cols = x.shape[-2:]
+    for factor in _pow2_factors(exponent):
+        factor = factor.repeat_interleave(fmt.block[0], -2)[..., :rows, :]
+        x = x * factor.repeat_interleave(fmt.block[1], -1)[..., :cols]
+    return x
 
 
 def _block_amax(magnitude: torch.Tensor, fmt: MXFormat, scales_shape) -> torch.Tensor:
@@ -172,9 +172,9 @@ def decode_mx(codes: torch.Tensor, scales: torch.Tensor, fmt: str) -> torch.Tens
         values = raw.view(torch.float8_e4m3fn).to(torch.float32)
 
     scale_bytes = _scale_bytes(scales, layout.scales_shape(values.shape))
-    weight = values * _expand_scales(scale_bytes, layout, values.shape)
+    weight = _times_pow2(values, scale_bytes.int() - _E8M0_BIAS, layout)
     if not weight.isfinite().all():
-        raise ValueError(f"{fmt} weight has a NaN code, a NaN scale or a value beyond FP32")
+        raise ValueError(f"{fmt} weight has a NaN code or a value beyond FP32")
     return weight
 
 
@@ -215,17 +215,16 @@ def encode_mx(
         scale_bytes = _ceil_pow2_scales(amax, layout.max_value)
     else:
         scale_bytes = _scale_bytes(scales, scales_shape)
-        if (scale_bytes == _E8M0_NAN).any():
-            raise ValueError("E8M0 scales contain NaN (0xFF)")
         if scale_policy == "preserve":
             amax = _block_amax(magnitude, layout, scales_shape)
-            saturated = amax / _scale_values(scale_bytes) >= layout.rescale_from
+            low, high = _pow2_factors(_E8M0_BIAS - scale_bytes.int())
+            saturated = amax * low * high >= layout.rescale_from
             grown = _ceil_pow2_scales(amax, layout.max_value)
             scale_bytes = torch.where(saturated, grown, scale_bytes)
         else:
             scale_bytes = scale_bytes.clone()  # Never hand back the caller's own tensor.
 
-    scaled = weight / _expand_scales(scale_bytes, layout, weight.shape)
+    scaled = _times_pow2(weight, _E8M0_BIAS - scale_bytes.int(), layout)
     # Clamping first keeps E4M3 from rounding an overflow to NaN.
     scaled = scaled.clamp(-layout.max_value, layout.max_value)
     if layout.element == "e4m3":
