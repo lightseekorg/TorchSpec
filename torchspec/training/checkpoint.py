@@ -35,8 +35,8 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torchspec.models.draft.base import Eagle3DraftModel
 from torchspec.models.draft.dflash2 import DFlash2DraftModel
 from torchspec.models.draft.dspark import DSparkDraftModel
-from torchspec.models.draft.eagle4_moe import stack_latent_experts
 from torchspec.models.draft.keymap import to_internal_keys
+from torchspec.models.draft.moe import stack_latent_experts
 from torchspec.utils.distributed import get_gloo_group
 from torchspec.utils.logging import logger
 

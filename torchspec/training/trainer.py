@@ -40,6 +40,7 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.data.utils import DataCollatorWithPadding
+from torchspec.models.draft.moe import update_router_biases
 from torchspec.training import checkpoint
 from torchspec.training.data_fetcher import MooncakeDataFetcher, PrefetchedDataFetcher
 from torchspec.training.fsdp import init_empty_weights
@@ -486,6 +487,9 @@ class Trainer(abc.ABC):
 
         self.global_step += 1
 
+        if all_step_metrics:
+            self._balance_moe_load(step)
+
         metrics = self._aggregate_metrics(all_step_metrics, step, grad_norm=grad_norm)
         if perf:
             optimizer_events = []
@@ -508,6 +512,13 @@ class Trainer(abc.ABC):
                 )
 
         return metrics
+
+    def _balance_moe_load(self, step: int) -> None:
+        """Step the draft's MoE router biases, if it has any. Runs on every rank."""
+        imbalance = update_router_biases(self.draft_model)
+        if imbalance is not None and step % 50 == 0:
+            ratios = ", ".join(f"{ratio:.2f}" for ratio in imbalance.tolist())
+            logger.info(f"step {step}: MoE max/mean expert load {ratios}")
 
     def _iter_batches_from_queue(self, num_batches: int):
         yield from itertools.islice(self.data_fetcher, num_batches)

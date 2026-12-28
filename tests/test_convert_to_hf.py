@@ -105,6 +105,65 @@ def test_pruned_export(tmp_path: Path, monkeypatch, draft_config, export_for_vll
     assert json.loads((output_dir / "config.json").read_text()) == expected_config
 
 
+_MOE = {
+    **_LLAMA,
+    "architectures": ["LlamaForCausalLMEagle4"],
+    "enable_moe": True,
+    "n_routed_experts": 4,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 8,
+    "n_shared_experts": 1,
+}
+_LATENT_MOE = {
+    **_MOE,
+    "moe_architecture": "nemotron_latent_relu2",
+    "hidden_act": "relu2",
+    "moe_latent_size": 12,
+    "moe_shared_expert_intermediate_size": 24,
+}
+
+
+@pytest.mark.parametrize("draft_config", [_MOE, _LATENT_MOE], ids=["swiglu", "latent"])
+def test_moe_export(tmp_path: Path, draft_config):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(draft_config))
+    config = AutoDraftModelConfig.from_file(str(config_path))
+    model = AutoEagle3DraftModel.from_config(config).to(torch.bfloat16)
+    mlp = model.midlayer.mlp
+    with torch.no_grad():
+        for weight in mlp.experts.parameters():
+            weight.normal_()
+        mlp.gate.e_score_correction_bias.normal_()
+    state = {f"draft_model.{k}": v for k, v in model.state_dict().items()}
+
+    def export(name):
+        dcp.save({"model_state": {"model": state}}, checkpoint_id=tmp_path / name, no_dist=True)
+        output_dir = tmp_path / f"{name}_hf"
+        convert_to_hf._convert_fsdp_to_hf(str(config_path), str(tmp_path / name), str(output_dir))
+        return load_file(output_dir / "model.safetensors")
+
+    exported = export("checkpoint")
+    prefix = "layers.0.mlp."
+    experts = {k: v for k, v in exported.items() if k.startswith(f"{prefix}experts.")}
+    if draft_config is _MOE:
+        expected = {f"{prefix}experts.{name}": w for name, w in mlp.experts.named_parameters()}
+    else:  # one key per expert
+        expected = {
+            f"{prefix}experts.{i}.{name}.weight": w[i]
+            for name, w in mlp.experts.named_parameters()
+            for i in range(4)
+        }
+    expected[f"{prefix}gate.weight"] = mlp.gate.weight
+    expected[f"{prefix}gate.e_score_correction_bias"] = mlp.gate.e_score_correction_bias
+    assert set(experts) == {key for key in expected if ".experts." in key}
+    for key, value in expected.items():
+        assert exported[key].dtype == value.dtype and torch.equal(exported[key], value), key
+
+    state.pop(next(key for key in state if ".mlp.experts." in key))
+    with pytest.raises(RuntimeError, match=r"missing=\['midlayer.mlp.experts."):
+        export("incomplete")
+
+
 def _pre_pruned_checkpoint(tmp_path, draft_config, kept):
     """Save a draft with a pruned head the way training does, and return it with its paths."""
     config_path = tmp_path / "config.json"

@@ -61,8 +61,8 @@ from typing_extensions import override
 
 from torchspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
 from torchspec.models.draft.dflash2 import dflash2_config_for_serving
-from torchspec.models.draft.eagle4_moe import split_latent_experts
 from torchspec.models.draft.keymap import DRAFT_WEIGHT_KEY_REMAP
+from torchspec.models.draft.moe import split_latent_experts
 
 logging.basicConfig(
     level=logging.INFO,

@@ -36,6 +36,7 @@ from torchspec.models.draft.dspark import (
     K3DSparkModel,
 )
 from torchspec.models.draft.llama3_eagle import LlamaForCausalLMEagle3
+from torchspec.models.draft.moe import validate_moe_config
 from torchspec.utils.logging import logger
 
 
@@ -128,7 +129,9 @@ class AutoDraftModelConfig:
         if "draft_vocab_size" not in config or config["draft_vocab_size"] is None:
             config["draft_vocab_size"] = config.get("vocab_size", None)
 
-        return cls._config_mapping[architecture].from_dict(config)
+        draft_config = cls._config_mapping[architecture].from_dict(config)
+        validate_moe_config(draft_config)
+        return draft_config
 
     @classmethod
     def from_file(cls, config_path: str):
