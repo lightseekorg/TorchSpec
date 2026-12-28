@@ -1,7 +1,7 @@
 # TorchSpec
 
 <p align="center">
-  <img src="docs/torchspec_logo.svg" alt="TorchSpec: a cycle of Collect Data, Training Experiments and Update Deployment" width="360">
+  <img src="docs/torchspec_logo.svg" alt="TorchSpec: a cycle of Collect Data, Training Experiments and Update Deployment" width="260">
 </p>
 
 <p align="center">
@@ -18,7 +18,9 @@
   <a href="https://github.com/lightseekorg/TorchSpec/commits/main"><img src="https://img.shields.io/github/commit-activity/w/lightseekorg/TorchSpec" alt="Commit activity"></a>
 </p>
 
-TorchSpec is a torch-native speculative decoding training framework. We introduce a disaggregated way of training speculative decoding draft models where inference and training are fully decoupled and stream hidden states directly from inference engine groups to distributed training workers via [Mooncake](https://github.com/kvcache-ai/Mooncake) store, allowing each side to scale independently.
+TorchSpec is a torch-native speculative decoding training framework. Our mission is to make draft model training fast and reliable for production workloads.
+
+We introduce a disaggregated way of training speculative decoding draft models where inference and training are fully decoupled and stream hidden states directly from inference engine groups to distributed training workers via [Mooncake](https://github.com/kvcache-ai/Mooncake) store, allowing each side to scale independently.
 
 ## Adoption
 
