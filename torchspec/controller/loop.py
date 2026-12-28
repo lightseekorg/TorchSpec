@@ -276,8 +276,8 @@ def training_loop(
     dispatch_attempts = 0
     consecutive_failures = 0
     queued_batches = 0
-    # Until this run has its first batch, it is not known whether inference produces any samples.
-    has_dispatched = False
+    # Until a pass over the dataset has given a batch, inference may be slow or failing.
+    pass_has_batch = False
     idle_checks = 0
     pool_size_before_pass = 0
     is_full_pass = resume_skip == 0
@@ -303,7 +303,7 @@ def training_loop(
             if dispatched:
                 queued_batches += 1
                 consecutive_failures = 0
-                has_dispatched = True
+                pass_has_batch = True
             else:
                 consecutive_failures += 1
                 if queued_batches >= accumulation_steps:
@@ -328,7 +328,7 @@ def training_loop(
                 should_reload = False
                 if steps_in_current_epoch >= steps_per_epoch:
                     should_reload = True
-                elif not has_dispatched:
+                elif not pass_has_batch:
                     # The first samples can take long, for example while an engine compiles. The
                     # last one can also reach the pool just after its size was read, so inference
                     # must be idle in two checks.
@@ -339,16 +339,16 @@ def training_loop(
                     if idle_checks >= 2 and pool_size < status["dispatch_batch_size"]:
                         if is_full_pass and pool_size <= pool_size_before_pass:
                             raise RuntimeError(
-                                "Training cannot start: inference has processed the whole "
-                                "training dataset and produced no new samples. Look for 'Engine "
-                                "dispatch failed' in the log."
+                                f"Training cannot continue after step {completed_steps}: inference "
+                                "has processed the whole training dataset and produced no new "
+                                "samples. Look for 'Engine dispatch failed' in the log."
                             )
                         logger.warning(
-                            f"Inference is done, but the first batch needs "
+                            f"Inference is done, but the next batch needs "
                             f"{status['dispatch_batch_size']} samples and only {pool_size} are "
                             f"there. Reloading dataset."
                         )
-                        idle_checks, pool_size_before_pass, is_full_pass = 0, pool_size, True
+                        pool_size_before_pass = pool_size
                         should_reload = True
                 elif (
                     consecutive_failures >= 500
@@ -364,6 +364,7 @@ def training_loop(
                         f"{steps_in_current_epoch}/{steps_per_epoch} steps in epoch). "
                         f"Reloading dataset."
                     )
+                    pool_size_before_pass = status["sample_pool_size"]
                     should_reload = True
 
                 if should_reload:
@@ -371,6 +372,7 @@ def training_loop(
                         current_epoch += 1
                         steps_in_current_epoch = 0
                         consecutive_failures = 0
+                        idle_checks, is_full_pass, pass_has_batch = 0, True, False
                         logger.info(f"Dataset exhausted, reloading (epoch {current_epoch})...")
                         ray.get(controller.reload_dataset.remote())
                     else:
@@ -511,6 +513,10 @@ def training_loop(
                 if completed_steps < num_steps:
                     current_epoch += 1
                     steps_in_current_epoch = 0
+                    # Samples can arrive during a checkpoint save, so read the pool size again.
+                    status = ray.get(controller.get_full_status.remote())
+                    pool_size_before_pass = status["sample_pool_size"]
+                    idle_checks, is_full_pass, pass_has_batch = 0, True, False
                     logger.info(f"Dataset exhausted, reloading (epoch {current_epoch})...")
                     ray.get(controller.reload_dataset.remote())
                 else:

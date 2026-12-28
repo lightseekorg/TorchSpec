@@ -723,11 +723,11 @@ class _Inference:
         return {"prompts_done": 3 * (self.passes - (self.waiting > 0))}
 
 
-def _train_with(inference, start_step=0):
+def _train_with(inference, start_step=0, num_steps=1, steps_per_epoch=None):
     return _run_mock_training_loop(
         prefetch_depth=0,
-        num_steps=start_step + 1,
-        steps_per_epoch=start_step + 1,
+        num_steps=start_step + num_steps,
+        steps_per_epoch=steps_per_epoch or start_step + num_steps,
         start_step=start_step,
         inference=inference,
     )[0]
@@ -780,3 +780,48 @@ def test_a_resumed_run_tries_the_whole_dataset_before_it_stops():
     with pytest.raises(RuntimeError, match="produced no new samples"):
         _train_with(inference, start_step=3)
     assert inference.passes == 2
+
+
+@pytest.mark.parametrize("steps_per_epoch", [1, 5], ids=["at-epoch-end", "within-epoch"])
+def test_training_stops_if_all_later_samples_fail(steps_per_epoch):
+    inference = _Inference([4, 0])
+    with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+        _train_with(inference, num_steps=5, steps_per_epoch=steps_per_epoch)
+    assert inference.passes == 2
+
+
+def test_samples_left_from_an_earlier_pass_do_not_hide_that_all_samples_fail():
+    inference = _Inference([10, 0, 0])
+    with pytest.raises(RuntimeError, match="after step 2.*produced no new samples"):
+        _train_with(inference, num_steps=5, steps_per_epoch=1)
+    assert inference.passes == 3
+
+
+def test_a_sample_that_arrives_after_the_last_step_of_an_epoch_does_not_count_as_new():
+    """Saving a checkpoint at the end of an epoch gives such samples time to arrive."""
+    inference = _Inference([4, 0])
+
+    def last_sample_arrives(*_):
+        inference.pool += 1
+
+    with mock.patch("torchspec.controller.loop._maybe_sync_draft_weights", last_sample_arrives):
+        with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+            _train_with(inference, num_steps=5, steps_per_epoch=1)
+    assert inference.passes == 2
+
+
+@pytest.mark.parametrize("where", ["queue", "taken"])
+def test_training_waits_for_slow_later_samples(where):
+    inference = _Inference([4, 4, 4], duration=3000, where=where)
+    assert _train_with(inference, num_steps=3, steps_per_epoch=1) == [
+        "train:0",
+        "train:1",
+        "train:2",
+    ]
+    assert inference.passes == 3
+
+
+def test_later_batches_can_need_several_passes():
+    inference = _Inference([5, 1, 1, 1, 3, 1])
+    assert _train_with(inference, num_steps=3) == ["train:0", "train:1", "train:2"]
+    assert inference.passes == 6
