@@ -71,6 +71,7 @@ class DFlashTrainer(Trainer):
             loss_decay_gamma=self.loss_decay_gamma,
             ce_loss_alpha=self.ce_loss_alpha,
             l1_loss_alpha=self.l1_loss_alpha,
+            anchor_trim=self.anchor_trim,
         )
 
     def __init__(self, args: Namespace):
@@ -79,6 +80,7 @@ class DFlashTrainer(Trainer):
         self.num_target_layers = getattr(args, "dflash_num_target_layers", 5)
         self.block_size = getattr(args, "dflash_block_size", 16)
         self.num_anchors = getattr(args, "dflash_num_anchors", 512)
+        self.anchor_trim = getattr(args, "anchor_trim", "none")
         self.loss_objective = getattr(args, "dflash_loss_objective", "decay")
         self.dpace_alpha = getattr(args, "dflash_dpace_alpha", 0.5)
         self.loss_decay_gamma = getattr(args, "dflash_loss_decay_gamma", 7.0)
