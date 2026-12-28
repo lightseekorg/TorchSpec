@@ -80,7 +80,10 @@ _PRETOKENIZED_CONTRACT_COLUMNS = frozenset(
 
 def _is_pretokenized_dataset(dataset) -> bool:
     """Return whether an HF dataset exposes the offline token/mask contract."""
-    columns = set(getattr(dataset, "column_names", None) or ())
+    columns = getattr(dataset, "column_names", None)
+    if columns is None:  # A stream of a JSON file does not know its columns.
+        columns = next(iter(dataset), {})
+    columns = set(columns)
     has_ids = "input_ids" in columns
     has_mask = bool(columns & {"packed_loss_mask", "loss_mask"})
     if has_ids != has_mask:

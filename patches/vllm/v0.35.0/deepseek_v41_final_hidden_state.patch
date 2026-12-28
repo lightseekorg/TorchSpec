@@ -1,0 +1,35 @@
+Capture what the final norm of DeepSeek V4.1 takes as input.
+
+V4.1 has several residual streams. v0.35.0 captures the mean of them after every
+layer. That is right for the inputs of the layers, but the model does not take the
+mean before its final norm: it weights the streams with the mixes of the last layer.
+Training computes the target logits from this capture, so it needs that state.
+
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -1404,6 +1404,12 @@
+         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
+         assert pre_mix is not None
+         hidden_states = hc_collapse_triton(hidden_states, pre_mix)
++        if self.end_layer in self.aux_hidden_state_layers:
++            # Layers are in ascending order, so this capture is the last one.
++            final_aux = hidden_states
++            if self.use_sequence_parallel:
++                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
++            aux_hidden_states[-1] = final_aux
+         hidden_states = self.norm(hidden_states)
+         if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
+             # Without MTP, gather only the collapsed and normalized hidden states.
+--- a/vllm/models/deepseek_v41/nvidia/vl_model.py
++++ b/vllm/models/deepseek_v41/nvidia/vl_model.py
+@@ -127,6 +127,10 @@
+     SupportsEagle3,
+     SupportsLoRA,
+ ):
++    # TorchSpec looks for this: the capture after the last layer is what the final
++    # norm takes, not the mean of the streams.
++    captures_final_norm_input = True
++
+     """Multimodal entry point for DeepSeek-V4.1 checkpoints with a vision tower.
+ 
+     `SupportsEagle3` (aux hidden-state plumbing for MTP/DSpark drafters)

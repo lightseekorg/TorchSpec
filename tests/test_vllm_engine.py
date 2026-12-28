@@ -539,6 +539,7 @@ class TestAuxLayerIdResolution:
         aux_layers: list[int] | None = None,
         pp_size: int = 1,
         attn_res_block_size: int | None = None,
+        architecture: str = "MockForCausalLM",
     ) -> list[int]:
         """Drive ``VllmEngine.init()`` with heavy deps stubbed and return
         the resolved ``aux_hidden_state_layer_ids``."""
@@ -574,7 +575,9 @@ class TestAuxLayerIdResolution:
         # SimpleNamespace lacks `text_config`, so the production
         # `getattr(_cfg, "text_config", _cfg)` falls through to _cfg itself.
         stub_cfg = SimpleNamespace(
-            num_hidden_layers=num_hidden_layers, attn_res_block_size=attn_res_block_size
+            num_hidden_layers=num_hidden_layers,
+            attn_res_block_size=attn_res_block_size,
+            architectures=[architecture],
         )
         monkeypatch.setattr(
             transformers.AutoConfig,
@@ -662,6 +665,64 @@ class TestAttnResStageBoundary:
     def test_other_models_may_capture_a_stage_end(self, monkeypatch):
         result = self._init(monkeypatch, [18, 18], [17], attn_res_block_size=None)
         assert result == [18, 36]
+
+
+class TestDeepseekV41:
+    """Its vLLM model needs a patch, and by default skips layers for most prompt tokens."""
+
+    @staticmethod
+    def _fake_vllm(monkeypatch, **attributes):
+        module = types.ModuleType("vllm.models.deepseek_v41")
+        module.DeepseekV41ForCausalLM = type("DeepseekV41ForCausalLM", (), attributes)
+        monkeypatch.setitem(sys.modules, "vllm.models.deepseek_v41", module)
+
+    @staticmethod
+    def _init(monkeypatch):
+        return TestAuxLayerIdResolution._run_init(
+            monkeypatch,
+            num_hidden_layers=40,
+            aux_layers=[36, 37, 38],
+            architecture="DeepseekV41ForCausalLM",
+        )
+
+    def test_captures_the_inputs_of_the_target_layers(self, monkeypatch):
+        self._fake_vllm(monkeypatch, captures_final_norm_input=True)
+        assert self._init(monkeypatch) == [37, 38, 39, 40]
+
+    def test_config_comes_from_vllm_if_transformers_does_not_know_the_model(self, monkeypatch):
+        from torchspec.inference.engine import vllm_engine
+
+        def unknown(*_args, **_kwargs):
+            raise ValueError("model type `deepseek_v41` is not recognized")
+
+        monkeypatch.setattr(vllm_engine.AutoConfig, "from_pretrained", unknown)
+        config = types.ModuleType("vllm.transformers_utils.config")
+        config.get_config = lambda path, trust_remote_code: (path, trust_remote_code)
+        monkeypatch.setitem(sys.modules, "vllm.transformers_utils.config", config)
+        engine = vllm_engine.VllmEngine.__new__(vllm_engine.VllmEngine)
+        engine.args = types.SimpleNamespace(target_model_path="v41", trust_remote_code=False)
+        assert engine._load_target_config() == ("v41", False)
+
+    def test_a_vllm_without_the_patch_is_refused(self, monkeypatch):
+        self._fake_vllm(monkeypatch)
+        with pytest.raises(RuntimeError, match="wrong last hidden state"):
+            self._init(monkeypatch)
+
+    @pytest.mark.parametrize("is_v41", [True, False])
+    def test_every_layer_runs_on_every_token(self, monkeypatch, is_v41):
+        from torchspec.inference.engine.vllm_engine import VllmEngine
+
+        llm = MagicMock()
+        monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=llm))
+        engine = VllmEngine.__new__(VllmEngine)
+        engine.rank, engine.base_gpu_id, engine.node_rank = 0, None, 0
+        engine.aux_hidden_state_layer_ids = [37, 38, 39, 40]
+        engine._is_deepseek_v41 = is_v41
+        engine.args = types.SimpleNamespace(
+            target_model_path="mock-model", vllm_extra_args={"swa_bounded_replay": True}
+        )
+        engine._init_engine(1, 1, 1, 0.8, None)
+        assert llm.call_args.kwargs["swa_bounded_replay"] is not is_v41
 
 
 # =============================================================================
