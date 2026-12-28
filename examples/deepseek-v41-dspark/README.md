@@ -24,12 +24,12 @@ code, and cover the export, resuming, and training on two ranks.
 On GB200 nodes with the real checkpoint, these also ran:
 
 - Capture with vLLM, on one node. On 48 conversations, the target's loss on the next tokens is
-  1.0800 from these hidden states and 1.0802 from those of DeepSeek's inference code. The accept
-  length of the released draft is 2.498 and 2.499.
+  1.0802 from these hidden states and 1.0800 from those of DeepSeek's inference code. The accept
+  length of the released draft is 2.499 and 2.498.
 - Steps 1 to 3 of this guide with a small sample, on one node. A repeated capture skipped the saved
   conversations.
 - Training, resuming and exporting, on one node, for a few updates and with fewer anchors per
-  forward.
+  forward. The export, loaded for a new run, scored the same as the weights it was made from.
 - Four passes over a larger set of long conversations, on 4 nodes. Many of them needed several
   forwards. The settings differed from `config.yaml` in `max_seq_length` (102400), the warmup, the
   sample pool and Mooncake (RDMA, with more memory).
