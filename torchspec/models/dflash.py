@@ -32,7 +32,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchspec.models.ops.anchors import sample_anchor_positions
+from torchspec.models.ops.anchors import (
+    sample_anchor_positions,
+    trimmed_anchor_width,
+    validate_anchor_trim,
+)
 from torchspec.models.ops.flex_attention import compile_friendly_create_block_mask
 from torchspec.models.ops.loss import validate_dflash_loss_weights
 
@@ -151,6 +155,7 @@ class DFlashModel(nn.Module):
         loss_decay_gamma: float = 7.0,
         ce_loss_alpha: float = 1.0,
         l1_loss_alpha: float = 0.0,
+        anchor_trim: str = "none",
     ):
         super().__init__()
         loss_objective = loss_objective.lower()
@@ -166,6 +171,7 @@ class DFlashModel(nn.Module):
         self.layer_block_mask_options: list[dict] | None = None
         self.block_size = block_size
         self.num_anchors = num_anchors
+        self.anchor_trim = validate_anchor_trim(anchor_trim)
         self.loss_objective = loss_objective
         self.dpace_alpha = dpace_alpha
         self.loss_decay_gamma = loss_decay_gamma
@@ -346,7 +352,8 @@ class DFlashModel(nn.Module):
             draft_hidden: [B, n_blocks*block_size, D] pre-loss draft hidden states
             anchor_positions: [B, n_blocks] sampled anchor positions
             block_keep_mask: [B, n_blocks] bool validity of each anchor slot
-            n_blocks: number of anchor slots (== num_anchors)
+            n_blocks: number of anchor slots (num_anchors, or fewer when training with
+                ``anchor_trim``)
         """
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -358,7 +365,14 @@ class DFlashModel(nn.Module):
         anchor_positions, block_keep_mask = self._sample_anchor_positions(
             seq_len, loss_mask, device
         )
-        n_blocks = anchor_positions.shape[1]
+        n_blocks = head_blocks = anchor_positions.shape[1]
+        # Eval keeps every slot, so its numbers do not depend on the setting.
+        if self.training and self.anchor_trim != "none":
+            head_blocks = trimmed_anchor_width(block_keep_mask)
+            if self.anchor_trim == "both":
+                n_blocks = head_blocks
+                anchor_positions = anchor_positions[:, :n_blocks]
+                block_keep_mask = block_keep_mask[:, :n_blocks]
 
         # 3. Create noise embeddings (anchor token + MASK tokens)
         noise_embedding = self._create_noise_embed(input_ids, anchor_positions, block_keep_mask)
@@ -414,7 +428,12 @@ class DFlashModel(nn.Module):
             position_span=max(seq_len, self.block_size),
         )
 
-        return draft_hidden, anchor_positions, block_keep_mask, n_blocks
+        if head_blocks < n_blocks:
+            draft_hidden = draft_hidden[:, : head_blocks * self.block_size]
+            anchor_positions = anchor_positions[:, :head_blocks]
+            block_keep_mask = block_keep_mask[:, :head_blocks]
+
+        return draft_hidden, anchor_positions, block_keep_mask, head_blocks
 
     def forward(
         self,

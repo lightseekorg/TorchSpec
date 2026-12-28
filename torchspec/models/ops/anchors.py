@@ -26,6 +26,32 @@ import torch
 
 from torchspec.utils.logging import logger
 
+ANCHOR_TRIM_MODES = ("none", "head", "both")
+# Trimmed widths are multiples of this, so FlexAttention and torch.compile see few shapes and
+# the draft length stays a whole number of FlexAttention's 128-token mask blocks.
+ANCHOR_TRIM_BUCKET = 128
+
+
+def validate_anchor_trim(mode: str) -> str:
+    if mode not in ANCHOR_TRIM_MODES:
+        raise ValueError(
+            f"Unknown training.anchor_trim {mode!r}; expected one of {', '.join(ANCHOR_TRIM_MODES)}."
+        )
+    return mode
+
+
+def trimmed_anchor_width(keep_mask: torch.Tensor) -> int:
+    """Leading anchor slots that hold every used slot of the batch, in whole buckets.
+
+    A batch without anchors keeps one bucket: every rank must still run each layer, or its
+    collectives would not match the other ranks'. Reading the width waits for the device.
+    """
+    num_anchors = keep_mask.shape[1]
+    slot_numbers = torch.arange(1, num_anchors + 1, device=keep_mask.device)
+    used = max(int((slot_numbers * keep_mask).max()), 1)
+    buckets = (used + ANCHOR_TRIM_BUCKET - 1) // ANCHOR_TRIM_BUCKET
+    return min(buckets * ANCHOR_TRIM_BUCKET, num_anchors)
+
 
 def _candidates(seq_len: int, loss_mask: torch.Tensor, block_size: int, device: torch.device):
     """Positions usable as anchors, as (num_candidates, valid, valid_counts, masked_indices).
@@ -69,7 +95,8 @@ def sample_anchor_positions(
     Always returns exactly ``num_anchors`` anchor slots so that
     ``Q_LEN = num_anchors * block_size`` is constant across steps, preventing
     FlexAttention recompilation from shape changes. Samples with fewer valid positions
-    leave the excess slots masked off.
+    leave the excess slots, always the last ones, masked off; ``trimmed_anchor_width`` says
+    how many of them can be cropped.
 
     ``max_gap`` is how many supervised positions may sit *between* neighbouring anchors,
     so ``max_gap=0`` puts them side by side (5, 6, 7, ...). It matters because anchor ``a``
