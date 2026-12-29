@@ -409,9 +409,12 @@ class SegmentStore:
             self._segment_end and self._segment_end + extent > self.segment_bytes
         )
         if new_segment:
-            # A commit covers one segment. A full disk loses no sample, as close() finishes it.
-            self._start_commit()
-            self.check_disk(extent)
+            self._start_commit()  # A commit covers one segment.
+            try:
+                self.check_disk(extent)
+            except BaseException:
+                self._finish_commit()  # A capture that stops here has saved all earlier samples.
+                raise
         try:
             with disk_full_errors(self.root):
                 if new_segment:
@@ -453,9 +456,13 @@ class SegmentStore:
         self._finish_commit()
         self.open_writer()
         entries, self._pending, self._pending_bytes = self._pending, [], 0
-        self._running = self._committer.submit(
-            self._write_commit, entries, self._segment_fd, self._segment_name
-        )
+        try:
+            self._running = self._committer.submit(
+                self._write_commit, entries, self._segment_fd, self._segment_name
+            )
+        except BaseException:  # For example when the thread cannot start.
+            self._failed = True
+            raise
 
     def _finish_commit(self) -> None:
         """Wait for the commit in the background, if there is one, and raise its error."""

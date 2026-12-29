@@ -449,6 +449,33 @@ def test_a_failed_write_keeps_the_commit_that_still_runs(tmp_path, slow_sync):
     _assert_samples(tmp_path, [0])
 
 
+def test_a_full_disk_is_reported_after_the_running_commit(tmp_path, slow_sync):
+    layout = segment_store.segment_layout(checksum=False) | {"segment_bytes": 4096}
+    with patch("torchspec.offline.dataset.segment_layout", return_value=layout):
+        dataset = _create(tmp_path)
+    _append(dataset, 0)
+    assert slow_sync.started.wait(10)
+    threading.Timer(0.2, slow_sync.release.set).start()
+    with patch.object(dataset._segments, "check_disk", side_effect=DiskFullError("full")):
+        with pytest.raises(DiskFullError):
+            _append(dataset, 1)
+    _assert_samples(tmp_path, [0])  # Before the writer closes.
+    dataset.close()
+
+
+def test_a_commit_thread_that_cannot_start_is_not_a_saved_batch(tmp_path):
+    dataset = _create(tmp_path)
+    _append(dataset, 0)
+    with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start")):
+        with pytest.raises(RuntimeError, match="can't start"):
+            dataset.flush()
+    with pytest.raises(RuntimeError, match="reopen"):
+        dataset.flush()
+    dataset.close()
+    assert OfflineDataset(tmp_path).count("train") == 0
+    _write(tmp_path, [0])
+
+
 def test_a_new_segment_does_not_wait_for_the_last_commit_of_the_old_one(tmp_path, slow_sync):
     layout = segment_store.segment_layout(checksum=False) | {"segment_bytes": 4096}
     with patch("torchspec.offline.dataset.segment_layout", return_value=layout):
