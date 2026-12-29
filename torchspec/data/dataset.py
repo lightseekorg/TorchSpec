@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import contextlib
+import functools
 import hashlib
 import json
 import logging as _logging
@@ -317,7 +318,20 @@ def _init_pool_worker(worker_init, *initargs):
     """
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-    worker_init(*initargs)
+    # A Pool replaces a worker whose initializer raises and never tells the
+    # parent, which then waits forever. Keep the error for the first task.
+    try:
+        worker_init(*initargs)
+    except Exception as exc:
+        _worker_state["init_error"] = exc
+
+
+def _run_pool_task(worker_fn, item):
+    """Run ``worker_fn``, or raise the error that stopped this worker's initializer."""
+    error = _worker_state.get("init_error")
+    if error is not None:
+        raise error
+    return worker_fn(item)
 
 
 def _init_format_worker(
@@ -638,7 +652,9 @@ def load_conversation_dataset(args):
         else:
             results = list(
                 tqdm(
-                    pool.imap(worker_fn, work_items, chunksize=64),
+                    pool.imap(
+                        functools.partial(_run_pool_task, worker_fn), work_items, chunksize=64
+                    ),
                     total=len(work_items),
                     desc=desc,
                 )

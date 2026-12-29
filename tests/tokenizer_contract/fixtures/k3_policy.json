@@ -1590,6 +1590,214 @@
       "ids_mask_sha256": "db2a37e73dbc0bd5379ee69b9285e8a8015ad67351f0381bc00fa8b903a47ca3"
     },
     {
+      "case": "tools_two_calls_without_ids",
+      "mode": null,
+      "last_turn_only": false,
+      "tokens": 308,
+      "supervised": 97,
+      "ids_mask_sha256": "68b3583f2d78071072111f2399af3c55917a84c4a052b3fc50438779b35a5e11"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": null,
+      "last_turn_only": true,
+      "tokens": 308,
+      "supervised": 18,
+      "ids_mask_sha256": "a447e61b253d589e2b640fee0f0aaa7c5f11bd11d9a148c38ae3803c3dee5978"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": false,
+        "thinking_effort": null
+      },
+      "last_turn_only": false,
+      "tokens": 229,
+      "supervised": 85,
+      "ids_mask_sha256": "db8d0b31a547d362665dfa4ef869187bc8de46dc9524e61a58f80df6771e950c"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": false,
+        "thinking_effort": null
+      },
+      "last_turn_only": true,
+      "tokens": 229,
+      "supervised": 12,
+      "ids_mask_sha256": "73b4422fec481154f3b3369778e3b4de2c020189bab6fc2779b347fb59c39908"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "low"
+      },
+      "last_turn_only": false,
+      "tokens": 309,
+      "supervised": 97,
+      "ids_mask_sha256": "864f87970cd0875690f7c921edafcb46cc8cf455c4857679abfe77ac1d5d5a3b"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "low"
+      },
+      "last_turn_only": true,
+      "tokens": 309,
+      "supervised": 18,
+      "ids_mask_sha256": "fab05a3b6ff9b5ebc6ae1494b6224ff159c95abc7ac20d51975e49a4dd09c335"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "high"
+      },
+      "last_turn_only": false,
+      "tokens": 309,
+      "supervised": 97,
+      "ids_mask_sha256": "3f4190face0a6cbd979e40bad3b9eba710c39eb014d885c82551b93f133e5ac4"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "high"
+      },
+      "last_turn_only": true,
+      "tokens": 309,
+      "supervised": 18,
+      "ids_mask_sha256": "2b5ea6965908b4479105703575073b33b94dbf40172722af8c8b8cc748bd8c56"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "max"
+      },
+      "last_turn_only": false,
+      "tokens": 308,
+      "supervised": 97,
+      "ids_mask_sha256": "68b3583f2d78071072111f2399af3c55917a84c4a052b3fc50438779b35a5e11"
+    },
+    {
+      "case": "tools_two_calls_without_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "max"
+      },
+      "last_turn_only": true,
+      "tokens": 308,
+      "supervised": 18,
+      "ids_mask_sha256": "a447e61b253d589e2b640fee0f0aaa7c5f11bd11d9a148c38ae3803c3dee5978"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": null,
+      "last_turn_only": false,
+      "tokens": 308,
+      "supervised": 97,
+      "ids_mask_sha256": "68b3583f2d78071072111f2399af3c55917a84c4a052b3fc50438779b35a5e11"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": null,
+      "last_turn_only": true,
+      "tokens": 308,
+      "supervised": 18,
+      "ids_mask_sha256": "a447e61b253d589e2b640fee0f0aaa7c5f11bd11d9a148c38ae3803c3dee5978"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": false,
+        "thinking_effort": null
+      },
+      "last_turn_only": false,
+      "tokens": 229,
+      "supervised": 85,
+      "ids_mask_sha256": "db8d0b31a547d362665dfa4ef869187bc8de46dc9524e61a58f80df6771e950c"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": false,
+        "thinking_effort": null
+      },
+      "last_turn_only": true,
+      "tokens": 229,
+      "supervised": 12,
+      "ids_mask_sha256": "73b4422fec481154f3b3369778e3b4de2c020189bab6fc2779b347fb59c39908"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "low"
+      },
+      "last_turn_only": false,
+      "tokens": 309,
+      "supervised": 97,
+      "ids_mask_sha256": "864f87970cd0875690f7c921edafcb46cc8cf455c4857679abfe77ac1d5d5a3b"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "low"
+      },
+      "last_turn_only": true,
+      "tokens": 309,
+      "supervised": 18,
+      "ids_mask_sha256": "fab05a3b6ff9b5ebc6ae1494b6224ff159c95abc7ac20d51975e49a4dd09c335"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "high"
+      },
+      "last_turn_only": false,
+      "tokens": 309,
+      "supervised": 97,
+      "ids_mask_sha256": "3f4190face0a6cbd979e40bad3b9eba710c39eb014d885c82551b93f133e5ac4"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "high"
+      },
+      "last_turn_only": true,
+      "tokens": 309,
+      "supervised": 18,
+      "ids_mask_sha256": "2b5ea6965908b4479105703575073b33b94dbf40172722af8c8b8cc748bd8c56"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "max"
+      },
+      "last_turn_only": false,
+      "tokens": 308,
+      "supervised": 97,
+      "ids_mask_sha256": "68b3583f2d78071072111f2399af3c55917a84c4a052b3fc50438779b35a5e11"
+    },
+    {
+      "case": "tools_null_ids",
+      "mode": {
+        "thinking": true,
+        "thinking_effort": "max"
+      },
+      "last_turn_only": true,
+      "tokens": 308,
+      "supervised": 18,
+      "ids_mask_sha256": "a447e61b253d589e2b640fee0f0aaa7c5f11bd11d9a148c38ae3803c3dee5978"
+    },
+    {
       "case": "unused_tools",
       "mode": null,
       "last_turn_only": false,

@@ -36,7 +36,7 @@ from pathlib import Path
 from smg.tokenizer import Tokenizer
 from tokenizers import Tokenizer as OffsetTokenizer
 
-from torchspec.data.renderers.smg import render_epoch
+from torchspec.data.renderers.smg import normalize_tool_calls, render_epoch
 
 # Strings stay opaque so digits in keys, text and raw tool arguments are skipped.
 _JSON_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
@@ -177,19 +177,12 @@ class SmgTokenizer:
         """
         for key in _REQUEST_FIELDS.intersection(template_kwargs or {}):
             raise ValueError(f"{key} cannot override the complete-conversation contract")
-        messages = copy.deepcopy(messages)
+        messages = normalize_tool_calls(copy.deepcopy(messages))
         for message in messages:
-            calls = message.get("tool_calls") or []
-            for index, call in enumerate(calls):
-                if isinstance(call, dict) and "function" not in call and "name" in call:
-                    call = calls[index] = {
-                        "function": {k: call.pop(k) for k in ("name", "arguments") if k in call},
-                        **call,
-                    }
-                if isinstance(call, dict):
-                    call.setdefault("id", "")
-                    call.setdefault("type", "function")
-                function = call.get("function", call)
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(function, dict):
+                    continue  # SMG's schema check refuses it.
                 if "arguments" in function and not isinstance(function["arguments"], str):
                     function["arguments"] = json.dumps(
                         function["arguments"], ensure_ascii=False, allow_nan=False

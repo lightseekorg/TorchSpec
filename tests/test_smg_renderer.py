@@ -288,31 +288,57 @@ def test_escaped_delimiter_in_tool_arguments_is_rejected(checkpoint):
 
 
 @pytest.mark.parametrize(
-    "call",
+    "calls, result_ids",
     [
-        {"function": {"name": "lookup", "arguments": '{"x": 1}'}},
-        {"type": "function", "function": {"name": "lookup", "arguments": '{"x": 1}'}},
-        {"name": "lookup", "arguments": '{"x": 1}'},
+        ([{"function": {"name": "lookup", "arguments": '{"x": 1}'}}], [None]),
+        ([{"type": "function", "function": {"name": "lookup", "arguments": '{"x": 1}'}}], [None]),
+        ([{"name": "lookup", "arguments": '{"x": 1}'}], [None]),
+        # Arrow and Parquet rows store absent fields as null.
+        (
+            [{"id": None, "type": None, "function": {"name": "lookup", "arguments": '{"x": 1}'}}],
+            [None],
+        ),
+        ([{"function": None, "name": "lookup", "arguments": '{"x": 1}'}], [None]),
+        (
+            [
+                {"function": {"name": "lookup", "arguments": '{"x": 1}'}},
+                {"id": None, "function": {"name": "fetch", "arguments": '{"y": 2}'}},
+            ],
+            ["missing", None],
+        ),
+        (
+            [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            ["c1"],
+        ),
     ],
 )
-def test_tool_calls_without_id_or_type_render_as_hf(checkpoint, call):
+def test_tool_calls_without_ids_render_as_hf(checkpoint, calls, result_ids):
     path, hf = checkpoint
-    # Prints what Qwen templates print: the name, and the arguments as given or as
-    # JSON (SMG hands templates decoded arguments).
+    # Prints what Qwen templates print: the name, the arguments as given or as JSON
+    # (SMG hands templates decoded arguments), and a result's call id when it has one.
     template = (
         "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' + (m.content or '') }}"
         "{% for c in m.tool_calls or [] %}{% if c.function %}{% set c = c.function %}{% endif %}"
         "{{ c.name }}{% if c.arguments is string %}{{ c.arguments }}"
-        "{% else %}{{ c.arguments | tojson }}{% endif %}"
-        "{% endfor %}{{ '<|im_end|>\\n' }}{% endfor %}"
+        "{% else %}{{ c.arguments | tojson }}{% endif %}{% endfor %}"
+        "{% if m.tool_call_id %}[{{ m.tool_call_id }}]{% endif %}"
+        "{{ '<|im_end|>\\n' }}{% endfor %}"
     )
     (path / "chat_template.jinja").write_text(template)
     hf.chat_template = template
+    results = []
+    for index, call_id in enumerate(result_ids):
+        result = {"role": "tool", "content": f"result {index}"}
+        if call_id != "missing":
+            result["tool_call_id"] = call_id
+        results.append(result)
     # With a system turn, so the qwen profile adds no default system prompt.
     rows = [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "question"},
-        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        *results,
+        {"role": "assistant", "content": "answer"},
     ]
     original = json.loads(json.dumps(rows))
     ids, mask = SmgRenderer(path, "qwen").render(rows, max_seq_length=4096)
@@ -321,6 +347,16 @@ def test_tool_calls_without_id_or_type_render_as_hf(checkpoint, call):
         rows, tokenize=True, add_generation_prompt=False, return_dict=False
     )
     assert "lookup" in hf.decode([t for t, active in zip(ids, mask) if active])
+
+
+def test_tool_call_without_a_function_object_is_rejected(checkpoint):
+    path, _ = checkpoint
+    rows = [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": None}]},
+    ]
+    with pytest.raises(ValueError, match="function object"):
+        SmgRenderer(path, "qwen").render(rows, max_seq_length=4096)
 
 
 def test_directory_name_does_not_select_a_provider_profile(checkpoint, tmp_path):
@@ -340,6 +376,43 @@ def test_text_profiles_refuse_a_non_generic_smg_profile(checkpoint, tmp_path):
     shutil.copytree(path, snapshot, ignore=shutil.ignore_patterns("hub"))
     with pytest.raises(ValueError, match="needs the generic one"):
         SmgRenderer(snapshot, "qwen")
+
+
+def test_dataset_workers_report_a_renderer_error(checkpoint, tmp_path):
+    import threading
+
+    import torchspec.data.dataset as dataset_module
+
+    path, _ = checkpoint
+    snapshot = tmp_path / "hub" / "models--zai-org--GLM-4.5" / "snapshots" / "abc123"
+    shutil.copytree(path, snapshot, ignore=shutil.ignore_patterns("hub"))
+    data = tmp_path / "train.jsonl"
+    data.write_text(json.dumps({"conversations": messages()}) + "\n")
+    args = SimpleNamespace(
+        target_model_path=str(snapshot),
+        chat_template="qwen",
+        train_data_path=str(data),
+        prompt_key="conversations",
+        max_seq_length=4096,
+        num_proc=2,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    outcome = []
+
+    def load():
+        try:
+            dataset_module.load_conversation_dataset(args)
+        except Exception as exc:
+            outcome.append(exc)
+
+    # The renderer refuses this checkpoint inside each worker's initializer; a
+    # pool that swallows that error never returns, so bound the wait.
+    thread = threading.Thread(target=load, daemon=True)
+    thread.start()
+    thread.join(timeout=180)
+    assert not thread.is_alive(), "the dataset load hung after its workers failed to start"
+    assert len(outcome) == 1 and isinstance(outcome[0], ValueError), outcome
+    assert "needs the generic one" in str(outcome[0])
 
 
 def test_k3_tokenizer_requires_smg_kimi_profile(checkpoint, monkeypatch):

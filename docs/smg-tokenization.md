@@ -14,10 +14,13 @@ id `local/checkpoint`, so a directory's name cannot change its tokens. The text
 profiles (`llama3`, `qwen`, `qwen3-thinking`) require SMG's generic profile and
 refuse a checkpoint whose Hub id selects another one. Any rewrite SMG reports
 while rendering (a tool argument that is not JSON, a dropped field) is an error.
-SMG's request schema requires tool calls in `{"id", "type", "function"}` form, so
-a flat `{"name", "arguments"}` call is wrapped, a missing `type` becomes
-`"function"` and a missing `id` becomes `""`, which templates print as HF prints
-a missing one.
+SMG's request schema requires tool calls in `{"id", "type", "function"}` form and
+a string `tool_call_id` on tool results. A flat `{"name", "arguments"}` call is
+wrapped, and a missing or null `type` becomes `"function"`. A missing or null
+`id` or `tool_call_id` becomes `""`, which templates print as HF prints a missing
+one. K3 pairs tool results with calls by id, so there each missing id becomes a
+distinct placeholder that pairs nothing. The results then keep the positional
+tool names the checkpoint gives them.
 
 SMG owns chat formatting and encoding. TorchSpec owns assistant supervision,
 last-turn selection, and truncation. Rendering always consumes a complete
@@ -189,9 +192,9 @@ with the same gates as the binding:
   checkpoint's own tool-value spelling, where the binding's audit had to adapt it to
   the binding's compact JSON. Against the binding's per-row ledger, 13,505 rows
   changed; the sampled ones all carry nested tool-call arguments.
-- **Contracts:** the tokenizer contract passes, and the K3 contract passes with
-  added whitespace-only-reasoning and nested-argument cases, its 126 earlier cases
-  unchanged.
+- **Contracts:** the tokenizer contract passes. The K3 contract passes with added
+  cases for whitespace-only reasoning, nested arguments, and tool calls and results
+  without ids, missing or null. Its 126 earlier cases are unchanged.
 - **Convergence inputs:** the 320 K3 samples of the 1,000-step comparison render to
   the IDs and masks that run trained on, and the 320 Qwen3/UltraChat samples equal
   the independent HF reference, the gate that run applied. The earlier training

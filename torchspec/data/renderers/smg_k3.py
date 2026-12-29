@@ -84,7 +84,7 @@ class _K3Tokenizer:
                     "set dataset.rendering_backend=huggingface for the legacy path"
                 )
         result = self.native.render(
-            _drop_blank_reasoning(messages),
+            _name_missing_tool_ids(_drop_blank_reasoning(messages)),
             tools=tools,
             template_kwargs=template_kwargs,
         )
@@ -112,6 +112,50 @@ def _drop_blank_reasoning(messages):
     return result
 
 
+def _name_missing_tool_ids(messages):
+    """Give id-less tool calls and results ids that pair nothing, as the checkpoint does.
+
+    The checkpoint pairs a run of tool results with the calls before it only when
+    every result's ``tool_call_id`` names one of those calls. Otherwise it keeps the
+    results' order and takes each tool name from its position. SMG requires string
+    ids and pairs the same way, so an empty id would pair every result with the
+    first call. Placeholders that no other id equals keep the checkpoint's
+    positional names. Neither side prints the ids.
+    """
+    taken = set()
+    for message in messages:
+        if message.get("tool_call_id") is not None:
+            taken.add(str(message["tool_call_id"]))
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict) and call.get("id") is not None:
+                taken.add(str(call["id"]))
+
+    def fresh(stem):
+        name = stem
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return name
+
+    result = []
+    for turn, message in enumerate(messages):
+        if message.get("role") == "tool" and message.get("tool_call_id") is None:
+            message = {**message, "tool_call_id": fresh(f"torchspec-unpaired-result-{turn}")}
+        calls = message.get("tool_calls") or []
+        if any(isinstance(c, dict) and c.get("id") is None for c in calls):
+            message = {
+                **message,
+                "tool_calls": [
+                    {**c, "id": fresh(f"torchspec-unnamed-call-{turn}-{index}")}
+                    if isinstance(c, dict) and c.get("id") is None
+                    else c
+                    for index, c in enumerate(calls)
+                ],
+            }
+        result.append(message)
+    return result
+
+
 class SmgK3Renderer(K3Renderer):
     """Render Kimi-K3 text using SMG's native segmented encoding.
 
@@ -125,7 +169,9 @@ class SmgK3Renderer(K3Renderer):
     # v5: SMG's Python tokenizer writes nested tool-call argument values as the
     # checkpoint's encoder does ({"a": 1}), where the earlier binding wrote {"a":1};
     # whitespace-only reasoning is left out, as the checkpoint leaves it out.
-    CACHE_VERSION = "smg-k3-native-v5-" + K3Renderer.CACHE_VERSION
+    # v6: tool calls and results without ids get placeholder ids that pair
+    # nothing, so results keep their positional tool names as in the checkpoint.
+    CACHE_VERSION = "smg-k3-native-v6-" + K3Renderer.CACHE_VERSION
 
     def __init__(self, source):
         super().__init__(_K3Tokenizer(source))

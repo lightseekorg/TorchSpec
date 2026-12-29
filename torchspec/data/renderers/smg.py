@@ -207,6 +207,33 @@ def prepare_checkpoint(source, revision=None):
 _UTC_ZONES = ("UTC", "UTC0", "Etc/UTC")
 
 
+def normalize_tool_calls(messages):
+    """Give tool calls and results the fields SMG's request schema requires, in place.
+
+    SMG refuses a call without a string ``id`` and ``type``, the flat
+    ``{name, arguments}`` form, and a tool result without a string
+    ``tool_call_id``. HF templates read a missing field as undefined. An empty
+    string prints the same way under the usual ``if`` guards, so fill that in.
+    ``None`` counts as missing: Arrow and Parquet rows store absent fields as null.
+    """
+    for message in messages:
+        if message.get("role") == "tool" and message.get("tool_call_id") is None:
+            message["tool_call_id"] = ""
+        calls = message.get("tool_calls") or []
+        for index, call in enumerate(calls):
+            if not isinstance(call, dict):
+                continue
+            if call.get("function") is None and "name" in call:
+                function = {k: call.pop(k) for k in ("name", "arguments") if k in call}
+                call.pop("function", None)
+                call = calls[index] = {"function": function, **call}
+            if call.get("id") is None:
+                call["id"] = ""
+            if call.get("type") is None:
+                call["type"] = "function"
+    return messages
+
+
 def render_epoch(render_instant):
     """Return the ``SOURCE_DATE_EPOCH`` SMG needs to render at an instant.
 
@@ -285,7 +312,8 @@ class SmgRenderer:
 
     # v4: SMG's Python tokenizer renders through the gateway's request path,
     # which writes tool definitions in the OpenAI schema's field order.
-    CACHE_VERSION = "text-spans-v4-smg-python"
+    # v5: tool calls are normalized to SMG's schema, and decoded arguments are scanned.
+    CACHE_VERSION = "text-spans-v5-smg-python"
 
     def __init__(
         self,
@@ -365,10 +393,13 @@ class SmgRenderer:
             or max_seq_length <= 0
         ):
             raise ValueError("max_seq_length must be a positive integer")
-        messages = deepcopy(messages)
+        messages = normalize_tool_calls(deepcopy(messages))
         for message in messages:
             if message.get("role") not in ("system", "developer", "user", "assistant", "tool"):
                 raise ValueError(f"Unsupported role: {message.get('role')!r}")
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                    raise ValueError("Each tool call needs a function object with a name")
             content = message.get("content")
             if content is not None and not isinstance(content, str):
                 raise ValueError(
@@ -383,7 +414,7 @@ class SmgRenderer:
         payloads = [messages, tools]
         for message in messages:
             for call in message.get("tool_calls") or []:
-                arguments = call.get("function", call).get("arguments")
+                arguments = call["function"].get("arguments")
                 if isinstance(arguments, str):
                     # SMG decodes argument text before templates print it, so an
                     # escape such as \u003c must not hide a delimiter.
@@ -465,7 +496,7 @@ class SmgRenderer:
                     probe[message_index][field] = marker
             if call_index is not None:
                 call = probe[message_index]["tool_calls"][call_index]
-                call.get("function", call)["name"] = marker
+                call["function"]["name"] = marker
             probe_text = self.tokenizer.render(probe, tools=tools, template_kwargs=kwargs)["text"]
             turns = probe_text.split(self.header)
             if len(turns) != expected + 1:
@@ -475,7 +506,7 @@ class SmgRenderer:
 
         for index, (a, b) in zip(assistant_indices, spans):
             for call_index, call in enumerate(messages[index].get("tool_calls") or []):
-                name = call.get("function", call).get("name")
+                name = call["function"].get("name")
                 if (name and name not in text[a:b]) or not preserves_field(
                     index, call_index=call_index
                 ):

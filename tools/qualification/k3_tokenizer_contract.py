@@ -85,6 +85,35 @@ def cases():
         ]
         nesting = "_nested" if "filters" in str(arguments) else ""
         yield "tools_" + type(arguments).__name__ + nesting, messages, tools
+    # Calls and results without ids, missing or null (as Arrow rows store them).
+    # Different names catch results paired with the wrong call.
+    first, second = '{"query": "a"}', '{"query": "b"}'
+    messages = pair(
+        "Find two",
+        "",
+        tool_calls=[
+            {"function": {"name": "lookup", "arguments": first}},
+            {"name": "fetch", "arguments": second},
+        ],
+    ) + [
+        {"role": "tool", "content": "Found a"},
+        {"role": "tool", "content": "Found b"},
+        {"role": "assistant", "content": "Here they are"},
+    ]
+    yield "tools_two_calls_without_ids", messages, tools
+    messages = pair(
+        "Find two",
+        "",
+        tool_calls=[
+            {"id": None, "type": None, "function": {"name": "lookup", "arguments": first}},
+            {"id": None, "type": None, "function": {"name": "fetch", "arguments": second}},
+        ],
+    ) + [
+        {"role": "tool", "tool_call_id": None, "content": "Found a"},
+        {"role": "tool", "tool_call_id": None, "content": "Found b"},
+        {"role": "assistant", "content": "Here they are"},
+    ]
+    yield "tools_null_ids", messages, tools
     yield "unused_tools", pair("Hi", "Hello"), tools
 
 
