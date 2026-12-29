@@ -461,12 +461,16 @@ class ShardedCapture:
         unlisted = {shard: home for shard, home in sorted(planned.items()) if home[1] not in listed}
         kept = self._still_there(unlisted)
         if kept:
+            advice = (
+                # Only an overwrite gives up the old samples, so only then may a directory go.
+                " To stop using one, delete it on those nodes first." if overwrite else ""
+            )
             raise ValueError(
-                f"The capture at {output_dir} also has {self._name_shards(kept)}. List every "
-                "directory that holds its shards in inference.offline.shard_dirs, as the run "
-                f"that made them named it ({', '.join(dict.fromkeys(d for _a, d in kept.values()))}"
-                "), and any new ones, also with --overwrite. To stop using one, delete it on "
-                "those nodes first."
+                f"The capture at {output_dir} also has {self._name_shards(kept)}, or its node "
+                "cannot read the directory. List every directory that holds its shards in "
+                "inference.offline.shard_dirs, as the run that made them named it "
+                f"({', '.join(dict.fromkeys(d for _a, d in kept.values()))}), and any new ones, "
+                f"also with --overwrite.{advice}"
             )
         # A shard whose directory this run looked into and found without it was deleted.
         gone = {
@@ -598,7 +602,9 @@ class ShardedCapture:
     def _still_there(self, unlisted: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
         """The shards of ``unlisted`` that their directories still hold, on nodes that answer.
 
-        Records in ``self.unseen`` the shards whose node did not answer, or could not read it.
+        A directory that its node cannot read counts as one that still holds its shard: nothing
+        shows that it does not, or where it is. Records in ``self.unseen`` the shards whose node
+        did not answer at all, so it does not take part in this run either.
         """
         nodes = {self.addresses[node]: node for node in self.reachable}
         wanted = {
@@ -617,9 +623,8 @@ class ShardedCapture:
         kept = {}
         for shard, home in wanted.items():
             state = found.get(home)
-            if state is None:
-                self.unseen.add(shard)
-            elif state["holds_shard"] and state["is_ours"]:
+            # A damaged plan names no capture: only another one's plan shows that it is not ours.
+            if state is None or (state["holds_shard"] and (state["is_ours"] or not state["owner"])):
                 kept[shard] = unlisted[shard]
         return kept
 

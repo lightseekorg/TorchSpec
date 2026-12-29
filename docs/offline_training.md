@@ -297,7 +297,9 @@ node gets a shard in each of them, with a saver of its own:
 - **Every run lists every directory that already holds a shard,** also with `--overwrite`, in
   any order, and may add new ones. Directories and the output path are compared as written, with
   `~` expanded, and links are not followed: name them as the first run did. A run stops and names
-  a directory that it leaves out. To stop using one, delete it on its nodes first.
+  a directory that it leaves out, or that its node cannot read. A resume needs every shard, so
+  keep them all; to drop a directory when you replace the capture with `--overwrite`, delete it
+  on its nodes first.
 - A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
   none of this.
 

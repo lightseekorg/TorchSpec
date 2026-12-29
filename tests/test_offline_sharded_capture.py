@@ -2353,6 +2353,28 @@ def test_a_link_that_points_elsewhere_later_does_not_change_the_owner(cluster, o
     assert cluster.files() == before
 
 
+@pytest.mark.parametrize("damage", ["unreadable", "damaged plan"])
+def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(cluster, damage):
+    """Nothing shows that it no longer holds a shard of the capture, or where it is."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
+    denied, inspect = _shard_dir(cluster, "n3", 0).resolve(), sharded_capture._inspect
+    if damage == "damaged plan":
+        (denied / "shard_plan.json").write_text("{")
+
+    def inspect_(output_dir):
+        if damage == "unreadable" and sharded_capture._root(output_dir) == denied:
+            raise PermissionError(errno.EACCES, "Permission denied", output_dir)
+        return inspect(output_dir)
+
+    before, args = cluster.files(), {"offline_shard_dirs": SHARD_DIRS[1:]}
+    with (
+        patch.object(sharded_capture, "_inspect", inspect_),
+        pytest.raises(ValueError, match=r"node 10\.0\.0\.3 \(~/disk0/capture\)"),
+    ):
+        cluster.capture(storage="segment", args=args, overwrite=True)
+    assert cluster.files() == before
+
+
 def test_a_copy_of_a_shard_does_not_hide_the_directory_it_was_copied_from(cluster):
     """The original may have more samples than the copy."""
     cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[:1]})
@@ -2391,8 +2413,10 @@ def test_a_new_shard_directory_inside_an_unlisted_old_one_is_refused(cluster, ov
     cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS[:1]})
     before = cluster.files()
     args = {"offline_shard_dirs": ["~/disk0/capture/new"]}
-    with pytest.raises(ValueError, match=r"10\.0\.0\.2 \(~/disk0/capture\), .*delete it on"):
+    with pytest.raises(ValueError, match=r"10\.0\.0\.2 \(~/disk0/capture\), ") as error:
         cluster.capture(storage="segment", args=args, overwrite=overwrite)
+    # A resume needs every shard, so only an overwrite may tell to delete one.
+    assert ("delete it on" in str(error.value)) == overwrite
     assert cluster.files() == before
 
 
