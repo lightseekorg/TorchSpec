@@ -6,7 +6,7 @@ DFlash is a block-diffusion draft model for speculative decoding. Unlike Eagle3'
 
 | | DFlash | Eagle3 |
 |---|--------|--------|
-| Loss | CE (cross-entropy) | KL (forward KL) |
+| Loss | CE (cross-entropy), plus L1 distillation | KL (forward KL) |
 | Prediction | Block-parallel (block_size=16) | Autoregressive (ttt_length=7) |
 | Target layers | 5 layers | 3 layers |
 | Mask | Block-causal (FlexAttention) | Causal |
@@ -17,7 +17,7 @@ DFlash is a block-diffusion draft model for speculative decoding. Unlike Eagle3'
 
 - **Standalone model**: DFlash does not inherit Eagle3DraftModel — the interfaces are fundamentally different (dual-source KV vs input fusion, block-parallel vs autoregressive).
 - **FlexAttention for block-causal mask**: Reuses TorchSpec's `compile_friendly_flex_attention` and `compile_friendly_create_block_mask` singletons.
-- **CE loss**: Cross-entropy against ground truth tokens (not KL divergence against target distribution like Eagle3). The default objective uses DFlash's static exponential position decay; `dflash_loss_objective: dpace` enables dynamic D-PACE position weights.
+- **Loss**: `dflash_ce_loss_alpha` × cross-entropy against ground truth tokens + `dflash_l1_loss_alpha` × L1 distance to the target distribution. The example configs use 0.1 and 0.9, like DSpark. The code defaults, 1.0 and 0.0, train on cross-entropy only. The default objective uses DFlash's static exponential position decay; `dflash_loss_objective: dpace` enables dynamic D-PACE position weights.
 - **Config-based trainer dispatch**: `TrainerActor.init()` resolves the draft config and uses `isinstance(config, DFlashConfig)` to select the trainer.
 - **Shared target model**: Reuses `Eagle3TargetModel` with generalized N-layer support. The same hook-based mechanism works for both 3 and 5 layers.
 
@@ -137,6 +137,8 @@ Key hyperparameters in `configs/sglang_qwen3_8b_dflash.yaml`:
 | `fsdp_strategy` | FULL_SHARD | Shards params + optimizer |
 | `dflash_block_size` | 16 | Block-parallel prediction size |
 | `dflash_num_anchors` | 512 | Anchor positions per sequence |
+| `dflash_ce_loss_alpha` | 0.1 | Weight of the cross-entropy loss |
+| `dflash_l1_loss_alpha` | 0.9 | Weight of the L1 distillation loss |
 | `save_interval` | 1000 | Checkpoint every N steps |
 
 Expected throughput: **~5 step/s** (~15 samples/sec) on 4x H100.
@@ -159,7 +161,7 @@ The trainer reads `latest_checkpointed_iteration.txt` and resumes from that step
 | Metric | Healthy | Problem |
 |--------|---------|---------|
 | step time | ~1.0 s/step | >2 s/step |
-| loss | Decreasing (10 -> 3 over epoch 1) | Flat or increasing |
+| loss | Decreasing (10 -> 3 over epoch 1 with cross-entropy only; smaller values with distillation) | Flat or increasing |
 | accuracy | Increasing (0 -> 0.25 over epoch 1) | Stuck at 0 |
 | data_time | <0.7 s | >1 s consistently |
 
@@ -190,6 +192,8 @@ huggingface-cli upload YOUR_ORG/dflash-qwen3-8b \
 ---
 
 ## Validation Results
+
+These models were trained with cross-entropy only (`dflash_ce_loss_alpha=1.0`, `dflash_l1_loss_alpha=0.0`).
 
 ### Best Model: P2-WSD
 
@@ -250,6 +254,8 @@ Trained on 800K PerfectBlend for 3 epochs with WSD (Warmup-Stable-Decay) LR sche
 | `dflash_loss_objective` | decay | Position-weighting objective: `decay` for static exponential decay, `dpace` for dynamic D-PACE weights |
 | `dflash_dpace_alpha` | 0.5 | D-PACE smoothing factor used only when computing dynamic position weights |
 | `dflash_loss_decay_gamma` | 7.0 | Exponential decay rate for position-wise loss weighting |
+| `dflash_ce_loss_alpha` | 1.0 | Weight of the cross-entropy loss |
+| `dflash_l1_loss_alpha` | 0.0 | Weight of the L1 distillation loss; needs `inference.store_last_hidden_states=true` |
 | `dflash_num_target_layers` | 5 | Number of target model layers to project from |
 
 ### Anchor Trimming
