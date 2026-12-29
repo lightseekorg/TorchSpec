@@ -161,7 +161,7 @@ The trainer reads `latest_checkpointed_iteration.txt` and resumes from that step
 | Metric | Healthy | Problem |
 |--------|---------|---------|
 | step time | ~1.0 s/step | >2 s/step |
-| loss | Decreasing (10 -> 3 over epoch 1 with cross-entropy only; smaller values with distillation) | Flat or increasing |
+| loss | Decreasing (10 -> 3 over epoch 1). This is the unweighted cross-entropy, also with distillation | Flat or increasing |
 | accuracy | Increasing (0 -> 0.25 over epoch 1) | Stuck at 0 |
 | data_time | <0.7 s | >1 s consistently |
 
