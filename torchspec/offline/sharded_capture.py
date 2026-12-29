@@ -195,6 +195,10 @@ def _write_probe(output_dir: str, token: str, shard_id: str) -> None:
     (root / f".{token}.{shard_id}").touch()
 
 
+def _resolved(directories: list[str]) -> list[str]:
+    return [str(_root(directory)) for directory in directories]
+
+
 def _count_probes(output_dir: str, token: str) -> int:
     return len(list(_root(output_dir).glob(f".{token}.*")))
 
@@ -314,18 +318,22 @@ def _run_on_homes(function: Callable, calls: dict[Home, tuple]) -> dict[Home, An
     return dict(zip(calls, ray.get(refs), strict=True))
 
 
-def _refuse_nested(directories: list[str]) -> None:
+def _refuse_nested(
+    directories: list[str], resolved: list[str] | None = None, node: str | None = None
+) -> None:
     """Refuse a directory of the capture inside another: deleting one would delete the other.
 
-    The output path may be one of the shard directories.
+    ``resolved`` are the directories as ``node`` resolves them, through its links. The output
+    path may be one of the shard directories.
     """
-    paths = {Path(directory).expanduser(): directory for directory in directories}
-    for path, directory in paths.items():
-        for other, name in paths.items():
+    paths = [Path(path) for path in resolved or [str(Path(d).expanduser()) for d in directories]]
+    for path, directory in zip(paths, directories, strict=True):
+        for other, name in zip(paths, directories, strict=True):
             if other != path and path.is_relative_to(other):
+                where = f" on node {node}" if node else ""
                 raise ValueError(
-                    f"{directory} is inside {name}. The output path and every shard directory "
-                    "need a place of their own."
+                    f"{directory} is inside {name}{where}. The output path and every shard "
+                    "directory need a place of their own."
                 )
 
 
@@ -724,6 +732,12 @@ class ShardedCapture:
 
     def _check_local_paths(self, homes: list[Home]) -> None:
         """Refuse homes that share their files: with another node, or with another home."""
+        # Links can put one directory inside another, and they can differ between nodes.
+        directories = [self.output_dir, *self.shard_dirs]
+        nodes = dict.fromkeys([self.driver, *(node for node, _directory in homes)])
+        calls = {(node, ""): (directories,) for node in nodes}
+        for (node, _), resolved in _run_on_homes(_resolved, calls).items():
+            _refuse_nested(directories, resolved, self.addresses.get(node, node))
         token = f"probe-{uuid.uuid4().hex}"
         # Every home writes one probe, so it must see only its own.
         calls = {home: (home[1], token, f"{home[0]}.{i}") for i, home in enumerate(homes)}

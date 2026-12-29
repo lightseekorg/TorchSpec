@@ -2264,6 +2264,22 @@ def test_a_shard_directory_inside_another_is_refused(cluster, directories):
     assert cluster.files() == {}
 
 
+@pytest.mark.parametrize("linked_on", ["every node", "one node"])
+def test_a_shard_directory_inside_another_through_a_link_is_refused(cluster, linked_on):
+    """An overwrite would delete the shard under the alias while it clears the output path."""
+    # The driver's node is checked first.
+    linked, where = (
+        (list(cluster.nodes), "10.0.0.2") if linked_on == "every node" else (["n3"], "10.0.0.3")
+    )
+    for node in cluster.nodes:
+        (cluster.disk(node) / "capture").mkdir(parents=True)
+        if node in linked:
+            (cluster.disk(node) / "alias").symlink_to(cluster.disk(node) / "capture")
+    with pytest.raises(ValueError, match=f"~/alias/disk0 is inside ~/capture on node {where}"):
+        cluster.capture(args={"offline_shard_dirs": ["~/alias/disk0", SHARD_DIRS[1]]})
+    assert cluster.files() == {}
+
+
 def test_the_output_path_can_also_hold_a_shard(cluster):
     args = {"offline_shard_dirs": [OUTPUT, SHARD_DIRS[1]]}
     assert cluster.capture(args=args) == {"train": 6, "eval": 2}
