@@ -20,6 +20,7 @@
 
 import json
 import os
+from unittest import mock
 
 import pytest
 import torch
@@ -31,6 +32,7 @@ from tests.deepseek_v41.fixtures import (
     tiny_config,
     write_snapshot,
 )
+from torchspec.models.deepseek_v41 import export
 from torchspec.models.deepseek_v41.export import export_draft
 from torchspec.models.deepseek_v41.keymap import V41KeyMap
 from torchspec.models.deepseek_v41.loader import attach_quant_scales, load_frozen_assets
@@ -111,6 +113,16 @@ def test_an_untrained_draft_exports_the_same_bytes(snapshot, tmp_path):
     with pytest.raises(RuntimeError, match="inside of the checkpoint"):
         export_draft(load_draft(tiny_config(), root), str(root), str(root / "out"))
     assert not list(root.glob(".out*")) and not list(tmp_path.glob(".out*"))
+
+
+def test_an_export_names_what_a_killed_one_left_behind(snapshot, tmp_path):
+    root, _ = snapshot
+    stale = tmp_path / ".out.0123.partial"
+    stale.mkdir()
+    with mock.patch.object(export.logger, "warning") as warning:
+        export_draft(load_draft(tiny_config(), root), str(root), str(tmp_path / "out"))
+    assert [str(stale) in call.args[0] for call in warning.call_args_list] == [True]
+    assert stale.exists() and (tmp_path / "out").exists()
 
 
 def test_export_decodes_to_the_weights_of_the_trained_forward(snapshot, tmp_path):

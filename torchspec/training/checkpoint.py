@@ -372,9 +372,13 @@ def resolve_resume_model_dir(args: Any) -> Path | None:
     return model_dir
 
 
-def _peak_rates(actor: Any) -> list[float]:
-    common = actor.lr_scheduler.max_lr
-    return [g.get("max_lr", common) for g in actor.lr_scheduler.optimizer.param_groups]
+def _rate_limits(actor: Any) -> list[tuple[float, float]]:
+    """The peak and the minimum learning rate of each parameter group."""
+    common = actor.lr_scheduler
+    return [
+        (group.get("max_lr", common.max_lr), group.get("min_lr", common.min_lr))
+        for group in common.optimizer.param_groups
+    ]
 
 
 def load(actor: Any) -> dict[str, Any] | None:
@@ -407,7 +411,7 @@ def load(actor: Any) -> dict[str, Any] | None:
 
     # Keep optimizer/LR state out of continual training so it starts fresh.
     load_optimizer = not continual_training and hasattr(actor, "optimizer")
-    configured_rates = _peak_rates(actor) if hasattr(actor, "lr_scheduler") else None
+    configured_rates = _rate_limits(actor) if hasattr(actor, "lr_scheduler") else None
     if load_optimizer and optimizer_dir.exists():
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
@@ -446,18 +450,18 @@ def load(actor: Any) -> dict[str, Any] | None:
         try:
             dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
             logger.info(f"Loaded LR scheduler from {lr_scheduler_dir}")
-        except Exception as e:
+        except (Exception, dcp.CheckpointException) as e:
             logger.warning(f"Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
     elif hasattr(actor, "lr_scheduler"):
         logger.info(
             f"LR scheduler checkpoint not found at {lr_scheduler_dir}, skipping LR scheduler load."
         )
 
-    if configured_rates is not None and _peak_rates(actor) != configured_rates:
+    if configured_rates is not None and _rate_limits(actor) != configured_rates:
         logger.warning(
-            "This resume keeps the peak learning rates of the checkpoint, %s, and not the configured "
-            "ones, %s. To train at other rates, start a new run",
-            _peak_rates(actor),
+            "This resume keeps the (peak, minimum) learning rates of the checkpoint, %s, and not the "
+            "configured ones, %s. To train at other rates, start a new run",
+            _rate_limits(actor),
             configured_rates,
         )
 

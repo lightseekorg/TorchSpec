@@ -1105,16 +1105,8 @@ def validate_collapse_limits(args: argparse.Namespace, draft_config: Any) -> Non
     for name, limit in limits.items():
         if not limit >= 0:
             raise ValueError(f"{name} must be 0 (off) or positive, got {limit}")
-        if limit and args.inference_engine_type == "offline":
-            # A replay evaluates on the eval split of the capture, and never reads eval_data_path.
-            found = len(open_training_dataset(args.offline_data_path).rows("eval"))
-            needed = args.training_num_nodes * args.training_num_gpus_per_node
-            if found < needed:
-                raise ValueError(
-                    f"{name} needs an eval sample for each of the {needed} training GPUs, but the "
-                    f"capture has {found}"
-                )
-        elif limit and not args.eval_data_path:
+        # A replay evaluates on its capture instead. validate_offline_dataset_config checks that.
+        if limit and args.inference_engine_type != "offline" and not args.eval_data_path:
             raise ValueError(f"{name} needs dataset.eval_data_path")
     if args.max_accept_len_drop and not isinstance(draft_config, (DFlashConfig, DSparkConfig)):
         raise ValueError(
@@ -1434,6 +1426,13 @@ def validate_offline_dataset_config(
     )
     if warnings is not None:
         warnings.extend(capture_warnings)
+    if getattr(args, "max_accept_len_drop", 0) or getattr(args, "max_expert_share", 0):
+        found = len(offline_dataset.rows("eval"))
+        if found < args.dp_size:
+            raise ValueError(
+                "training.max_accept_len_drop and training.max_expert_share need an eval sample "
+                f"for each of the {args.dp_size} data-parallel ranks, but the capture has {found}"
+            )
     metadata_path = offline_dataset.root / (
         SHARD_INDEX_FILE if isinstance(offline_dataset, ShardIndex) else "dataset.json"
     )

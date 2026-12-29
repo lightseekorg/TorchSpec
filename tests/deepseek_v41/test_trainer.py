@@ -36,7 +36,7 @@ from tests.deepseek_v41.fixtures import full, load_draft, tiny_config, write_sna
 from tests.mooncake_cpu_stubs import pytest_configure as install_mooncake_stubs
 from tools import convert_to_hf
 from tools.convert_to_hf import _convert_fsdp_to_hf
-from torchspec.config import resolve_and_validate_config
+from torchspec.config import preflight, resolve_and_validate_config
 from torchspec.config.preflight import validate_collapse_limits
 from torchspec.config.train_config import config_to_flat_args, load_config
 from torchspec.data.utils import DataCollatorWithPadding, pack_loss_mask, serialize_packed_loss_mask
@@ -265,8 +265,18 @@ def test_the_capture_refuses_a_wrong_setting_before_it_starts(inputs, tmp_path, 
 def test_a_limit_that_the_evaluation_cannot_check_is_refused(inputs):
     # A replay evaluates on the capture, whatever the path is. It has 16 eval samples.
     _args(inputs, "dataset.eval_data_path=null")
-    with pytest.raises(ValueError, match="each of the 20 training GPUs, but the capture has 16"):
+    with pytest.raises(
+        ValueError, match="each of the 20 data-parallel ranks, but the capture has 16"
+    ):
         _args(inputs, "training.training_num_nodes=5")
+    # With sequence parallelism there are fewer data-parallel ranks than GPUs.
+    args = _args(inputs)
+    args.training_num_nodes, args.dp_size = 8, 16
+    with mock.patch.object(
+        preflight, "open_training_dataset", wraps=preflight.open_training_dataset
+    ) as opened:
+        preflight.validate_offline_dataset_config(args)
+    assert opened.call_count == 1  # A scan of a large capture is slow.
     live = "inference.inference_engine_type=vllm"
     with pytest.raises(ValueError, match="max_accept_len_drop needs dataset.eval_data_path"):
         _args(inputs, live, "dataset.eval_data_path=null")

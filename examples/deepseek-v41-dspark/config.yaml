@@ -66,7 +66,9 @@ inference:
     mem_fraction_static: 0.85
 
 mooncake:
-  global_segment_size: 64GB  # Holds the samples of one update. See "Memory" in README.md.
+  # Holds the 64 samples of an update and the max_sample_pool_size that wait. 64 GB is enough for
+  # an average of about 16,000 tokens per conversation. See "Memory" in README.md.
+  global_segment_size: 64GB
   local_buffer_size: 4GB
 
 output_dir: ./outputs/deepseek-v41-dspark

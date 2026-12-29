@@ -192,8 +192,34 @@ def test_a_resume_warns_that_it_keeps_the_saved_rates(cpu_checkpoint_dir, expert
     other = _make_trainer(cpu_checkpoint_dir, device, expert_lr=expert_lr)
     with patch.object(checkpoint.logger, "warning") as warning:
         checkpoint.load(other)
-    warned = any("keeps the peak learning rates" in call.args[0] for call in warning.call_args_list)
-    assert warned == (expert_lr != 10.0)
+    kept = "keeps the (peak, minimum) learning rates"
+    assert any(kept in c.args[0] for c in warning.call_args_list) == (expert_lr != 10.0)
+
+
+def test_a_resume_warns_that_it_keeps_the_saved_minimum_rate(cpu_checkpoint_dir):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    other = _make_trainer(cpu_checkpoint_dir, device)
+    other.lr_scheduler.min_lr = 0.001
+    with patch.object(checkpoint.logger, "warning") as warning:
+        checkpoint.load(other)
+    assert any("minimum) learning rates" in call.args[0] for call in warning.call_args_list)
+
+
+def test_a_damaged_scheduler_checkpoint_only_warns(cpu_checkpoint_dir):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    files = list(cpu_checkpoint_dir.glob("iter_*/lr_scheduler/*.distcp"))
+    assert files
+    for file in files:
+        file.write_bytes(b"")
+    with patch.object(checkpoint.logger, "warning") as warning:
+        assert checkpoint.load(_make_trainer(cpu_checkpoint_dir, device)) is not None
+    assert any("Failed to load LR scheduler" in call.args[0] for call in warning.call_args_list)
 
 
 def test_another_expert_multiplier_is_refused_with_advice(cpu_checkpoint_dir):
