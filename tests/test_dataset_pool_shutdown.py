@@ -248,3 +248,51 @@ def test_worker_error_is_raised_not_hung_under_an_inherited_handler(tmp_path):
     )
     assert len(raised) == repeats, events
     assert all(e["error"] == "ValueError: planted worker failure" for e in raised), raised
+
+
+INIT_ERROR_CHILD = textwrap.dedent(
+    r"""
+    import functools, multiprocessing as mp, os, sys
+    from torchspec.data import dataset
+
+    initializer = {"exception": (os.chdir, "/nonexistent/torchspec-pool-test"), "exit": (sys.exit, "boom")}
+    pool = mp.get_context("spawn").Pool(1, initializer=dataset._init_pool_worker, initargs=initializer[sys.argv[1]])
+    try:
+        next(pool.imap(functools.partial(dataset._run_pool_task, abs), [-1]))
+    except BaseException as exc:
+        print("RAISED", type(exc).__name__, exc, flush=True)
+    pool.terminate()
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        # An Exception reaches the parent as itself.
+        ("exception", "RAISED FileNotFoundError"),
+        # Outside Exception (as a PyO3 panic is): reported, not raised as is.
+        ("exit", "RAISED RuntimeError Dataset worker failed to start: SystemExit: boom"),
+    ],
+)
+def test_worker_initializer_error_reaches_the_parent(case, expected):
+    """A worker whose initializer raises reports it on its first task; the pool would restart it forever."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(REPO)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", INIT_ERROR_CHILD, case],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        output, _ = child.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)  # the child, and the workers it keeps restarting
+        output, _ = child.communicate()
+        pytest.fail(f"the pool kept restarting a worker whose initializer failed: {output[-500:]}")
+    assert expected in output, output[-2000:]

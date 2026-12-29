@@ -319,18 +319,24 @@ def _init_pool_worker(worker_init, *initargs):
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     # A Pool replaces a worker whose initializer raises and never tells the
-    # parent, which then waits forever. Keep the error for the first task.
+    # parent, which then waits forever. Keep the error for the first task, so
+    # the load stops on the first failed start, even one a retry might survive.
+    # BaseException too: a PyO3 panic in a native tokenizer is one.
     try:
         worker_init(*initargs)
-    except Exception as exc:
+    except BaseException as exc:
         _worker_state["init_error"] = exc
 
 
 def _run_pool_task(worker_fn, item):
     """Run ``worker_fn``, or raise the error that stopped this worker's initializer."""
     error = _worker_state.get("init_error")
-    if error is not None:
+    if isinstance(error, Exception):
         raise error
+    if error is not None:
+        # Not re-raised as is: the parent may be unable to unpickle it (a PyO3
+        # panic's class), and SystemExit or KeyboardInterrupt would end the worker.
+        raise RuntimeError(f"Dataset worker failed to start: {type(error).__name__}: {error}")
     return worker_fn(item)
 
 
