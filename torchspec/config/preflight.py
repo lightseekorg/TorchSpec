@@ -1836,6 +1836,7 @@ def resolve_and_validate_config(
     else:
         validate_eagle3_config(flat_args)
 
+    validate_collapse_limits(flat_args, draft_model_config)
     prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
     offline_warnings: list[str] = []
     offline_sources = validate_offline_dataset_config(
@@ -1854,7 +1855,6 @@ def resolve_and_validate_config(
 
     if isinstance(draft_model_config, DeepseekV41DraftConfig):
         validate_deepseek_v41_training(flat_args, draft_model_config)
-    validate_collapse_limits(flat_args, draft_model_config)
     validate_expert_learning_rate(flat_args, draft_model_config)
 
     checkpoint_plan, checkpoint_warnings = validate_checkpoint_config(flat_args)

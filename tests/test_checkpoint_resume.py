@@ -208,7 +208,7 @@ def test_a_resume_warns_that_it_keeps_the_saved_minimum_rate(cpu_checkpoint_dir)
     assert any("minimum) learning rates" in call.args[0] for call in warning.call_args_list)
 
 
-def test_a_damaged_scheduler_checkpoint_only_warns(cpu_checkpoint_dir):
+def test_a_damaged_scheduler_checkpoint_stops_the_resume(cpu_checkpoint_dir):
     device = torch.device("cpu")
     trained = _make_trainer(cpu_checkpoint_dir, device)
     _update(trained, device)
@@ -217,9 +217,11 @@ def test_a_damaged_scheduler_checkpoint_only_warns(cpu_checkpoint_dir):
     assert files
     for file in files:
         file.write_bytes(b"")
-    with patch.object(checkpoint.logger, "warning") as warning:
-        assert checkpoint.load(_make_trainer(cpu_checkpoint_dir, device)) is not None
-    assert any("Failed to load LR scheduler" in call.args[0] for call in warning.call_args_list)
+    # With the schedule at step 0, the trained weights would go through the warmup again.
+    with pytest.raises(RuntimeError, match="(?s)LR scheduler .* training.continual_training=true"):
+        checkpoint.load(_make_trainer(cpu_checkpoint_dir, device))
+    continual = _make_trainer(cpu_checkpoint_dir, device, continual=True)
+    assert checkpoint.load(continual) is not None
 
 
 def test_another_expert_multiplier_is_refused_with_advice(cpu_checkpoint_dir):

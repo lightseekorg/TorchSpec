@@ -269,6 +269,8 @@ def test_a_limit_that_the_evaluation_cannot_check_is_refused(inputs):
         ValueError, match="each of the 20 data-parallel ranks, but the capture has 16"
     ):
         _args(inputs, "training.training_num_nodes=5")
+    with pytest.raises(ValueError, match="max_accept_len_drop must be 0"):
+        _args(inputs, "training.training_num_nodes=5", "training.max_accept_len_drop=-1")
     with mock.patch.object(
         preflight, "open_training_dataset", wraps=preflight.open_training_dataset
     ) as opened:

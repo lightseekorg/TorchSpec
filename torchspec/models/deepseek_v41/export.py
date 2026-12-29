@@ -145,7 +145,8 @@ def _write(
     if snapshot.resolve() in output.resolve().parents:
         raise ValueError(f"{output} is inside of the checkpoint that it would link to")
     # Not removed here, because another export may still be writing one.
-    for stale in sorted(output.parent.glob(f".{glob.escape(output.name)}.*.partial")):
+    run_id = "[0-9a-f]" * 32  # Not "*", which also matches those of an output called name.v2.
+    for stale in sorted(output.parent.glob(f".{glob.escape(output.name)}.{run_id}.partial")):
         logger.warning(f"{stale} is from another export. Delete it if that one is not running")
     # Complete or absent: nobody can load half an export, or one that two runs wrote.
     partial = output.with_name(f".{output.name}.{uuid.uuid4().hex}.partial")

@@ -117,8 +117,9 @@ def test_an_untrained_draft_exports_the_same_bytes(snapshot, tmp_path):
 
 def test_an_export_names_what_a_killed_one_left_behind(snapshot, tmp_path):
     root, _ = snapshot
-    stale = tmp_path / ".out.0123.partial"
+    stale = tmp_path / f".out.{'0a' * 16}.partial"
     stale.mkdir()
+    (tmp_path / f".out.v2.{'0b' * 16}.partial").mkdir()  # Of another output.
     with mock.patch.object(export.logger, "warning") as warning:
         export_draft(load_draft(tiny_config(), root), str(root), str(tmp_path / "out"))
     assert [str(stale) in call.args[0] for call in warning.call_args_list] == [True]

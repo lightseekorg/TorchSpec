@@ -451,7 +451,12 @@ def load(actor: Any) -> dict[str, Any] | None:
             dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
             logger.info(f"Loaded LR scheduler from {lr_scheduler_dir}")
         except (Exception, dcp.CheckpointException) as e:
-            logger.warning(f"Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
+            # The schedule would start again at step 0, with the weights of a later step.
+            raise RuntimeError(
+                f"Failed to load LR scheduler from {lr_scheduler_dir}: {e}. Resume from another "
+                "checkpoint, or set training.continual_training=true to start a new schedule and a "
+                "fresh optimizer from these weights."
+            ) from e
     elif hasattr(actor, "lr_scheduler"):
         logger.info(
             f"LR scheduler checkpoint not found at {lr_scheduler_dir}, skipping LR scheduler load."
