@@ -126,6 +126,7 @@ def _write_inputs(root: Path) -> None:
         sample = _sample(1000 + number, 20)
         mask = serialize_packed_loss_mask(pack_loss_mask(sample.pop("loss_mask")[0]))
         dataset.append("eval", data_id=f"eval-{number}", tensors=sample, packed_loss_mask=mask)
+    dataset.close()
 
 
 def _args(root: Path, *overrides: str):

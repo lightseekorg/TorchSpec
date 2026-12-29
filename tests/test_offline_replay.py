@@ -852,7 +852,7 @@ def test_training_rejects_a_capture_of_other_layers_before_starting_ray(tmp_path
         create=True,
         last_hidden_states_prenorm=False,
         capture=capture_settings(_args(tmp_path)),
-    )
+    ).close()
     args = _args(tmp_path, inference_engine_type="offline", draft_model_config_obj=MagicMock())
 
     def resolve_layers(args, _config):
