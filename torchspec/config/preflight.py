@@ -888,33 +888,46 @@ def _reads_last_hidden_states(args: argparse.Namespace, draft_model_config: Any)
         )
     if isinstance(draft_model_config, DFlashConfig):
         return float(getattr(args, "dflash_l1_loss_alpha", 0.0)) > 0.0
-    return draft_model_config is not None
+    return True  # EAGLE3, also without a config: the launch then generates one.
 
 
 def _check_captured_last_hidden_states(
-    dataset: OfflineDataset | ShardIndex, args: argparse.Namespace
+    dataset: OfflineDataset | ShardIndex, args: argparse.Namespace, draft_model_config: Any
 ) -> list[str]:
     """Reject a capture without the last hidden states that training needs; return warnings."""
-    recorded = dataset.metadata.get("capture") or {}
-    rows = dataset.rows("train")
-    if (
-        recorded.get("store_last_hidden_states", True)
-        or not rows
-        or not _reads_last_hidden_states(args, getattr(args, "draft_model_config_obj", None))
-    ):
-        return []
-    problem = (
-        f"Offline dataset {dataset.root} was captured with "
-        "inference.store_last_hidden_states=false, but the training objective needs the last "
-        "hidden states. Capture again with true, or train DFlash with "
-        "training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0."
+    recorded = (dataset.metadata.get("capture") or {}).get("store_last_hidden_states")
+    # The V4.1 trainer reads them whatever the loss weights are.
+    needed = isinstance(draft_model_config, DeepseekV41DraftConfig) or _reads_last_hidden_states(
+        args, draft_model_config
     )
+    if recorded or not needed:
+        return []
+    help_text = "Capture again with inference.store_last_hidden_states=true"
+    if isinstance(draft_model_config, DFlashConfig) and not isinstance(
+        draft_model_config, DSparkConfig
+    ):
+        help_text += (
+            ", or train without distillation: "
+            "training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0"
+        )
     if isinstance(dataset, ShardIndex):
-        return [f"{problem} Its samples are on other nodes, so this could not be checked."]
-    # Older versions captured the layer with vLLM whatever the setting was. A capture that a newer
-    # version resumed has it in the first samples only.
-    if any(dataset.load(row).get("last_hidden_states") is None for row in (rows[0], rows[-1])):
-        raise ValueError(problem)
+        return [
+            f"Offline dataset {dataset.root} may lack the last hidden states that the training "
+            f"objective needs. Its samples are on other nodes, so this is not checked. {help_text}."
+        ]
+    # The recorded setting is not enough: older versions captured the layer with vLLM whatever it
+    # was, and did not always record it. A capture that a newer version resumed has the layer in
+    # the first samples only.
+    evaluated = dataset.rows("eval")
+    dp_size = max(int(getattr(args, "dp_size", None) or 1), 1)
+    evaluated = evaluated[: len(evaluated) // dp_size * dp_size]  # Replay leaves out the rest.
+    for rows in (dataset.rows("train"), evaluated):
+        for row in (*rows[:1], *rows[-1:]):
+            if dataset.load(row).get("last_hidden_states") is None:
+                raise ValueError(
+                    f"Offline dataset {dataset.root} has samples without the last hidden states, "
+                    f"which the training objective needs. {help_text}."
+                )
     return []
 
 
@@ -1466,7 +1479,9 @@ def validate_offline_dataset_config(
     capture_warnings = check_training_capture(
         offline_dataset, args, local_files_only=not allow_remote_target_config
     )
-    capture_warnings += _check_captured_last_hidden_states(offline_dataset, args)
+    capture_warnings += _check_captured_last_hidden_states(
+        offline_dataset, args, draft_model_config or getattr(args, "draft_model_config_obj", None)
+    )
     if warnings is not None:
         warnings.extend(capture_warnings)
     if getattr(args, "max_accept_len_drop", 0) or getattr(args, "max_expert_share", 0):

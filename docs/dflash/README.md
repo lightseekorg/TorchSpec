@@ -322,7 +322,7 @@ a draft that is already good. It is off by default and needs `dataset.eval_data_
 |-------|---------|-----|
 | Missing RDMA libs | `ImportError: libibverbs.so.1` | Install system libs (see Prerequisites) |
 | Slow training (3x expected) | step time >3 s | Set `TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS=ATEN,TRITON` |
-| OOM on A100 40GB | CUDA out of memory | Use H100/A100 80GB, reduce `max_seq_length` / `dflash_num_anchors`, or turn distillation off with `dflash_ce_loss_alpha=1.0 dflash_l1_loss_alpha=0.0` |
+| OOM on A100 40GB | CUDA out of memory | Use H100/A100 80GB, reduce `max_seq_length` / `dflash_num_anchors`, or turn distillation off with `training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0` |
 | Loss stuck at ~10 | No convergence after 500 steps | Check data format, ensure conversations have assistant turns |
 | `No module named 'sglang'` | Import error | Install SGLang (Step 2) |
 | HF cache miss in Ray workers | Model re-downloads on each step | Set `HF_HOME` env var before launching |
