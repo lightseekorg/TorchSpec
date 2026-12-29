@@ -295,8 +295,10 @@ node gets a shard in each of them, with a saver of its own:
   first time. A capture that was moved still trains from its new path, but resumes only at the
   one it was made at.
 - **A resume lists every directory that already holds a shard,** in any order, and may add new
-  ones. It stops and names a directory that it leaves out. `--overwrite` deletes only the shards
-  in the directories that it lists, and warns about the others; delete those yourself.
+  ones. A link to a directory counts as that directory. It stops and names a directory that it
+  leaves out. `--overwrite` deletes only the shards in the directories that it lists, and names
+  the others with their nodes; delete those yourself once it is done. A new directory inside an
+  old one, or around it, is refused.
 - A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
   none of this.
 

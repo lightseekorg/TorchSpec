@@ -920,19 +920,25 @@ def _check_captured_last_hidden_states(
     checked = [
         row for rows in (dataset.rows("train"), evaluated) for row in (*rows[:1], *rows[-1:])
     ]
+    unchecked = [
+        f"Offline dataset {dataset.root} may lack the last hidden states that the training "
+        f"objective needs. Some of its samples are on other nodes, so this is not checked. "
+        f"{help_text}."
+    ]
     if isinstance(dataset, ShardIndex):
         shards = _local_shards(dataset, {row.get("shard_id") for row in checked})
         if shards is None:
-            return [
-                f"Offline dataset {dataset.root} may lack the last hidden states that the training "
-                f"objective needs. Some of its samples are on other nodes, so this is not checked. "
-                f"{help_text}."
-            ]
-        samples = [shards[row["shard_id"]].load(row["data_id"]) for row in checked]
-    else:
-        samples = [dataset.load(row) for row in checked]
-    for sample in samples:
-        if sample.get("last_hidden_states") is None:
+            return unchecked
+    # One at a time: a sample can be large.
+    for row in checked:
+        if isinstance(dataset, ShardIndex):
+            try:
+                has_layer = shards[row["shard_id"]].load(row["data_id"]).get("last_hidden_states")
+            except KeyError:
+                return unchecked  # Replay explains a sample that is missing from its shard.
+        else:
+            has_layer = dataset.load(row).get("last_hidden_states")
+        if has_layer is None:
             raise ValueError(
                 f"Offline dataset {dataset.root} has samples without the last hidden states, "
                 f"which the training objective needs. {help_text}."
