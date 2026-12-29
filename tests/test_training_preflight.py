@@ -35,16 +35,19 @@ import torch
 import torch.distributed.checkpoint as dcp
 from safetensors.torch import save_file
 
-from torchspec.config.preflight import main as preflight_main
 from torchspec.config.preflight import (
+    _check_captured_last_hidden_states,
     resolve_and_validate_config,
     validate_and_configure_dflash,
 )
+from torchspec.config.preflight import main as preflight_main
 from torchspec.controller import loop
 from torchspec.models.dflash import DFlashModel
 from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 from torchspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
 from torchspec.models.dspark import DSparkModel
+from torchspec.offline.dataset import OfflineDataset
+from torchspec.offline.shards import ShardIndex
 from torchspec.train_entry import parse_config
 from torchspec.training import checkpoint
 
@@ -335,6 +338,73 @@ def test_offline_pool_limit_does_not_grow_with_replay_engines(tmp_path, monkeypa
         )
         limits.add(flat_args.max_sample_pool_size)
     assert limits == {16}
+
+
+@pytest.mark.parametrize(
+    ("recorded", "stored", "ce_only", "accepted"),
+    [
+        (True, [True, True], False, True),
+        (False, [False, False], False, False),
+        (False, [False, False], True, True),
+        (False, [True, True], False, True),  # An older vLLM capture.
+        (False, [True, False], False, False),  # The same, resumed by this version.
+    ],
+)
+def test_distillation_needs_a_capture_with_the_last_hidden_states(
+    tmp_path, monkeypatch, recorded, stored, ce_only, accepted
+):
+    monkeypatch.chdir(ROOT)
+    capture = {
+        "target_model_path": "Qwen/Qwen3-8B",
+        "aux_hidden_states_layers": [1, 9, 17, 25, 33],
+        "store_last_hidden_states": recorded,
+    }
+    dataset = OfflineDataset(
+        tmp_path / "data", create=True, last_hidden_states_prenorm=True, capture=capture
+    )
+    for index, last in enumerate(stored):
+        dataset.append(
+            "train",
+            data_id=str(index),
+            tensors={
+                "input_ids": torch.arange(4),
+                "hidden_states": torch.zeros(4, 10),
+                "last_hidden_states": torch.zeros(4, 2) if last else None,
+            },
+            packed_loss_mask="1,3",
+        )
+    dataset.close()
+
+    def check():
+        return resolve_and_validate_config(
+            config_path="configs/vllm_qwen3_8b_dflash.yaml",
+            cli_args=[
+                "inference.inference_engine_type=offline",
+                f"inference.offline.data_path={tmp_path / 'data'}",
+                *(["training.dflash_l1_loss_alpha=0.0"] if ce_only else []),
+            ],
+        )
+
+    if accepted:
+        check()
+    else:
+        with pytest.raises(ValueError, match="captured with inference.store_last_hidden_states"):
+            check()
+
+
+def test_distillation_warns_about_a_sharded_capture_it_cannot_read(tmp_path):
+    index = ShardIndex(
+        root=tmp_path,
+        revision="r",
+        metadata={"capture": {"store_last_hidden_states": False}},
+        shards=[],
+        entries=[{"split": "train", "data_id": "a"}],
+    )
+    args = SimpleNamespace(
+        draft_model_config_obj=DFlashConfig(target_layer_ids=[1]), dflash_l1_loss_alpha=0.9
+    )
+    (warning,) = _check_captured_last_hidden_states(index, args)
+    assert "could not be checked" in warning
 
 
 def test_offline_replay_prenorm_source_attribution_and_cli_override(tmp_path, monkeypatch):
