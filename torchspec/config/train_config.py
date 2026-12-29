@@ -155,6 +155,12 @@ class TrainingConfig:
     # Length must equal ttt_length when supplied.
     ploss_weights: Optional[list[float]] = None
     warmup_ratio: float = 0.015
+    # The routed experts of a MoE draft train at learning_rate times this.
+    moe_expert_lr_multiplier: float = 1.0
+
+    # Stop a run whose draft collapses. Both read the evaluation, and 0 turns them off.
+    max_accept_len_drop: float = 0.0  # Below eval/accept_len of the initial weights.
+    max_expert_share: float = 0.0  # Of one expert in the choices of a layer (DeepSeek V4.1 only).
 
     # WSD LR schedule parameters (used by DFlash trainer only)
     wsd_decay_ratio: float = 0.2

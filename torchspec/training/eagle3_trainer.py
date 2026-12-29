@@ -27,6 +27,7 @@ import torch.distributed as dist
 from torchspec import AutoDraftModelConfig, AutoEagle3DraftModel, Eagle3Model
 from torchspec.models.anchored_eagle3 import AnchoredEagle3Model
 from torchspec.models.draft.llama3_eagle import _has_cute_dsl, warmup_flash_attention_masked
+from torchspec.models.draft.moe import routed_expert_parameters
 from torchspec.models.eagle3 import compute_lazy_target_padded, compute_target_p_padded
 from torchspec.models.target.target_utils import load_synced_target_lm_head
 from torchspec.training import checkpoint
@@ -202,6 +203,8 @@ class Eagle3Trainer(Trainer):
             min_lr=getattr(self.args, "min_lr", 0.0),
             wsd_decay_steps=wsd_decay_steps,
             wsd_decay_style=wsd_decay_style,
+            expert_params=routed_expert_parameters(self.draft_model),
+            expert_lr_multiplier=getattr(self.args, "moe_expert_lr_multiplier", 1.0),
         )
         self.lr_scheduler = self.optimizer.lr_scheduler
 

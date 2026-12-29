@@ -78,11 +78,17 @@ _PRETOKENIZED_CONTRACT_COLUMNS = frozenset(
 )
 
 
-def _is_pretokenized_dataset(dataset) -> bool:
+def _is_pretokenized_dataset(dataset, prompt_key: str = "conversations") -> bool:
     """Return whether an HF dataset exposes the offline token/mask contract."""
-    columns = set(getattr(dataset, "column_names", None) or ())
+    columns = getattr(dataset, "column_names", None)
+    typed = columns is not None
+    if not typed:  # A stream of a JSON file does not know its columns, so the first row decides.
+        columns = first = next(iter(dataset), {})
+    columns = set(columns)
     has_ids = "input_ids" in columns
     has_mask = bool(columns & {"packed_loss_mask", "loss_mask"})
+    if not typed:  # Rows with a conversation are rendered, whatever else they have.
+        return has_ids and has_mask and not first.get(prompt_key)
     if has_ids != has_mask:
         raise ValueError(
             "Pretokenized datasets must provide input_ids together with "
@@ -391,9 +397,8 @@ def load_conversation_dataset(args):
     construction and loss-mask derivation.
 
     A dataset that already carries ``input_ids`` plus a loss mask is loaded
-    directly and is never rendered or truncated again. Detection needs a typed
-    schema, so this covers Parquet/Arrow paths and Hub repos; a JSONL file is
-    always treated as raw conversations.
+    directly and is never rendered or truncated again. Detection reads the schema,
+    or the first row of a local JSON file, which has none.
 
     Returns list of dicts. Fields depend on mode:
         defer_tokenization=True:  data_id, formatted_prompt, multimodal_inputs, metadata
@@ -427,7 +432,7 @@ def load_conversation_dataset(args):
     # pretokenized corpus is never rendered, so a config that sets neither is
     # complete rather than under-specified. The checks above are decidable from
     # the config alone and stay there.
-    if _is_pretokenized_dataset(hf_dataset):
+    if _is_pretokenized_dataset(hf_dataset, prompt_key):
         if defer_tokenization:
             raise ValueError("Pretokenized datasets require defer_tokenization=False")
         logger.info("Detected offline pretokenized input_ids/loss-mask dataset")

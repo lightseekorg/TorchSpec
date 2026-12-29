@@ -108,6 +108,7 @@ jobs:
             tests/test_offline_sharded_capture.py tests/test_dflash.py \
             tests/test_connector_slot_mapping.py tests/test_hf_runner.py \
             tests/test_mooncake_force_delete.py tests/test_sgl_engine_decode.py \
+            tests/test_vllm_engine.py::TestDeepseekV41 \
             tests/test_hf_engine.py tests/test_vllm_engine_length_limits.py \
             tests/test_streaming_loop.py tests/test_mooncake_host_staging.py \
             --junit-xml=junit-mooncake.xml \

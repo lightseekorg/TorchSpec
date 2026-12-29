@@ -12,12 +12,14 @@ import torch
 from ray.util.placement_group import placement_group_table
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from torchspec.config.preflight import validate_deepseek_v41_capture
 from torchspec.config.train_config import config_to_flat_args, load_config
 from torchspec.controller.inference_manager import AsyncInferenceManager
 from torchspec.controller.loop import _safe_training_cleanup
 from torchspec.controller.setup import build_mooncake_config
 from torchspec.controller.training_controller import AsyncTrainingController
 from torchspec.inference.factory import create_inference_engines
+from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.offline.dataset import (
     OfflineDataset,
     capture_settings,
@@ -289,6 +291,8 @@ def materialize(
     draft_config = _get_draft_model_config(args)
     args.draft_model_config_obj = draft_config
     _validate_and_configure_dflash(args, draft_config)
+    if isinstance(draft_config, DeepseekV41DraftConfig):
+        validate_deepseek_v41_capture(args, draft_config)
     # A one-item dispatch lets the saving actor persist every source sample,
     # including a final partial inference batch.
     args.per_dp_rank_batch_size = 1

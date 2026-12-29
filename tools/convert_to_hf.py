@@ -59,7 +59,10 @@ from safetensors.torch import save_file
 from tqdm import tqdm
 from typing_extensions import override
 
+from torchspec.models.deepseek_v41.export import export_draft
+from torchspec.models.deepseek_v41.model import V41DSparkDraft
 from torchspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
+from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash2 import dflash2_config_for_serving
 from torchspec.models.draft.keymap import DRAFT_WEIGHT_KEY_REMAP
 from torchspec.models.draft.moe import refuse_moe_serving, split_latent_experts
@@ -493,6 +496,21 @@ def _analyze_vocab_coverage(
     )
 
 
+def _export_deepseek_v41(config, input_dir: str, output_dir: str, snapshot: str) -> None:
+    """Write a copy of the target's checkpoint with the trained draft in it."""
+    if os.path.exists(output_dir):  # Before the work, which would fail at the end.
+        raise ValueError(
+            f"{output_dir} already exists. The export of a DeepSeek V4.1 draft does not replace a "
+            "directory, even with --force: remove it, or give another --output-dir"
+        )
+    with torch.device("meta"):
+        draft = V41DSparkDraft(config.shape)
+    weights = _extract_model_weights(_load_fsdp_state_dict(input_dir))
+    draft.load_state_dict(weights, strict=True, assign=True)
+    export_draft(draft, snapshot, output_dir)
+    logger.info("Saved the checkpoint with the trained draft to %s", output_dir)
+
+
 def _convert_fsdp_to_hf(
     config_path: str,
     input_dir: str,
@@ -511,6 +529,14 @@ def _convert_fsdp_to_hf(
     cache_dir: Optional[str] = None,
 ) -> None:
     config = AutoDraftModelConfig.from_file(config_path)
+    if isinstance(config, DeepseekV41DraftConfig):
+        if not target_model_path or prune_vocab or output_dtype:
+            raise ValueError(
+                "A DeepSeek V4.1 draft needs --target-model-path, the local checkpoint that it "
+                "was trained from, and takes neither --prune-vocab nor --dtype"
+            )
+        _export_deepseek_v41(config, input_dir, output_dir, target_model_path)
+        return
     refuse_moe_serving(config)
     with open(config_path) as f:
         raw_config = json.load(f)

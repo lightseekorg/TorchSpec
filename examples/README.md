@@ -9,6 +9,7 @@ Training examples ordered from simplest to most advanced.
 | [offline-training](offline-training/) | 1+ | SGLang | Qwen3-8B | 1+ | Easy |
 | [kimi-k25-2node-h200](kimi-k25-2node-h200/) | 16 | SGLang | Kimi-K2.5 | 2 | Advanced |
 | [kimi-k25-3node-h100](kimi-k25-3node-h100/) | 24 | SGLang | Kimi-K2.5 | 3 | Advanced |
+| [deepseek-v41-dspark](deepseek-v41-dspark/) | 16 | vLLM | DeepSeek-V4.1-Flash | 4 | Advanced |
 
 ## Quick start
 

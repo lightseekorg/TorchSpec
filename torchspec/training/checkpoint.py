@@ -119,17 +119,20 @@ class OptimizerState(Stateful):
 class _BF16OptimizerLoadPlanner(dcp.DefaultLoadPlanner):
     """Provide DCP destinations for AdamW state created lazily on the first update."""
 
+    def __init__(self, optimizer):
+        super().__init__()
+        self._optimizer = optimizer
+
     def set_up_planner(self, state_dict, metadata, is_coordinator=False):
         optimizer_state = state_dict["optim_state"]
         optim = optimizer_state["optim"]
-        # BF16Optimizer has one AdamW group over the fp32 masters in model order.
-        masters = dict(
-            zip(
-                optim["param_groups"][0]["params"],
-                optimizer_state["fp32_params"].values(),
-                strict=True,
+        masters = {
+            param_id: master
+            for saved, group in zip(
+                optim["param_groups"], self._optimizer.param_groups, strict=True
             )
-        )
+            for param_id, master in zip(saved["params"], group["params"], strict=True)
+        }
         moments = {}
         for key, path in metadata.planner_data.items():
             if len(path) != 5 or path[:3] != ("optim_state", "optim", "state"):
@@ -369,6 +372,15 @@ def resolve_resume_model_dir(args: Any) -> Path | None:
     return model_dir
 
 
+def _rate_limits(actor: Any) -> list[tuple[float, float]]:
+    """The peak and the minimum learning rate of each parameter group."""
+    common = actor.lr_scheduler
+    return [
+        (group.get("max_lr", common.max_lr), group.get("min_lr", common.min_lr))
+        for group in common.optimizer.param_groups
+    ]
+
+
 def load(actor: Any) -> dict[str, Any] | None:
     """Load checkpoint from disk.
 
@@ -399,14 +411,19 @@ def load(actor: Any) -> dict[str, Any] | None:
 
     # Keep optimizer/LR state out of continual training so it starts fresh.
     load_optimizer = not continual_training and hasattr(actor, "optimizer")
+    configured_rates = _rate_limits(actor) if hasattr(actor, "lr_scheduler") else None
     if load_optimizer and optimizer_dir.exists():
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
         try:
-            planner = _BF16OptimizerLoadPlanner() if optimizer_state._is_bf16_optimizer else None
+            planner = (
+                _BF16OptimizerLoadPlanner(actor.optimizer)
+                if optimizer_state._is_bf16_optimizer
+                else None
+            )
             dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir), planner=planner)
             logger.info(f"Loaded optimizer from {optimizer_dir}")
-        except Exception as e:
+        except (Exception, dcp.CheckpointException) as e:
             # The model is already restored but the fp32 masters still hold their pre-load
             # values, and the first step would copy those back over the loaded weights.
             raise RuntimeError(
@@ -433,11 +450,24 @@ def load(actor: Any) -> dict[str, Any] | None:
         try:
             dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
             logger.info(f"Loaded LR scheduler from {lr_scheduler_dir}")
-        except Exception as e:
-            logger.warning(f"Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
+        except (Exception, dcp.CheckpointException) as e:
+            # The schedule would start again at step 0, with the weights of a later step.
+            raise RuntimeError(
+                f"Failed to load LR scheduler from {lr_scheduler_dir}: {e}. Resume from another "
+                "checkpoint. Drafts that support training.continual_training=true can also start a "
+                "new schedule and a fresh optimizer from these weights."
+            ) from e
     elif hasattr(actor, "lr_scheduler"):
         logger.info(
             f"LR scheduler checkpoint not found at {lr_scheduler_dir}, skipping LR scheduler load."
+        )
+
+    if configured_rates is not None and _rate_limits(actor) != configured_rates:
+        logger.warning(
+            "This resume keeps the (peak, minimum) learning rates of the checkpoint, %s, and not the "
+            "configured ones, %s. To train at other rates, start a new run",
+            _rate_limits(actor),
+            configured_rates,
         )
 
     rng_state = None

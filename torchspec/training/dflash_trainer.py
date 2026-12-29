@@ -29,6 +29,7 @@ from transformers import AutoConfig
 
 from torchspec.models.dflash import DFlashModel
 from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+from torchspec.models.draft.moe import routed_expert_parameters
 from torchspec.models.target.target_utils import load_synced_target_lm_head
 from torchspec.training import checkpoint
 from torchspec.training.fsdp import apply_fsdp2, fsdp2_load_full_state_dict
@@ -100,6 +101,63 @@ class DFlashTrainer(Trainer):
                 mooncake_config.master_server_address, mooncake_config.metadata_server
             )
 
+        dflash_model = self._build_sharded_model(draft_model_config, target_model_path)
+
+        if getattr(self.args, "compile_model", False):
+            logger.info("Compiling DFlash model with torch.compile (inductor backend)")
+            dflash_model = torch.compile(dflash_model)
+
+        self.model = dflash_model
+        # Unwrap torch.compile and/or DDP module wrappers to access underlying DFlashModel
+        _unwrapped = getattr(self.model, "_orig_mod", self.model)  # torch.compile
+        self.dflash = getattr(_unwrapped, "module", _unwrapped)  # DDP/replicate
+        self.draft_model = self.dflash.draft_model
+
+        total_steps = self.args.lr_total_steps
+        decay_style = getattr(self.args, "lr_decay_style", "cosine")
+        warmup_ratio = getattr(self.args, "warmup_ratio", 0.1)
+
+        self.optimizer = BF16Optimizer(
+            self.draft_model,
+            lr=self.args.learning_rate,
+            weight_decay=getattr(self.args, "weight_decay", 0.0),
+            max_grad_norm=self.args.max_grad_norm,
+            warmup_ratio=warmup_ratio,
+            total_steps=total_steps,
+            decay_style=decay_style if decay_style != "WSD" else "cosine",
+            min_lr=getattr(self.args, "min_lr", 0.0),
+            expert_params=routed_expert_parameters(self.draft_model),
+            expert_lr_multiplier=getattr(self.args, "moe_expert_lr_multiplier", 1.0),
+        )
+
+        if decay_style == "WSD" and total_steps:
+            wsd_ratio = getattr(self.args, "wsd_decay_ratio", 0.2)
+            self.optimizer.scheduler = LRSchedulerWithWarmup(
+                self.optimizer.optimizer,
+                max_lr=self.args.learning_rate,
+                total_steps=total_steps,
+                warmup_steps=int(warmup_ratio * total_steps),
+                decay_style="WSD",
+                min_lr=getattr(self.args, "min_lr", 0.0),
+                wsd_decay_steps=int(wsd_ratio * total_steps),
+                wsd_decay_style=getattr(self.args, "wsd_decay_style", "cosine"),
+            )
+
+        self.lr_scheduler = self.optimizer.lr_scheduler
+
+        checkpoint_payload = checkpoint.load(self)
+        checkpoint.finalize_load(self, checkpoint_payload)
+
+        self._init_target_weights(target_model_path)
+
+        self.prof.on_init_end()
+
+        logger.info(f"[Rank {self.dp_rank}] DFlash model initialized with FSDP2")
+
+        return 0
+
+    def _build_sharded_model(self, draft_model_config, target_model_path: str) -> torch.nn.Module:
+        """The training wrapper on the GPU, sharded over the ranks, with its initial weights."""
         init_context = self._get_init_weight_context_manager()
 
         with init_context():
@@ -173,66 +231,20 @@ class DFlashTrainer(Trainer):
             cpu_offload=True if self.fsdp_cpu_offload else None,
         )
 
-        if getattr(self.args, "compile_model", False):
-            logger.info("Compiling DFlash model with torch.compile (inductor backend)")
-            dflash_model = torch.compile(dflash_model)
+        return dflash_model
 
-        self.model = dflash_model
-        # Unwrap torch.compile and/or DDP module wrappers to access underlying DFlashModel
-        _unwrapped = getattr(self.model, "_orig_mod", self.model)  # torch.compile
-        self.dflash = getattr(_unwrapped, "module", _unwrapped)  # DDP/replicate
-        self.draft_model = self.dflash.draft_model
+    # ------------------------------------------------------------------
+    # Target LM head (same as Eagle3Trainer)
+    # ------------------------------------------------------------------
 
-        total_steps = self.args.lr_total_steps
-        decay_style = getattr(self.args, "lr_decay_style", "cosine")
-        warmup_ratio = getattr(self.args, "warmup_ratio", 0.1)
-
-        self.optimizer = BF16Optimizer(
-            self.draft_model,
-            lr=self.args.learning_rate,
-            weight_decay=getattr(self.args, "weight_decay", 0.0),
-            max_grad_norm=self.args.max_grad_norm,
-            warmup_ratio=warmup_ratio,
-            total_steps=total_steps,
-            decay_style=decay_style if decay_style != "WSD" else "cosine",
-            min_lr=getattr(self.args, "min_lr", 0.0),
-        )
-
-        if decay_style == "WSD" and total_steps:
-            wsd_ratio = getattr(self.args, "wsd_decay_ratio", 0.2)
-            self.optimizer.scheduler = LRSchedulerWithWarmup(
-                self.optimizer.optimizer,
-                max_lr=self.args.learning_rate,
-                total_steps=total_steps,
-                warmup_steps=int(warmup_ratio * total_steps),
-                decay_style="WSD",
-                min_lr=getattr(self.args, "min_lr", 0.0),
-                wsd_decay_steps=int(wsd_ratio * total_steps),
-                wsd_decay_style=getattr(self.args, "wsd_decay_style", "cosine"),
-            )
-
-        self.lr_scheduler = self.optimizer.lr_scheduler
-
-        checkpoint_payload = checkpoint.load(self)
-        checkpoint.finalize_load(self, checkpoint_payload)
-
+    def _init_target_weights(self, target_model_path: str) -> None:
+        """Load the frozen weights of the target that the objective uses."""
         self._init_target_lm_head(target_model_path)
-
         if self.target_lm_head is None:
             raise ValueError(
                 "target_lm_head is required but was None. Ensure _init_target_lm_head succeeded."
             )
         self.target_lm_head_weight = self.target_lm_head.lm_head.weight
-
-        self.prof.on_init_end()
-
-        logger.info(f"[Rank {self.dp_rank}] DFlash model initialized with FSDP2")
-
-        return 0
-
-    # ------------------------------------------------------------------
-    # Target LM head (same as Eagle3Trainer)
-    # ------------------------------------------------------------------
 
     def _init_target_lm_head(self, target_model_path: str) -> None:
         # The norm exists to make the target's pre-norm hidden states usable, so a
@@ -524,8 +536,9 @@ class DFlashTrainer(Trainer):
         for i in range(0, len(self._eval_cache), eval_mbs):
             chunk = self._eval_cache[i : i + eval_mbs]
             batch = self._eval_collator(chunk)
+            device = torch.cuda.current_device()
             gpu_batch = {
-                k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in batch.items()
+                k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()
             }
             all_metrics.append(self.eval_forward(gpu_batch))
 

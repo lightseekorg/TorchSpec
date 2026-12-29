@@ -298,6 +298,15 @@ with a DeepSeek-V3-style MoE. Add this to the draft config:
   `model.initial_draft_model_path` and `tools/convert_to_torchspec.py` then copy each dense MLP into
   the shared expert.
 - Only the `sparse_swiglu` layout with SiLU is supported, and every layer gets a MoE.
+- `training.moe_expert_lr_multiplier` trains the routed experts at a multiple of
+  `training.learning_rate`. Each expert sees only a part of the tokens, so it can need a higher rate.
+  The shared expert and the router keep the normal one.
+
+### Stop a run that collapses
+
+`training.max_accept_len_drop` stops the training when an evaluation finds `eval/accept_len` that much
+below the initial weights. The run then evaluates once before the first update. Use it to fine-tune
+a draft that is already good. It is off by default and needs `dataset.eval_data_path`.
 
 ---
 

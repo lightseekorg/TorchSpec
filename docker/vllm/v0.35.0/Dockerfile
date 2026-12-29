@@ -40,6 +40,8 @@ RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" 
       vllm/config/vllm.py \
       vllm/model_executor/models/qwen3_5.py \
       vllm/model_executor/models/qwen3_next.py \
+      vllm/models/deepseek_v41/nvidia/model.py \
+      vllm/models/deepseek_v41/nvidia/vl_model.py \
       vllm/models/qwen3_5/nvidia/model.py \
       vllm/v1/core/sched/async_scheduler.py \
       vllm/v1/core/sched/scheduler.py \

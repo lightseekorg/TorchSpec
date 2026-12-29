@@ -72,6 +72,8 @@ class VllmEngine(InferenceEngine, RayActor):
     model layers and write them directly to Mooncake.
     """
 
+    _is_deepseek_v41 = False  # init() reads it from the target config.
+
     def __init__(
         self,
         args,
@@ -132,6 +134,23 @@ class VllmEngine(InferenceEngine, RayActor):
                 "VLLM_PP_LAYER_PARTITION or change aux_hidden_states_layers."
             )
 
+    @staticmethod
+    def _check_deepseek_v41_patch() -> None:
+        """Reject a vLLM that captures a wrong last hidden state for DeepSeek V4.1.
+
+        Without the patch it saves the mean of the residual streams, which is not
+        what the final norm takes. Nothing else shows that the targets are wrong.
+        """
+        # Optional package.
+        from vllm.models.deepseek_v41 import DeepseekV41ForCausalLM  # noqa: PLC0415
+
+        if not getattr(DeepseekV41ForCausalLM, "captures_final_norm_input", False):
+            raise RuntimeError(
+                "This vLLM captures a wrong last hidden state for DeepSeek V4.1. Use the TorchSpec "
+                "vLLM image, or apply patches/vllm/v0.35.0/deepseek_v41_final_hidden_state.patch. "
+                "The patch supports NVIDIA GPUs only."
+            )
+
     def init(
         self,
         mooncake_config=None,
@@ -183,11 +202,14 @@ class VllmEngine(InferenceEngine, RayActor):
                     f"Using default aux hidden state layer ids: {self.aux_hidden_state_layer_ids}"
                 )
 
-        _outer_cfg = AutoConfig.from_pretrained(
-            self.args.target_model_path,
-            trust_remote_code=getattr(self.args, "trust_remote_code", True),
-        )
+        _outer_cfg = self._load_target_config()
         _cfg = getattr(_outer_cfg, "text_config", _outer_cfg)
+
+        self._is_deepseek_v41 = "DeepseekV41ForCausalLM" in (
+            getattr(_outer_cfg, "architectures", None) or ()
+        )
+        if self._is_deepseek_v41:
+            self._check_deepseek_v41_patch()
 
         # Layer IDs use post-layer semantics: "capture the residual stream
         # after layer N runs".  vllm's capture hook fires at the INPUT of each
@@ -327,6 +349,10 @@ class VllmEngine(InferenceEngine, RayActor):
                 )
 
         engine_kwargs["enable_prefix_caching"] = False
+        if self._is_deepseek_v41:
+            # By default the last layers run on the end of each prompt only, and
+            # the captures of all other tokens would be empty.
+            engine_kwargs["swa_bounded_replay"] = False
 
         # Prefill-only: no decode graphs needed and piecewise adds launch
         # overhead not worthwhile for variable-length prefills.
@@ -505,10 +531,7 @@ class VllmEngine(InferenceEngine, RayActor):
         if max_len is None:
             return base
 
-        hf_cfg = AutoConfig.from_pretrained(
-            self.args.target_model_path,
-            trust_remote_code=getattr(self.args, "trust_remote_code", True),
-        )
+        hf_cfg = self._load_target_config()
         hf_cfg = getattr(hf_cfg, "text_config", hf_cfg)
         hidden_size = hf_cfg.hidden_size
         num_aux_layers = len(self.aux_hidden_state_layer_ids)
@@ -864,11 +887,20 @@ class VllmEngine(InferenceEngine, RayActor):
             "hidden_size": self._hidden_size,
         }
 
+    def _load_target_config(self):
+        """The target's config, from vLLM if this Transformers version does not know the model."""
+        path = self.args.target_model_path
+        trust_remote_code = getattr(self.args, "trust_remote_code", True)
+        try:
+            return AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code)
+        except ValueError:
+            # Optional package.
+            from vllm.transformers_utils.config import get_config  # noqa: PLC0415
+
+            return get_config(path, trust_remote_code=trust_remote_code)
+
     def _get_hidden_size_from_engine(self) -> int:
-        config = AutoConfig.from_pretrained(
-            self.args.target_model_path,
-            trust_remote_code=getattr(self.args, "trust_remote_code", True),
-        )
+        config = self._load_target_config()
         hidden_size = getattr(config, "hidden_size", None)
         if hidden_size is None:
             text_config = getattr(config, "text_config", None)

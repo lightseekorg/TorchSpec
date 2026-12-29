@@ -211,16 +211,15 @@ def encode_mx(
         raise TypeError(f"Expected an FP32, BF16 or FP16 weight, got {weight.dtype}")
     scales_shape = layout.scales_shape(weight.shape)
     weight = weight.to(torch.float32)
-    if not (weight.abs() <= _MAX_WEIGHT).all():
+    amax = _block_amax(weight, layout, scales_shape)
+    if not (amax <= _MAX_WEIGHT).all():  # amax keeps NaN.
         raise ValueError(f"Cannot encode NaN, inf or a magnitude above 2^127 as {fmt}")
 
     if scale_policy == "ceil_pow2":
-        amax = _block_amax(weight, layout, scales_shape)
         scale_bytes = _ceil_pow2_scales(amax, layout.max_value)
     else:
         scale_bytes = _scale_bytes(scales, scales_shape)
         if scale_policy == "preserve":
-            amax = _block_amax(weight, layout, scales_shape)
             low, high = _pow2_factors(_E8M0_BIAS - scale_bytes.int())
             saturated = amax * low * high >= layout.rescale_from
             grown = _ceil_pow2_scales(amax, layout.max_value)
