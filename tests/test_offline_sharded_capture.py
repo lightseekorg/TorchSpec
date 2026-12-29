@@ -1461,6 +1461,26 @@ def test_another_driver_without_a_shard_takes_over_the_index(cluster):
     assert not list(cluster.capture_dir("n2").glob("shard*"))
 
 
+def test_a_resume_without_room_for_the_vocab_mapping_says_how_many_samples_are_saved(cluster):
+    """The old index is withdrawn by then, so the report says how to finish the capture."""
+    cluster.draft_vocab_size = 5
+    cluster.capture()
+    cluster.train.append(_sample("t6"))
+
+    def no_room(*args, **kwargs):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with (
+        patch.object(generate, "save_vocab_mapping", no_room),
+        pytest.raises(
+            DiskFullError,
+            match=r"8 of 9 samples are saved .*vocab_mapping\.pt: .*without --overwrite",
+        ),
+    ):
+        cluster.capture()
+    assert cluster.capture() == {"train": 7, "eval": 2}
+
+
 def test_a_driver_without_a_shard_gets_the_vocab_mapping(cluster):
     cluster.draft_vocab_size = 5
     mapping = (torch.zeros(5), torch.zeros(10))
@@ -1766,13 +1786,31 @@ def test_a_capture_stops_when_every_storage_node_is_full(cluster):
 
 
 def test_samples_that_share_an_id_are_saved_once_when_a_disk_fills_up(cluster):
+    """Both go to the full node; the second refusal must not free the id for a third node."""
     cluster.engines = ["n1"]
-    listed = {"offline_storage_node_ips": ["10.0.0.1", "10.0.0.3"], "max_sample_pool_size": 40}
-    cluster.train = [_sample("same"), _sample("same", fill=2), _sample("other")]
+    ips = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+    listed = {"offline_storage_node_ips": ips, "max_sample_pool_size": 40}
+    cluster.train = [_sample("other", fill=3), _sample("same"), _sample("same", fill=2)]
     cluster.eval = []
-    cluster.during_engine_start = lambda: cluster.full.add("n3")
+    cluster.during_engine_start = lambda: cluster.full.add("n1")
     assert cluster.capture(storage="segment", args=listed) == {"train": 2, "eval": 0}
-    assert cluster.ids("n1") == {"same", "other"} and cluster.ids("n3") == set()
+    assert cluster.ids("n1") == set()
+    assert sum("same" in cluster.ids(node) for node in cluster.nodes) == 1
+
+
+def test_a_second_refusal_of_an_id_keeps_the_home_that_took_the_first():
+    """Two samples with one id were both sent to a full home; the first went elsewhere since."""
+    full, taken = ("n1", "~/capture"), ("n2", "~/capture")
+    savers = object.__new__(sharded_capture.ShardSavers)
+    savers.full = {full: "No room."}
+    savers.capture = SimpleNamespace(owners={"same": taken}, tokens=Counter({taken: 4, full: 0}))
+    sent = []
+    savers._send = lambda *args: sent.append(args)
+    save = sharded_capture._Save(full, "train", "same", 4, "sample", "digest", ["10.0.0.1"])
+    savers._refused(save, "No room.")
+    assert savers.capture.owners == {"same": taken}  # The resend goes there, which drops it.
+    assert savers.capture.tokens == Counter({taken: 4, full: 0})
+    assert sent == [("train", "sample", "digest", ["10.0.0.1"])]
 
 
 def test_a_saver_that_refused_a_sample_takes_no_new_ones(cluster):

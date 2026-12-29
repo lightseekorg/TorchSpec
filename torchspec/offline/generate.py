@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import time
 import uuid
 from pathlib import Path
@@ -38,7 +39,7 @@ from torchspec.offline.sharded_capture import (
     ShardSavers,
 )
 from torchspec.offline.shards import SHARD_FILE, SHARD_INDEX_FILE, SHARD_PLAN_FILE
-from torchspec.offline.vocab_mapping import save_vocab_mapping
+from torchspec.offline.vocab_mapping import VOCAB_MAPPING_FILE, save_vocab_mapping
 from torchspec.ray.placement_group import (
     _ensure_ray_initialized,
     _normalize_node_constraints,
@@ -387,7 +388,14 @@ def materialize(
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         vocab_mapping = _compute_vocab_mapping(controller, draft_config)
         if old is None:
-            _save_vocab_mapping(dataset, vocab_mapping)
+            try:
+                _save_vocab_mapping(dataset, vocab_mapping)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                # A sharded resume has withdrawn the old index by now; the next run publishes.
+                no_room = DiskFullError(f"No room for {VOCAB_MAPPING_FILE}: {exc.strerror}.")
+                raise _disk_full_report(dataset, input_digests, no_room) from exc
         # A shard can only drop samples it holds itself, so a sharded resume always skips them.
         if old is None and (sharded or dataset.storage == "segment"):
             saved = {split: dataset.ids(split) for split in ("train", "eval")}

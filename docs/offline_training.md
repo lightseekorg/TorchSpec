@@ -331,7 +331,7 @@ storage backend, and the checks described above cover the samples on all nodes.
   directories on one disk or quota, `disk_limit_gb` allows twice as much there. A `segment`
   capture with no room in one of them goes on with the others, and gives a warning that names
   it. It stops when none has room, and says how many samples are saved. Free space, or list
-  other storage nodes, then run the same command again.
+  other storage nodes, then run the command again without `--overwrite`.
 - **`--overwrite` needs room on every storage node.** Otherwise it deletes nothing and names the
   nodes without room.
 - **`--overwrite` also deletes the shards on nodes that no longer store samples.** It gives a
