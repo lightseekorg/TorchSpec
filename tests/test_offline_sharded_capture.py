@@ -2280,6 +2280,19 @@ def test_a_shard_directory_inside_another_through_a_link_is_refused(cluster, lin
     assert cluster.files() == {}
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_shard_directory_around_one_of_an_earlier_run_is_refused(cluster, overwrite):
+    """An overwrite would clear both, and the outer one would delete the inner shard."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS[:1]})
+    before = cluster.files()
+    cluster.train.append(_sample("t6"))
+    with pytest.raises(ValueError, match=r"~/disk0/capture is inside ~/disk0 on node 10\.0\.0\.2"):
+        cluster.capture(
+            storage="segment", args={"offline_shard_dirs": ["~/disk0"]}, overwrite=overwrite
+        )
+    assert cluster.files() == before
+
+
 def test_the_output_path_can_also_hold_a_shard(cluster):
     args = {"offline_shard_dirs": [OUTPUT, SHARD_DIRS[1]]}
     assert cluster.capture(args=args) == {"train": 6, "eval": 2}

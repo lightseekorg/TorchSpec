@@ -732,12 +732,16 @@ class ShardedCapture:
 
     def _check_local_paths(self, homes: list[Home]) -> None:
         """Refuse homes that share their files: with another node, or with another home."""
-        # Links can put one directory inside another, and they can differ between nodes.
-        directories = [self.output_dir, *self.shard_dirs]
-        nodes = dict.fromkeys([self.driver, *(node for node, _directory in homes)])
-        calls = {(node, ""): (directories,) for node in nodes}
+        # Links can put one directory inside another, and they can differ between nodes. A home
+        # of an earlier run may be in a directory that this one does not list.
+        listed = [self.output_dir, *self.shard_dirs]
+        directories = {
+            node: list(dict.fromkeys([*listed, *(d for n, d in homes if n == node)]))
+            for node in dict.fromkeys([self.driver, *(node for node, _directory in homes)])
+        }
+        calls = {(node, ""): (paths,) for node, paths in directories.items()}
         for (node, _), resolved in _run_on_homes(_resolved, calls).items():
-            _refuse_nested(directories, resolved, self.addresses.get(node, node))
+            _refuse_nested(directories[node], resolved, self.addresses.get(node, node))
         token = f"probe-{uuid.uuid4().hex}"
         # Every home writes one probe, so it must see only its own.
         calls = {home: (home[1], token, f"{home[0]}.{i}") for i, home in enumerate(homes)}
