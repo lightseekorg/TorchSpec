@@ -269,14 +269,14 @@ def test_a_limit_that_the_evaluation_cannot_check_is_refused(inputs):
         ValueError, match="each of the 20 data-parallel ranks, but the capture has 16"
     ):
         _args(inputs, "training.training_num_nodes=5")
-    # With sequence parallelism there are fewer data-parallel ranks than GPUs.
-    args = _args(inputs)
-    args.training_num_nodes, args.dp_size = 8, 16
     with mock.patch.object(
         preflight, "open_training_dataset", wraps=preflight.open_training_dataset
     ) as opened:
-        preflight.validate_offline_dataset_config(args)
+        args = _args(inputs)
     assert opened.call_count == 1  # A scan of a large capture is slow.
+    # With sequence parallelism there are fewer data-parallel ranks than GPUs.
+    args.training_num_nodes, args.dp_size = 8, 16
+    preflight.validate_offline_dataset_config(args)
     live = "inference.inference_engine_type=vllm"
     with pytest.raises(ValueError, match="max_accept_len_drop needs dataset.eval_data_path"):
         _args(inputs, live, "dataset.eval_data_path=null")
