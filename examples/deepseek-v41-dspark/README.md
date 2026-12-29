@@ -198,6 +198,10 @@ Add this to the same command:
 training.load_path=/shared/v41/run/checkpoints
 ```
 
+This draft does not support `training.continual_training`. To start a new run from the weights of a
+checkpoint, with a fresh optimizer and other learning rates, [export](#4-export) it and use the export
+as `model.target_model_path`.
+
 ## 4. Export
 
 This needs no GPU. Take the best checkpoint, or name another one:

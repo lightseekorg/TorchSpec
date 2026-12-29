@@ -454,8 +454,8 @@ def load(actor: Any) -> dict[str, Any] | None:
             # The schedule would start again at step 0, with the weights of a later step.
             raise RuntimeError(
                 f"Failed to load LR scheduler from {lr_scheduler_dir}: {e}. Resume from another "
-                "checkpoint, or set training.continual_training=true to start a new schedule and a "
-                "fresh optimizer from these weights."
+                "checkpoint. Drafts that support training.continual_training=true can also start a "
+                "new schedule and a fresh optimizer from these weights."
             ) from e
     elif hasattr(actor, "lr_scheduler"):
         logger.info(
