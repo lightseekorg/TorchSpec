@@ -1663,9 +1663,56 @@ def test_a_new_shard_directory_on_a_full_disk_stops_the_capture(tmp_path):
         return real(path, *args, **kwargs)
 
     with patch.object(Path, "mkdir", mkdir):
-        message = sharded_capture._write_probe(str(disk / "capture"), "probe", "shard-00")
+        message = sharded_capture._write_probe(str(disk / "capture"), "probe", "shard-00", 1)
     assert "No space left" in message
     assert not (disk / "capture").exists()
+
+
+def _record_probes(monkeypatch, refuse=lambda root, size: False):
+    """Record the size of every probe by its directory; ``refuse`` says which ones do not fit."""
+    sizes, probe = {}, sharded_capture._write_probe
+
+    def write_probe(output_dir, token, shard_id, size):
+        root = sharded_capture._root(output_dir)
+        sizes[root] = size
+        if refuse(root, size):
+            return "No space left on device for the test"
+        return probe(output_dir, token, shard_id, size)
+
+    monkeypatch.setattr(sharded_capture, "_write_probe", write_probe)
+    return sizes
+
+
+def test_the_node_that_gets_the_index_needs_room_for_it(cluster, monkeypatch):
+    monkeypatch.setattr(sharded_capture, "PROBE_BYTES", 0)  # Only the index counts.
+    sizes = _record_probes(monkeypatch)
+    cluster.capture()
+    driver = cluster.capture_dir(cluster.driver).resolve()
+    rows = json.loads((driver / "shards.json").read_text())["rows"]
+    assert len(json.dumps(rows)) <= sizes[driver] <= 3 * len(json.dumps(rows))
+    assert {size for root, size in sizes.items() if root != driver} == {0}
+
+
+def test_a_resume_without_room_for_the_index_changes_nothing(cluster, monkeypatch):
+    cluster.capture()
+    cluster.train.extend(_sample(f"new-{i}") for i in range(4))
+    before, driver = cluster.files(), cluster.capture_dir(cluster.driver).resolve()
+    # The plans fit everywhere, but the index does not.
+    _record_probes(
+        monkeypatch, lambda root, size: root == driver and size > sharded_capture.PROBE_BYTES
+    )
+    monkeypatch.setattr(sharded_capture, "INDEX_ROW_BYTES", 1 << 20)
+    with pytest.raises(DiskFullError, match=r"10\.0\.0\.2: No space left on device for the test"):
+        cluster.capture()
+    assert cluster.files() == before
+
+
+def test_an_overwrite_needs_no_room_where_it_deletes_the_old_data_first(cluster, monkeypatch):
+    """A pt capture that filled the disk can still be replaced."""
+    cluster.capture()
+    sizes = _record_probes(monkeypatch, lambda root, size: size > 0)
+    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
+    assert sizes and set(sizes.values()) == {0}
 
 
 def test_a_new_plan_that_does_not_fit_keeps_the_published_files(tmp_path, monkeypatch):

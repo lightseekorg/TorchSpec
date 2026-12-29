@@ -198,6 +198,9 @@ def _inspect(output_dir: str) -> dict[str, Any]:
         "address": get_current_node_ip(),
         "has_dataset": (root / "dataset.json").exists(),
         "has_index": (root / SHARD_INDEX_FILE).exists(),
+        "index_bytes": (root / SHARD_INDEX_FILE).stat().st_size
+        if (root / SHARD_INDEX_FILE).exists()
+        else 0,
         # An overwrite leaves an empty journal behind.
         "has_samples": (root / "manifest.jsonl").exists()
         or (journal.exists() and journal.stat().st_size > 0),
@@ -239,25 +242,32 @@ def _check_shard_inputs(
     )
 
 
-# Room for the plan, index and dataset files that every home gets, also one without new samples.
+# Room for the plan and dataset files that every home gets, also one without new samples.
 PROBE_BYTES = 1 << 20
+# The most that a row of shards.json takes besides its data id and input digest.
+INDEX_ROW_BYTES = 128
 
 
-def _write_probe(output_dir: str, token: str, shard_id: str) -> str | None:
-    """Write a probe file; say why the disk can not hold it, or return None."""
+def _write_probe(output_dir: str, token: str, shard_id: str, size: int) -> str | None:
+    """Write a probe file of ``size`` bytes; say why the disk can not hold it, or return None."""
     root = _root(output_dir)
     path = root / f".{token}.{shard_id}"
     try:
         root.mkdir(parents=True, exist_ok=True)
         with path.open("wb") as stream:
-            stream.write(bytes(PROBE_BYTES))
+            chunk = 1 << 20  # Not all at once: the index can be large.
+            for start in range(0, size, chunk):
+                stream.write(bytes(min(chunk, size - start)))
             stream.flush()
             os.fsync(stream.fileno())
     except OSError as exc:
         if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
             raise
         path.unlink(missing_ok=True)
-        return f"{exc.strerror}, so the disk can not hold the small files of the capture either."
+        return (
+            f"{exc.strerror} for {size / 2**20:.1f} MiB, so the disk can not hold the plan or "
+            "index of the capture either."
+        )
     return None
 
 
@@ -479,6 +489,8 @@ class ShardedCapture:
         self.plans = {home: state["plan"] for home, state in found.items() if state["plan"]}
         # Also homes whose plan is damaged, or was already deleted by an interrupted overwrite.
         self.holders = [home for home, state in found.items() if state["holds_shard"]]
+        # A new index replaces this one, so it may use its space.
+        self.index_bytes = found[self.home]["index_bytes"] if self.home in found else 0
         # A stopped update can leave some homes with an older plan, so use all of them.
         planned = {
             entry[0]: self._entry_home(entry)
@@ -859,7 +871,8 @@ class ShardedCapture:
             return
         members = self._in_order({self.home, *self.shard_ids, *self.storage_homes})
         dropped = [home for home in self.holders if home not in members]
-        self._check_local_paths([*members, *dropped])
+        homes = [*members, *dropped]
+        self._check_local_paths(homes, {home: self._room_needed(home, digests) for home in homes})
         if self.overwrite:
             # All homes, also those that get no shard this time.
             self._lock_old([*members, *dropped])
@@ -956,8 +969,35 @@ class ShardedCapture:
                     "one again."
                 )
 
-    def _check_local_paths(self, homes: list[Home]) -> None:
-        """Refuse homes that share their files: with another node, or with another home."""
+    def _room_needed(self, home: Home, digests: dict[str, dict]) -> int:
+        """The bytes that ``home`` needs before any old data is deleted."""
+        if self.overwrite and home in self.holders:
+            return 0  # Its old data goes first.
+        if home not in self.shard_ids and home not in self.storage_homes and home != self.home:
+            return 0  # It only loses its plan and index.
+        if home != self.home:
+            return PROBE_BYTES
+        # Every sample of the capture gets a row in the index: the saved ones and the new ones.
+        rows = {
+            (split, data_id): digest
+            for split in digests
+            for data_id, digest in digests[split].items()
+        }
+        for split, saved in self.saved.items():
+            rows.update(
+                {(split, data_id): None for data_id in saved if (split, data_id) not in rows}
+            )
+        index = sum(
+            INDEX_ROW_BYTES + len(json.dumps(data_id)) + len(json.dumps(digest))
+            for (_split, data_id), digest in rows.items()
+        )
+        return PROBE_BYTES + max(0, index - (0 if self.overwrite else self.index_bytes))
+
+    def _check_local_paths(self, homes: list[Home], room: dict[Home, int]) -> None:
+        """Refuse homes that share their files: with another node, or with another home.
+
+        Each home must also take a file of ``room[home]`` bytes, before anything changes.
+        """
         # Links can put one directory inside another, and they can differ between nodes.
         listed = [self.output_dir, *self.shard_dirs]
         directories = {
@@ -971,8 +1011,10 @@ class ShardedCapture:
         # Every home writes one probe, so it must see only its own.
         calls = {home: (home[1], token, f"{home[0]}.{i}") for i, home in enumerate(homes)}
         try:
-            # Before anything changes: a home that can not take a small file stops the capture.
-            failed = _run_on_homes(_write_probe, calls)
+            # Before anything changes: a home without room for its plan or index stops the capture.
+            failed = _run_on_homes(
+                _write_probe, {home: (*arguments, room[home]) for home, arguments in calls.items()}
+            )
             full = [f"Node {self._where(home)}: {text}" for home, text in failed.items() if text]
             if full:
                 raise DiskFullError(" ".join(full))
