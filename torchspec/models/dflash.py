@@ -466,7 +466,7 @@ class DFlashModel(nn.Module):
                 position before loss decay is applied
             loss_components: dict of extra per-component ``(numerator, denominator)``
                 pairs for logging, pooled by the trainer just like ``loss_terms``
-                (empty for the base DFlash objective; populated by subclasses), plus
+                (``l1_loss`` when distilling, more in subclasses), plus
                 ``accept_counts``: the ``[block_size]`` ``(passed, reached)`` counts of
                 :func:`block_accept_counts`.
             loss_terms: additive objective numerator and denominator. The trainer
@@ -576,6 +576,11 @@ class DFlashModel(nn.Module):
         )
         loss_numerator = loss_numerator + extra_numerator
         loss = loss_numerator / loss_denominator.clamp(min=1e-6)
+        if self.uses_target_hidden_states:
+            loss_components["l1_loss"] = (
+                (l1_per_token * flat_weights).sum().detach(),
+                flat_weights.sum().detach(),
+            )
 
         # 10. Accuracy (using binary mask without decay)
         with torch.no_grad():
