@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -460,6 +461,24 @@ def test_training_stops_at_the_first_sample_of_a_sharded_capture_without_the_lay
     with pytest.raises(ValueError, match="without the last hidden states"):
         _check_captured_last_hidden_states(index, SimpleNamespace(dflash_l1_loss_alpha=0.9), DFLASH)
     assert len(loaded) == 1
+
+
+def test_training_holds_no_sample_while_it_loads_the_next(tmp_path, monkeypatch):
+    """A tensor of a segment record keeps the whole record in memory."""
+    index, live, load = _sharded_capture_here(tmp_path, True), [], OfflineDataset.load
+
+    def tracked(self, *args, **kwargs):
+        assert not [ref for ref in live if ref() is not None], "an earlier sample is still held"
+        sample = load(self, *args, **kwargs)
+        live.append(weakref.ref(sample["last_hidden_states"]))
+        return sample
+
+    monkeypatch.setattr(OfflineDataset, "load", tracked)
+    assert (
+        _check_captured_last_hidden_states(index, SimpleNamespace(dflash_l1_loss_alpha=0.9), DFLASH)
+        == []
+    )
+    assert len(live) == 2
 
 
 def test_training_warns_if_a_sample_is_missing_from_its_local_shard(tmp_path, monkeypatch):

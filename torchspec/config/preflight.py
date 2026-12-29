@@ -933,12 +933,15 @@ def _check_captured_last_hidden_states(
     for row in checked:
         if isinstance(dataset, ShardIndex):
             try:
-                has_layer = shards[row["shard_id"]].load(row["data_id"]).get("last_hidden_states")
+                sample = shards[row["shard_id"]].load(row["data_id"])
             except KeyError:
                 return unchecked  # Replay explains a sample that is missing from its shard.
         else:
-            has_layer = dataset.load(row).get("last_hidden_states")
-        if has_layer is None:
+            sample = dataset.load(row)
+        # Only the flag: a loaded tensor keeps the whole record in memory during the next load.
+        has_layer = sample.get("last_hidden_states") is not None
+        del sample
+        if not has_layer:
             raise ValueError(
                 f"Offline dataset {dataset.root} has samples without the last hidden states, "
                 f"which the training objective needs. {help_text}."
