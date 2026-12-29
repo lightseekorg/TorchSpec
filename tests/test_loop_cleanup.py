@@ -675,7 +675,9 @@ def test_setup_eval_cache_key_accepts_omegaconf_list():
     [
         ({"dynamic_loss_mask": True}, "DYNAMIC_LOSS_MASK_CACHE_VERSION"),
         ({"chat_template": "kimi-k25-vlm"}, "KimiK25Parser.CACHE_VERSION"),
-        ({"chat_template": "qwen", "rendering_backend": "smg"}, "SMG_MIN_BINDING_VERSION"),
+        ({"chat_template": "qwen", "rendering_backend": "smg"}, "INSTALLED_SMG_VERSION"),
+        ({"chat_template": "qwen", "rendering_backend": "smg"}, "SmgRenderer.CACHE_VERSION"),
+        ({"renderer": "kimi-k3", "rendering_backend": "smg"}, "SmgK3Renderer.CACHE_VERSION"),
     ],
 )
 def test_setup_eval_cache_key_includes_rendering_and_mask_versions(settings, version):

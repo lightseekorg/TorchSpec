@@ -45,7 +45,12 @@ except ImportError:
 
 from torchspec.data.parse import KimiK25Parser, create_parser
 from torchspec.data.renderers.kimi_k3 import K3Renderer
-from torchspec.data.renderers.smg import SmgRenderer, effective_renderer, prepare_checkpoint
+from torchspec.data.renderers.smg import (
+    SmgRenderer,
+    check_render_clock,
+    effective_renderer,
+    prepare_checkpoint,
+)
 from torchspec.data.renderers.smg_k3 import SmgK3Renderer
 from torchspec.data.template import TEMPLATE_REGISTRY, ChatTemplate
 from torchspec.data.utils import (
@@ -149,6 +154,7 @@ def _prepare_conversation_renderer(
         else:
             if template_name is None:
                 raise ValueError("SMG requires a registered chat_template for assistant boundaries")
+            check_render_clock(source, options.get("render_instant"))
             factory = partial(SmgRenderer, source, template_name, **options)
             signature["version"] = SmgRenderer.CACHE_VERSION
     elif name == "kimi-k3":

@@ -1,14 +1,20 @@
 """Default selection, explicit legacy rollback and unsupported-mode boundaries."""
 
+import importlib.metadata
 import json
-import sys
 from types import SimpleNamespace
 
 import pytest
 from omegaconf import OmegaConf
 
 from torchspec.config.train_config import Config, config_to_flat_args, load_config, save_config
-from torchspec.data.renderers.smg import effective_renderer, prepare_checkpoint
+from torchspec.data.renderers import smg as smg_renderers
+from torchspec.data.renderers.smg import (
+    check_render_clock,
+    effective_renderer,
+    prepare_checkpoint,
+    render_epoch,
+)
 
 
 @pytest.mark.parametrize("template", ["llama3", "qwen", "qwen3-thinking"])
@@ -71,8 +77,11 @@ def test_custom_renderer_is_preserved_even_on_a_k3_model():
         effective_renderer(args)
 
 
-def test_missing_binding_requires_install_or_explicit_legacy(monkeypatch):
-    monkeypatch.setitem(sys.modules, "torchspec_smg", None)
+def test_missing_smg_requires_install_or_explicit_legacy(monkeypatch):
+    def missing():
+        raise importlib.metadata.PackageNotFoundError("smg")
+
+    monkeypatch.setattr(smg_renderers, "_installed_smg_version", missing)
     args = SimpleNamespace(chat_template="qwen")
     assert effective_renderer(args) == "smg"
     with pytest.raises(ImportError, match="rendering_backend=huggingface"):
@@ -96,10 +105,29 @@ def test_saved_config_preserves_backend_and_mask_routing(tmp_path, backend):
     assert args.dynamic_loss_mask is (backend == "huggingface")
 
 
-@pytest.mark.parametrize("version", ["0.1.0", "0.1.2", "0.1.3"])
-def test_outdated_binding_is_not_silently_used(monkeypatch, version):
-    monkeypatch.setitem(
-        sys.modules, "torchspec_smg", SimpleNamespace(__version__=version, build_features="default")
-    )
-    with pytest.raises(ImportError, match=r"binding >=0\.1\.4"):
+@pytest.mark.parametrize("version", ["1.15.0", "1.17.1"])
+def test_outdated_smg_is_not_silently_used(monkeypatch, version):
+    monkeypatch.setattr(smg_renderers, "_installed_smg_version", lambda: version)
+    with pytest.raises(ImportError, match=r"smg>=1\.18\.0"):
         prepare_checkpoint("unused")
+
+
+def test_render_clock_checks_need_no_smg(tmp_path, monkeypatch):
+    monkeypatch.delenv("TZ", raising=False)
+    assert render_epoch(None) is None
+    assert render_epoch("2026-10-26T00:00:00Z") == "1792972800"
+    for bad, match in (
+        ("yesterday", "RFC3339"),
+        ("2026-10-26T00:00:00-08:00", "UTC"),
+        ("2026-10-26T00:00:00.5Z", "whole second"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            render_epoch(bad)
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    with pytest.raises(ValueError, match="TZ=UTC"):
+        render_epoch("2026-10-26T00:00:00Z")
+    monkeypatch.setenv("TZ", "UTC")
+    (tmp_path / "chat_template.jinja").write_text("{{ strftime_now('%Y') }}")
+    with pytest.raises(ValueError, match="smg_render_instant"):
+        check_render_clock(tmp_path, None)
+    check_render_clock(tmp_path, "2026-10-26T00:00:00Z")

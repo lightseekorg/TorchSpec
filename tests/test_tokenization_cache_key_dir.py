@@ -32,7 +32,7 @@ def _cache_path(tmp_path, data_path):
         max_seq_length=64,
         num_proc=1,
         cache_dir=str(tmp_path / "cache"),
-        rendering_backend="huggingface",  # the legacy template path; no native SMG binding
+        rendering_backend="huggingface",  # the legacy template path; SMG is not loaded
     )
     real_exists = os.path.exists
 
