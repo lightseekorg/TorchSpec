@@ -1619,19 +1619,53 @@ def test_a_resume_changes_nothing_if_a_storage_node_can_not_take_a_small_file(cl
     cluster.capture(storage="segment", args=listed)
     cluster.train.append(_sample("t6"))
     cluster.full, before = {"s0"}, cluster.files()
-    real, disk = Path.open, cluster.disk("s0").resolve()
-
-    def open_(path, mode="r", *args, **kwargs):
-        # Nothing new fits on that disk.
-        if set(mode) & set("wax+") and path.resolve().is_relative_to(disk):
-            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-        return real(path, mode, *args, **kwargs)
-
-    with patch.object(Path, "open", open_), pytest.raises(DiskFullError) as error:
+    # Nothing new fits on that disk.
+    with _refuse_writes_under(cluster.disk("s0").resolve()), pytest.raises(DiskFullError) as error:
         cluster.capture(storage="segment", args=listed)
     assert re.search(r"The disk is full: 8 of 9 .* 10\.0\.1\.0.*No space left", str(error.value))
     assert cluster.files() == before  # The capture is still published, as it was.
     assert load_shard_index(cluster.capture_dir(cluster.driver)).shards
+
+
+def _refuse_writes_under(disk):
+    real = Path.open
+
+    def open_(path, mode="r", *args, **kwargs):
+        if set(mode) & set("wax+") and path.resolve().is_relative_to(disk):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real(path, mode, *args, **kwargs)
+
+    return patch.object(Path, "open", open_)
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_an_overwrite_on_a_full_node_does_not_count_the_old_samples_as_saved(cluster, storage):
+    _add_storage(cluster)
+    listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+    cluster.capture(storage=storage, args=listed)
+    before = cluster.files()  # The disk reports room, but refuses writes: the probe finds it.
+    with _refuse_writes_under(cluster.disk("s0").resolve()), pytest.raises(DiskFullError) as error:
+        cluster.capture(storage=storage, args=listed, overwrite=True)
+    assert "samples are saved" not in str(error.value)
+    assert "without --overwrite" not in str(error.value)
+    assert "No space left" in str(error.value)
+    assert cluster.files() == before  # Nothing of the old data is deleted.
+
+
+def test_a_new_shard_directory_on_a_full_disk_stops_the_capture(tmp_path):
+    disk = tmp_path / "full"
+    disk.mkdir()
+    real = Path.mkdir
+
+    def mkdir(path, *args, **kwargs):
+        if path.is_relative_to(disk):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real(path, *args, **kwargs)
+
+    with patch.object(Path, "mkdir", mkdir):
+        message = sharded_capture._write_probe(str(disk / "capture"), "probe", "shard-00")
+    assert "No space left" in message
+    assert not (disk / "capture").exists()
 
 
 def test_a_new_plan_that_does_not_fit_keeps_the_published_files(tmp_path, monkeypatch):

@@ -374,6 +374,8 @@ def materialize(
             try:
                 dataset.begin(input_digests)
             except DiskFullError as exc:
+                if old is not None:
+                    raise  # An overwrite saves nothing of the old data, so there is nothing to count.
                 raise _disk_full_report(dataset, input_digests, exc) from exc
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         vocab_mapping = _compute_vocab_mapping(controller, draft_config)

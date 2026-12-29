@@ -246,9 +246,9 @@ PROBE_BYTES = 1 << 20
 def _write_probe(output_dir: str, token: str, shard_id: str) -> str | None:
     """Write a probe file; say why the disk can not hold it, or return None."""
     root = _root(output_dir)
-    root.mkdir(parents=True, exist_ok=True)
     path = root / f".{token}.{shard_id}"
     try:
+        root.mkdir(parents=True, exist_ok=True)
         with path.open("wb") as stream:
             stream.write(bytes(PROBE_BYTES))
             stream.flush()
