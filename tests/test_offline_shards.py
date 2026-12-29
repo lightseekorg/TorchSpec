@@ -19,6 +19,7 @@ from torchspec.inference import factory
 from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.shards import (
+    SHARD_PLAN_FILE,
     ShardIndex,
     check_local_shard,
     inspect_shard,
@@ -646,6 +647,23 @@ def test_a_shard_path_that_this_user_cannot_open_only_gives_a_warning(tmp_path, 
         assert _locate(monkeypatch, index, {"x": denied, "y": full}) == ["y"]
     (message,) = [call.args[0] % call.args[1:] for call in warning.call_args_list]
     assert "ip-x" in message and "Permission denied" in message
+
+
+@pytest.mark.parametrize("output", ["/other", None])
+def test_a_shard_of_another_capture_in_a_directory_of_the_same_name_is_ignored(
+    tmp_path, monkeypatch, output
+):
+    """Two captures may use the same shard directories on different nodes."""
+    ours, theirs = tmp_path / "ours", tmp_path / "theirs"
+    shards = [{**write_shard(_dataset(ours, ["a"]), "shard-00"), "path": "/disk0"}]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    write_shard(_dataset(theirs, ["z"]), "shard-00")
+    plan = {"capture_id": "c", "revision": "r", "shard_id": "shard-00", "shards": []}
+    if output:
+        plan["output"] = output  # Without one, a plan belongs to the capture at its directory.
+    (theirs / SHARD_PLAN_FILE).write_text(json.dumps(plan))
+    directories = {"x": {"/disk0": ours}, "y": {"/disk0": theirs}}
+    assert _locate(monkeypatch, index, directories) == ["x"]
 
 
 def test_a_directory_that_a_node_can_not_read_does_not_hide_its_other_shards(tmp_path, monkeypatch):

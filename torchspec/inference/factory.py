@@ -149,6 +149,15 @@ def _warn_if_step_may_not_fit(args, mooncake_config) -> None:
         )
 
 
+def _owner(plan: dict, root: str) -> str:
+    """The output path of the capture that a shard plan in ``root`` belongs to.
+
+    Plans from before shard directories name none: they are at their capture's output path.
+    """
+    owner = plan.get("output")
+    return os.path.abspath(os.path.expanduser(owner if isinstance(owner, str) else root))
+
+
 def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     """Return the id of the one live node that holds each shard with samples, in index order.
 
@@ -174,6 +183,8 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             if unreadable is not None:
                 unknown.append(f"{place} ({unreadable})")
                 continue
+            if plan is not None and _owner(plan, root) != data_path:
+                continue  # A shard directory of the same name on a node of another capture.
             if problem is not None:
                 unusable.append(f"On node {place}, {problem}")
             if shard is None:
