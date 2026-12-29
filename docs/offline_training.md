@@ -240,8 +240,8 @@ python -m torchspec.offline.generate \
   capture stops if two nodes see the same files there.
 - **Each sample is saved once**, on the node whose engine produced it. If that engine spans
   several nodes, the sample goes to the one of them that has stored the least. A saver that
-  already has its share of the samples waiting to be saved is passed over while another one has
-  not, so a slow disk does not hold up the others.
+  already has its share of the samples waiting to be saved, an equal part for every saver, is
+  passed over while another one has not, so a slow disk does not hold up the others.
 - **A full disk gets no new samples.** When the [disk limits](#disk-space) leave no room on a
   node, its samples go to the other storage nodes, and the capture stops only when none of them
   has room.
@@ -306,9 +306,10 @@ node gets a shard in each of them, with a saver of its own:
   a directory that it leaves out, or that its node cannot read. A resume needs every shard, so
   keep them all; to drop a directory when you replace the capture with `--overwrite`, delete it
   on its nodes first.
-- **A full directory gets no new samples.** They go to the other directories on the same node,
-  and to other nodes only when all of these are full. Training then reads the later samples from
-  fewer disks.
+- **A full directory gets no new samples.** They go where they would if it were not there: to
+  the other directories on the node of their engine, and to other nodes only when all of these are
+  full. With [listed storage nodes](#choose-the-storage-nodes), to the directory with room that
+  has stored the least, on any of them. Training then reads the later samples from fewer disks.
 - A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
   none of this.
 

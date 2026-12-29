@@ -371,7 +371,10 @@ def materialize(
         elif sharded:
             dataset.check_disk()
         if sharded:
-            dataset.begin(input_digests)
+            try:
+                dataset.begin(input_digests)
+            except DiskFullError as exc:
+                raise _disk_full_report(dataset, input_digests, exc) from exc
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         vocab_mapping = _compute_vocab_mapping(controller, draft_config)
         if old is None:

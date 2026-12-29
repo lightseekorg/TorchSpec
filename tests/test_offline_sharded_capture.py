@@ -29,6 +29,8 @@ from torchspec.offline import generate, saving_actor, segment_store, sharded_cap
 from torchspec.offline.dataset import OfflineDataset, create_new_dataset
 from torchspec.offline.disk_budget import DiskFullError, NoRoomError
 from torchspec.offline.shards import (
+    SHARD_FILE,
+    SHARD_INDEX_FILE,
     check_local_shard,
     load_shard_index,
     open_training_dataset,
@@ -1610,6 +1612,43 @@ def test_a_capture_starts_beside_a_full_storage_node(cluster):
     assert cluster.ids("n3") == ALL_IDS and cluster.ids("s0") == set()
 
 
+def test_a_resume_changes_nothing_if_a_storage_node_can_not_take_a_small_file(cluster):
+    """A full node still gets the plans and indexes of the capture, so it must hold them."""
+    _add_storage(cluster)
+    listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+    cluster.capture(storage="segment", args=listed)
+    cluster.train.append(_sample("t6"))
+    cluster.full, before = {"s0"}, cluster.files()
+    real, disk = Path.open, cluster.disk("s0").resolve()
+
+    def open_(path, mode="r", *args, **kwargs):
+        # Nothing new fits on that disk.
+        if set(mode) & set("wax+") and path.resolve().is_relative_to(disk):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real(path, mode, *args, **kwargs)
+
+    with patch.object(Path, "open", open_), pytest.raises(DiskFullError) as error:
+        cluster.capture(storage="segment", args=listed)
+    assert re.search(r"The disk is full: 8 of 9 .* 10\.0\.1\.0.*No space left", str(error.value))
+    assert cluster.files() == before  # The capture is still published, as it was.
+    assert load_shard_index(cluster.capture_dir(cluster.driver)).shards
+
+
+def test_a_new_plan_that_does_not_fit_keeps_the_published_files(tmp_path, monkeypatch):
+    for name in (SHARD_INDEX_FILE, SHARD_FILE):  # A published shard, with the capture's index.
+        (tmp_path / name).write_text("{}")
+    monkeypatch.setattr(
+        sharded_capture.os,
+        "fsync",
+        lambda _fd: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")),
+    )
+    with pytest.raises(OSError, match="full"):
+        sharded_capture._write_plan(str(tmp_path), {"shards": []}, is_locked=False)
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        [SHARD_INDEX_FILE, SHARD_FILE]
+    )
+
+
 def test_a_capture_stops_when_every_storage_node_is_full(cluster):
     _add_storage(cluster)
     cluster.engines = ["n1"]
@@ -1688,7 +1727,8 @@ def test_a_full_shard_directory_sends_its_samples_to_the_other_one(cluster):
     assert all(_ids_in(_shard_dir(cluster, node, 1)) for node in cluster.nodes)
 
 
-def test_a_saver_with_its_share_of_the_pending_samples_is_passed_over():
+def _route(homes, engine_nodes, max_pending):
+    """Where each sample goes while the savers of every node's first disk never finish."""
     submitted = []
 
     def start_saver(home):
@@ -1700,31 +1740,31 @@ def test_a_saver_with_its_share_of_the_pending_samples_is_passed_over():
         return SimpleNamespace(counts=counts, save_if_room=SimpleNamespace(remote=save))
 
     def wait(refs, timeout=None, **_kwargs):
-        # The saver of the first disk never finishes.
-        done = [ref for ref in refs if ref[0] == "disk1"]
-        return (done, [ref for ref in refs if ref not in done]) if done else ([], refs)
+        done = [ref for ref in refs if ref[0][1] != "disk0"]
+        if not done and timeout is None:
+            raise AssertionError(f"every pending sample waits for a slow disk: {refs}")
+        return done, [ref for ref in refs if ref not in done]
 
-    homes = [("a", "disk0"), ("a", "disk1")]
     actor = MagicMock()
     actor.options.side_effect = lambda node, runtime_env: SimpleNamespace(
-        remote=lambda directory, *_, **_options: start_saver(directory)
+        remote=lambda directory, *_, **_options: start_saver((node, directory))
     )
     capture = SimpleNamespace(
         storage_homes=homes,
-        addresses={"a": "a"},
+        addresses={node: node for node, _directory in homes},
         owners={},
         metadata=dict.fromkeys(homes, {}),
         options={"disk": None, "storage": "pt"},
-        # The first disk holds less, so balancing what is stored alone would choose it every time.
-        tokens=Counter({homes[1]: 100}),
+        # The first disks hold less, so balancing what is stored alone would choose them each time.
+        tokens=Counter({home: 100 for home in homes if home[1] != "disk0"}),
         no_room={},
         overwrite=False,
         check_unchanged=lambda: None,
         _where=lambda home: home[0],
     )
     queue = Queue()
-    for index in range(8):
-        metadata = {ENGINE_NODES: ["a"]}
+    for index, node in enumerate(engine_nodes):
+        metadata = {ENGINE_NODES: [node]}
         queue.put(
             SimpleNamespace(data_id=index, metadata=metadata, tensor_shapes={"input_ids": (1, 4)})
         )
@@ -1733,21 +1773,30 @@ def test_a_saver_with_its_share_of_the_pending_samples_is_passed_over():
         sharded_capture, ray=ray, OfflineSavingActor=actor, _on_node=lambda node: {"node": node}
     ):
         savers = sharded_capture.ShardSavers(
-            capture, None, {"train": {}}, {"train": queue}, max_pending=4
+            capture, None, {"train": {}}, {"train": queue}, max_pending=max_pending
         )
-        for _ in range(8):
+        for _ in engine_nodes:
             savers.wait_for_slot()
             savers.save_from_queue("train")
-    stuck = [data_id for directory, data_id in submitted if directory == "disk0"]
+    return submitted
+
+
+def test_a_saver_with_its_share_of_the_pending_samples_is_passed_over():
+    submitted = _route([("a", "disk0"), ("a", "disk1")], ["a"] * 8, max_pending=4)
+    stuck = [data_id for home, data_id in submitted if home[1] == "disk0"]
     assert stuck == [0, 1]  # Its share of four pending samples on two disks.
-    assert [data_id for directory, data_id in submitted if directory == "disk1"] == [
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-    ]
+    assert [data_id for home, data_id in submitted if home[1] == "disk1"] == [2, 3, 4, 5, 6, 7]
+
+
+def test_the_share_of_a_saver_counts_the_disks_of_every_node():
+    """The pending samples of all nodes share one limit, so slow disks must not take all of it."""
+    homes = [(node, disk) for node in ("a", "b") for disk in ("disk0", "disk1")]
+    submitted = _route(homes, ["a", "b"] * 8, max_pending=8)
+    stuck = Counter(home for home, _data_id in submitted if home[1] == "disk0")
+    assert stuck == {("a", "disk0"): 2, ("b", "disk0"): 2}  # Each a quarter of the eight.
+    # Every sample stays on its engine's node.
+    assert all(home[0] == "ab"[data_id % 2] for home, data_id in submitted)
+    assert len(submitted) == 16
 
 
 @pytest.mark.parametrize("step", ["append", "flush"])

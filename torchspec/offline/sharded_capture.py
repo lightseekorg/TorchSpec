@@ -17,6 +17,7 @@ the directories of the capture.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -238,10 +239,26 @@ def _check_shard_inputs(
     )
 
 
-def _write_probe(output_dir: str, token: str, shard_id: str) -> None:
+# Room for the plan, index and dataset files that every home gets, also one without new samples.
+PROBE_BYTES = 1 << 20
+
+
+def _write_probe(output_dir: str, token: str, shard_id: str) -> str | None:
+    """Write a probe file; say why the disk can not hold it, or return None."""
     root = _root(output_dir)
     root.mkdir(parents=True, exist_ok=True)
-    (root / f".{token}.{shard_id}").touch()
+    path = root / f".{token}.{shard_id}"
+    try:
+        with path.open("wb") as stream:
+            stream.write(bytes(PROBE_BYTES))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        path.unlink(missing_ok=True)
+        return f"{exc.strerror}, so the disk can not hold the small files of the capture either."
+    return None
 
 
 def _resolved(directories: list[str]) -> list[str]:
@@ -292,13 +309,18 @@ def _write_plan(output_dir: str, plan: dict[str, Any], is_locked: bool) -> None:
     root = _root(output_dir)
     root.mkdir(parents=True, exist_ok=True)
     with not_locked_by_others(root, is_locked=is_locked):
+        # Written first, so a disk that can not hold it keeps the published files.
+        temporary = root / f"{SHARD_PLAN_FILE}.tmp"
+        try:
+            with temporary.open("w", encoding="utf-8") as stream:
+                json.dump(plan, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
         (root / SHARD_INDEX_FILE).unlink(missing_ok=True)
         (root / SHARD_FILE).unlink(missing_ok=True)
-        temporary = root / f"{SHARD_PLAN_FILE}.tmp"
-        with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(plan, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
         os.replace(temporary, root / SHARD_PLAN_FILE)
 
 
@@ -949,7 +971,11 @@ class ShardedCapture:
         # Every home writes one probe, so it must see only its own.
         calls = {home: (home[1], token, f"{home[0]}.{i}") for i, home in enumerate(homes)}
         try:
-            _run_on_homes(_write_probe, calls)
+            # Before anything changes: a home that can not take a small file stops the capture.
+            failed = _run_on_homes(_write_probe, calls)
+            full = [f"Node {self._where(home)}: {text}" for home, text in failed.items() if text]
+            if full:
+                raise DiskFullError(" ".join(full))
             seen = _run_on_homes(_count_probes, {home: (home[1], token) for home in homes})
             also_seen = {}
             for directory in dict.fromkeys(directory for _node, directory in homes):
@@ -1019,9 +1045,9 @@ class ShardSavers:
     """One saving actor per storage home, and the choice of which one saves a sample.
 
     A sample goes to a home on a node of its engine, if there is one, and among those to the one
-    that holds the fewest tokens. A home whose saver already has its share of the pending samples
-    is passed over while another one has not, so a slower disk gets fewer samples instead of
-    holding up the others.
+    that holds the fewest tokens. A home whose saver already has its share of the pending samples,
+    an equal part for every home of the capture, is passed over while another one has not, so a
+    slower disk gets fewer samples instead of holding up the others.
 
     A saver whose disk limits leave no room says so and keeps the sample in Mooncake. Its home then
     gets no new samples, and the sample goes to another home, on another node if need be. The
@@ -1098,7 +1124,8 @@ class ShardSavers:
             if self.capture.addresses[home[0]] == address
         ]
         candidates = near or homes
-        share = max(1, self.max_pending // len(candidates))
+        # The pending samples of all homes share max_pending, so a share counts them all.
+        share = max(1, self.max_pending // len(homes))
 
         def load(home: Home) -> tuple[int, int]:
             busy = self.backlog[home] >= share

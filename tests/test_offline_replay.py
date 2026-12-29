@@ -563,7 +563,7 @@ def test_a_saver_without_room_leaves_the_vllm_fragments_to_another_one(tmp_path)
     sample, fragments = _vllm_sample()
     store = _FragmentStore(fragments)  # Drops a fragment once a saver removes it.
     full = _make_saving_actor(MagicMock(), store, sample)
-    full.node, full.no_room, full.held = "10.0.0.1 (/disk0)", None, {}
+    full.node, full.no_room, full.held = "10.0.0.1 (/disk0)", None, set()
     full.dataset.append.side_effect = NoRoomError("There are 5.0 GiB free.")
     full.dataset.ids.return_value = set()
 
@@ -580,7 +580,7 @@ def test_a_saver_without_room_leaves_the_vllm_fragments_to_another_one(tmp_path)
         tmp_path, create=True, last_hidden_states_prenorm=True, storage="segment"
     )
     other = _make_saving_actor(dataset, store, sample)
-    other.node, other.no_room, other.held = "10.0.0.1 (/disk1)", None, {}
+    other.node, other.no_room, other.held = "10.0.0.1 (/disk1)", None, set()
     assert other.save_if_room("train", sample, "digest") is True
     assert sorted(store.removed) == sorted(fragments)
     dataset.close()
@@ -590,6 +590,26 @@ def test_a_saver_without_room_leaves_the_vllm_fragments_to_another_one(tmp_path)
     streamed = trainer._load_from_mooncake(sample)
     for name in ("input_ids", "hidden_states", "last_hidden_states"):
         assert torch.equal(record[name], streamed[name]), name
+
+
+def test_a_saver_without_room_still_refuses_an_id_of_the_other_split(tmp_path):
+    """Else the sample would go to another shard, and the capture would hold its id twice."""
+    sample, fragments = _vllm_sample()
+    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True)
+    actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
+    actor.node, actor.no_room, actor.held = "10.0.0.1 (/disk0)", None, set()
+    assert actor.save_if_room("train", sample, "digest") is True
+
+    later, fragments = _vllm_sample()
+    later.data_id = "train-2"
+    actor.store = _FragmentStore(fragments)
+    with patch.object(dataset, "append", side_effect=NoRoomError("There are 5.0 GiB free.")):
+        assert actor.save_if_room("train", later, "digest").endswith("There are 5.0 GiB free.")
+
+    again, fragments = _vllm_sample()  # The id of the saved sample, in the other split.
+    actor.store = _FragmentStore(fragments)
+    with pytest.raises(ValueError, match="already exists in another split"):
+        actor.save_if_room("eval", again, "digest")
 
 
 def test_saving_actor_removes_vllm_fragments_when_the_write_fails():

@@ -71,7 +71,7 @@ class OfflineSavingActor:
         self.queues = {}
         # Why :meth:`save_if_room` refuses new samples, and the ids it held then.
         self.no_room: str | None = None
-        self.held: dict[str, set[str]] = {}
+        self.held: set[str] = set()
         if dataset_metadata is not None:
             self.open(dataset_metadata)
         try:
@@ -134,14 +134,15 @@ class OfflineSavingActor:
         The sample then stays in Mooncake for another saver. So do all later new samples,
         because one that still fits beside the last file could share its id with a refused one.
         """
-        if self.no_room is not None and str(sample.data_id) not in self.held[split]:
+        # Not per split: a sample whose id is in the other split must still reach append to fail.
+        if self.no_room is not None and str(sample.data_id) not in self.held:
             return self.no_room
         try:
             with self._fetch(split, sample, input_digest, keep_on=NoRoomError) as record:
                 return self.dataset.append(**record)
         except NoRoomError as exc:
             self.no_room = f"Node {self.node}: {exc}" if self.node is not None else str(exc)
-            self.held = {split: self.dataset.ids(split) for split in ("train", "eval")}
+            self.held = self.dataset.ids("train") | self.dataset.ids("eval")
             return self.no_room
 
     def receive(self, split: str, sample: TrainSample, input_digest: str | None) -> int:
