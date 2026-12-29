@@ -492,7 +492,7 @@ def test_training_warns_if_a_sample_is_missing_from_its_local_shard(tmp_path, mo
     warnings = _check_captured_last_hidden_states(
         index, SimpleNamespace(dflash_l1_loss_alpha=0.9), DFLASH
     )
-    assert len(warnings) == 1 and "not checked" in warnings[0]
+    assert len(warnings) == 1 and "'train-0' is missing from its shard" in warnings[0]
 
 
 def test_training_warns_about_a_sharded_capture_it_cannot_read(tmp_path):

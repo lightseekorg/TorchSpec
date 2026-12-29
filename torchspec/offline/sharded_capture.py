@@ -153,18 +153,19 @@ def _read_shard_files(root: Path) -> dict[str, Any]:
 def _inspect_all(directories: list[str], output_dir: str) -> dict[str, dict[str, Any]]:
     """What :func:`_inspect` finds in each of ``directories`` on this node.
 
-    ``is_ours`` says whether the plan there names ``output_dir`` as this node resolves both, so
-    a link to the capture is the capture. A directory that this node cannot read has only
-    ``error``, so it does not hide the others.
+    ``is_ours`` says whether the plan there names ``output_dir``, with ``~`` expanded on this
+    node. Links are not followed: one can point elsewhere later. A directory that this node
+    cannot read has only ``error``, so it does not hide the others.
     """
     found = {}
     for directory in directories:
         try:
             state = _inspect(directory)
             # Plans from before shard directories are at their capture's output path.
-            state["is_ours"] = _root(state["owner"] or directory) == _root(output_dir)
+            owner = Path(state["owner"] or directory).expanduser()
+            state["is_ours"] = owner == Path(output_dir).expanduser()
             found[directory] = state
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop, or an unknown ~user.
             found[directory] = {"error": str(exc), "address": get_current_node_ip()}
     return found
 
@@ -454,27 +455,27 @@ class ShardedCapture:
             for state in found.values()
             for entry in state["listed"]
         }
-        planned = self._unlisted(planned)
         present = {state["shard_id"] for state in found.values()}
-        # Shards of this capture in directories that this run does not list, so it can not see.
-        unlisted = {
-            shard: home
-            for shard, home in sorted(planned.items())
-            if home[1] not in {output_dir, *self.shard_dirs} and shard not in present
-        }
+        listed = {output_dir, *self.shard_dirs}
+        # Shards in directories that this run does not list, by name: links are not followed.
+        unlisted = {shard: home for shard, home in sorted(planned.items()) if home[1] not in listed}
+        kept = self._still_there(unlisted)
+        if kept:
+            raise ValueError(
+                f"The capture at {output_dir} also has {self._name_shards(kept)}. List every "
+                "directory that holds its shards in inference.offline.shard_dirs, as the run "
+                f"that made them named it ({', '.join(dict.fromkeys(d for _a, d in kept.values()))}"
+                "), and any new ones, also with --overwrite. To stop using one, delete it on "
+                "those nodes first."
+            )
+        # A shard whose directory this run looked into and found without it was deleted.
         gone = {
             shard: home
             for shard, home in sorted(planned.items())
-            if shard not in present and shard not in unlisted
+            if shard not in present
+            and not (overwrite and shard in unlisted and shard not in self.unseen)
         }
         if overwrite:
-            if unlisted:
-                logger.warning(
-                    "The old capture also has %s, which this run does not list. They are not "
-                    "deleted: once this run is done, delete those directories on those nodes, "
-                    "or list them to replace them too.",
-                    self._name_shards(unlisted),
-                )
             # If neither file of a home names its shard, only its place can tell which one it is.
             cleared = {
                 (self.addresses[node], directory)
@@ -483,19 +484,19 @@ class ShardedCapture:
             }
             gone = {shard: home for shard, home in gone.items() if home not in cleared}
             if gone:
+                damaged = [
+                    text
+                    for address in dict.fromkeys(address for address, _directory in gone.values())
+                    for text in self.passed_over.get(address, [])
+                ]
                 logger.warning(
-                    "Cannot delete %s. Delete %s there before that node joins again.",
+                    "Cannot delete %s. Delete %s there yourself, before that node takes part "
+                    "again. %s",
                     self._name_shards(gone),
                     ", ".join(sorted({directory for _address, directory in gone.values()})),
+                    " ".join(damaged),
                 )
             return
-        if unlisted:
-            directories = ", ".join(dict.fromkeys(directory for _a, directory in unlisted.values()))
-            raise ValueError(
-                f"The capture at {output_dir} also has {self._name_shards(unlisted)}. List every "
-                f"directory that holds its shards in inference.offline.shard_dirs ({directories}), "
-                "and any new ones, or replace the capture with --overwrite."
-            )
         # Damaged files are named below. Without any, the index is all that is left.
         for home in self._in_order(home for home, state in found.items() if state["has_index"]):
             if not found[home]["holds_shard"]:
@@ -507,16 +508,21 @@ class ShardedCapture:
         self._find_shards(found, len(planned), gone)
         self._open([home for home in self.shard_ids if found[home]["has_dataset"]])
 
-    def _inspect(self, directories: list[str]) -> dict[Home, dict[str, Any]]:
-        """Look into ``directories`` on every node.
+    def _inspect(
+        self, directories: list[str], nodes: list[str] | None = None
+    ) -> dict[Home, dict[str, Any]]:
+        """Look into ``directories`` on every node, or on ``nodes``.
 
         Any node can hold a shard of an earlier run. One that has nothing to do with this
         capture may be unable to answer, or to read one of them.
         """
         found: dict[Home, dict[str, Any]] = {}
         directories = list(dict.fromkeys(directories))
-        answers, errors = try_on_nodes(_inspect_all, self.addresses, directories, self.output_dir)
-        self.reachable: list[str] = list(answers)
+        answers, errors = try_on_nodes(
+            _inspect_all, nodes or self.addresses, directories, self.output_dir
+        )
+        if nodes is None:
+            self.reachable: list[str] = list(answers)
         # A node that does not answer fails if it takes part; one directory, if the node uses it.
         problems = [(node, ", ".join(directories), error, True) for node, error in errors.items()]
         used = {self.home, *self.storage_homes}
@@ -589,43 +595,33 @@ class ShardedCapture:
             own[home] = state
         return own
 
-    def _unlisted(self, planned: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
-        """Name the directories of ``planned`` shards as this run lists them, where they are one.
+    def _still_there(self, unlisted: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
+        """The shards of ``unlisted`` that their directories still hold, on nodes that answer.
 
-        A plan names a directory as the run that wrote it was given it, so a link to it is the
-        same place. One inside a listed directory, or around one, is refused: deleting either
-        would delete the other.
+        Records in ``self.unseen`` the shards whose node did not answer, or could not read it.
         """
-        listed = list(dict.fromkeys([self.output_dir, *self.shard_dirs]))
-        nodes = {address: node for node, address in self.addresses.items()}
-        others: dict[str, list[str]] = {}
-        for address, directory in planned.values():
-            if directory not in listed and address in nodes:
-                others.setdefault(nodes[address], []).append(directory)
-        others = {node: list(dict.fromkeys(directories)) for node, directories in others.items()}
-        if not others:
-            return planned
-        # A node that does not answer has no shard this run can see, so nothing changes there.
-        renamed: dict[tuple[str, str], str] = {}
-        for node, directories in others.items():
-            answers, _errors = try_on_nodes(_resolved, [node], [*listed, *directories])
-            for resolved in answers.values():
-                places = [Path(path) for path in resolved[: len(listed)]]
-                for directory, path in zip(directories, resolved[len(listed) :], strict=True):
-                    for place, name in zip(places, listed, strict=True):
-                        if Path(path) == place:
-                            renamed[self.addresses[node], directory] = name
-                        elif Path(path).is_relative_to(place) or place.is_relative_to(path):
-                            raise ValueError(
-                                f"{directory} on node {self.addresses[node]} holds a shard of "
-                                f"this capture, and it is inside {name} or around it, which "
-                                "this run lists. Deleting either would delete the other: list "
-                                "the old directory too, or use another new one."
-                            )
-        return {
-            shard: (address, renamed.get((address, directory), directory))
-            for shard, (address, directory) in planned.items()
+        nodes = {self.addresses[node]: node for node in self.reachable}
+        wanted = {
+            shard: (nodes[address], directory)
+            for shard, (address, directory) in unlisted.items()
+            if address in nodes
         }
+        self.unseen = set(unlisted) - set(wanted)
+        if not wanted:
+            return {}
+        # One call for all of them; only nodes that answered before are asked.
+        found = self._inspect(
+            [directory for _node, directory in wanted.values()],
+            nodes=list(dict.fromkeys(node for node, _directory in wanted.values())),
+        )
+        kept = {}
+        for shard, home in wanted.items():
+            state = found.get(home)
+            if state is None:
+                self.unseen.add(shard)
+            elif state["holds_shard"] and state["is_ours"]:
+                kept[shard] = unlisted[shard]
+        return kept
 
     def _entry_home(self, entry: list[str]) -> tuple[str, str]:
         """The node address and the directory of a shard that a plan lists."""

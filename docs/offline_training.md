@@ -294,11 +294,10 @@ node gets a shard in each of them, with a saver of its own:
   files: `--overwrite` deletes everything in the capture's directories, so one must be empty the
   first time. A capture that was moved still trains from its new path, but resumes only at the
   one it was made at.
-- **A resume lists every directory that already holds a shard,** in any order, and may add new
-  ones. A link to a directory counts as that directory. It stops and names a directory that it
-  leaves out. `--overwrite` deletes only the shards in the directories that it lists, and names
-  the others with their nodes; delete those yourself once it is done. A new directory inside an
-  old one, or around it, is refused.
+- **Every run lists every directory that already holds a shard,** also with `--overwrite`, in
+  any order, and may add new ones. Directories and the output path are compared as written, with
+  `~` expanded, and links are not followed: name them as the first run did. A run stops and names
+  a directory that it leaves out. To stop using one, delete it on its nodes first.
 - A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
   none of this.
 
