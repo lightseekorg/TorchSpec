@@ -671,7 +671,9 @@ def test_a_directory_that_a_node_can_not_read_does_not_hide_its_other_shards(tmp
     assert "ip-x (/disk1) (" in message and "Permission denied" in message
 
     # If no node can read the shard's directory, the error says where it may be.
-    with pytest.raises(ValueError, match=r"No live node holds shard-01 .*ip-x \(/disk1\) \("):
+    with pytest.raises(
+        ValueError, match=r"No live node holds shard-01 at /disk1, .*ip-x \(/disk1\) \("
+    ):
         _locate(monkeypatch, index, {"x": {"/disk0": disk0, "/disk1": denied}})
 
 

@@ -60,8 +60,10 @@ Mooncake. Set `inference.offline.num_engines` to change the number.
   RDMA, the device in `mooncake.device_name`. If a CPU-only head node lacks these, start
   training from another node.
 - **A capture that is [split across nodes](#train-from-a-capture-split-across-nodes) has this
-  many workers on each node with data.** Each of these nodes then needs the memory and the
-  RDMA device, and the starting node does not unless it has data too.
+  many workers for each shard with samples,** on the node that holds it. A node with two
+  [shard directories](#use-several-disks-on-each-node) has twice as many. Each of these nodes
+  then needs the memory and the RDMA device, and the starting node does not unless it has data
+  too.
 - **They share `mooncake.global_segment_size`.** Each worker after the first adds
   `inference.inference_batch_size` × `training.max_concurrent_batches` × 2.25 times the
   largest saved sample to the total, for the samples it has in progress. With many workers or
@@ -154,8 +156,9 @@ also deletes nothing when the disk has no free space at all.
 
 ### Replace a capture
 
-`--overwrite` deletes everything in the output directory, but only once the first new sample is in
-the memory of the process that saves it. Until then the old capture stays complete and locked. The
+`--overwrite` deletes everything in the output directory, and in the listed
+[shard directories](#use-several-disks-on-each-node) of a sharded capture, but only once the first
+new sample is in the memory of the process that saves it. Until then the old capture stays complete and locked. The
 old and the new samples never need disk space at the same time.
 
 | The run stops | What is left | What to run next |
@@ -286,8 +289,13 @@ node gets a shard in each of them, with a saver of its own:
   workers.
 - **Setting `shard_dirs` alone makes the capture sharded.** Without `shard_across_nodes`, the node
   that runs the command stores all shards.
-- **A resume may list other directories.** Shards in directories that it no longer lists stay
-  part of the capture; new samples go only to the listed ones.
+- **A shard directory belongs to one capture,** whose output path its `shard_plan.json` names.
+  The capture stops if a directory it lists holds a shard of another capture, or holds other
+  files: `--overwrite` deletes everything in the capture's directories, so one must be empty the
+  first time.
+- **A resume lists every directory that already holds a shard,** in any order, and may add new
+  ones. It stops and names a directory that it leaves out. `--overwrite` deletes only the shards
+  in the directories that it lists, and warns about the others; delete those yourself.
 - A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
   none of this.
 
@@ -302,8 +310,9 @@ storage backend, and the checks described above cover the samples on all nodes.
   storage nodes get new samples. The capture still writes its plan and `shard.json` on every node
   with a shard. If one of those disks has no free space at all, which `pt` storage does not
   prevent, first free a few megabytes there outside the capture directory.
-- **The [disk limits](#disk-space) apply to each storage node on its own.** If a `segment` capture
-  has no room on one of them, it stops and names that node. Free space there, or continue with
+- **The [disk limits](#disk-space) apply to each shard directory on its own.** With two
+  directories on one disk or quota, `disk_limit_gb` allows twice as much there. If a `segment`
+  capture has no room in one of them, it stops and names it. Free space there, or continue with
   other storage nodes.
 - **`--overwrite` also deletes the shards on nodes that no longer store samples.** It gives a
   warning for a shard that it cannot reach. It [deletes nothing](#replace-a-capture) before every

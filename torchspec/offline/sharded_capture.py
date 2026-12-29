@@ -6,7 +6,13 @@ output path unless ``inference.offline.shard_dirs`` names others, such as one pe
 :mod:`torchspec.offline.shards` defines the files that a complete capture ends with. While a
 capture is running or stopped, ``shard_plan.json`` names all of its shards, so a resumed capture
 notices when one is gone. It is in every home and at the output path on the driver's node, which
-gets the index and may have no shard.
+gets the index and may have no shard. It stays after the capture is published.
+
+A shard directory belongs to one capture: its plan names the capture's output path. A capture
+only looks for its shards at the output path and in the shard directories it lists, so a resume
+lists every directory that already holds one of its shards, and may add others. A directory of
+another capture is refused, and so is one with other files: an overwrite deletes everything in
+the directories of the capture.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ from torchspec.offline.dataset import (
 from torchspec.offline.disk_budget import DiskFullError
 from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.offline.segment_store import (
+    JOURNAL_FILE,
     SEGMENTS_DIR,
     OldDataset,
     not_locked_by_others,
@@ -91,6 +98,9 @@ def _is_plan(value: Any) -> bool:
         and isinstance(value.get("capture_id"), str)
         and isinstance(value.get("revision"), str)
         and isinstance(value.get("shard_id", 0), str | None)  # A driver may have no shard.
+        # The output path of the capture. Plans from before shard directories have none: their
+        # shards were all at the output path, the directory of the plan.
+        and isinstance(value.get("output", ""), str)
         and isinstance(value.get("shards"), list)
         and all(_is_shard_entry(entry) for entry in value["shards"])
     )
@@ -127,8 +137,10 @@ def _read_shard_files(root: Path) -> dict[str, Any]:
     ids = [value["shard_id"] for value in intact or (plan, shard) if "shard_id" in value]
     ids = [shard_id for shard_id in ids if isinstance(shard_id, str | None)]
     listed = plan.get("shards")
+    owner = plan.get("output")
     return {
         "plan": plan if _is_plan(plan) else None,
+        "owner": owner if isinstance(owner, str) else None,
         "damage": "; ".join(damage),
         "holds_shard": bool(files),
         "identified": bool(ids),
@@ -138,20 +150,38 @@ def _read_shard_files(root: Path) -> dict[str, Any]:
 
 
 def _inspect_all(directories: list[str]) -> dict[str, dict[str, Any]]:
-    """What :func:`_inspect` finds in each of ``directories`` on this node."""
-    return {directory: _inspect(directory) for directory in directories}
+    """What :func:`_inspect` finds in each of ``directories`` on this node.
+
+    A directory that this node cannot read has only ``error``, so it does not hide the others.
+    """
+    found = {}
+    for directory in directories:
+        try:
+            found[directory] = _inspect(directory)
+        except OSError as exc:
+            found[directory] = {"error": str(exc), "address": get_current_node_ip()}
+    return found
+
+
+def _is_leftover(path: Path) -> bool:
+    """Whether ``path`` is all that a cleared dataset, or a stopped check, can leave behind."""
+    if path.name == JOURNAL_FILE:
+        return path.is_file() and path.stat().st_size == 0  # An overwrite keeps the journal.
+    return path.name.startswith(".probe-") or path.name == f"{SHARD_PLAN_FILE}.tmp"
 
 
 def _inspect(output_dir: str) -> dict[str, Any]:
     root = _root(output_dir)
-    journal = root / "journal.log"
+    journal = root / JOURNAL_FILE
     return {
         **_read_shard_files(root),
         "address": get_current_node_ip(),
         "has_dataset": (root / "dataset.json").exists(),
+        "has_index": (root / SHARD_INDEX_FILE).exists(),
         # An overwrite leaves an empty journal behind.
         "has_samples": (root / "manifest.jsonl").exists()
         or (journal.exists() and journal.stat().st_size > 0),
+        "is_empty": not root.is_dir() or all(_is_leftover(path) for path in root.iterdir()),
     }
 
 
@@ -288,7 +318,8 @@ class _ShardLock:
         return None
 
     def clear(self) -> None:
-        self.old.clear()
+        # The plan last: it says which capture the directory belongs to, also if this stops.
+        self.old.clear(last=(SHARD_PLAN_FILE,))
 
     def check_empty(self) -> str | None:
         """Say why the new shard must not be created, or return None."""
@@ -401,7 +432,7 @@ class ShardedCapture:
         # Tokens stand in for bytes: with one model and one set of layers they are proportional.
         self.tokens: Counter[Home] = Counter()
 
-        found = self._inspect([output_dir, *self.shard_dirs])
+        found = self._own(self._inspect([output_dir, *self.shard_dirs]))
         self.plans = {home: state["plan"] for home, state in found.items() if state["plan"]}
         # Also homes whose plan is damaged, or was already deleted by an interrupted overwrite.
         self.holders = [home for home, state in found.items() if state["holds_shard"]]
@@ -413,7 +444,17 @@ class ShardedCapture:
         }
         present = {state["shard_id"] for state in found.values()}
         gone = {shard: home for shard, home in sorted(planned.items()) if shard not in present}
+        # Directories of this capture that this run does not list, so it can not see them.
+        unlisted = sorted(
+            {directory for _address, directory in planned.values()} - {output_dir, *self.shard_dirs}
+        )
         if overwrite:
+            if unlisted:
+                logger.warning(
+                    "The old capture also has shards in %s, which this run does not list. They "
+                    "are not deleted: delete them on every node, or list them to replace them too.",
+                    ", ".join(unlisted),
+                )
             # If neither file of a home names its shard, only its place can tell which one it is.
             cleared = {
                 (self.addresses[node], directory)
@@ -428,45 +469,91 @@ class ShardedCapture:
                     ", ".join(sorted({directory for _address, directory in gone.values()})),
                 )
             return
+        if unlisted:
+            raise ValueError(
+                f"The capture at {output_dir} also has shards in {', '.join(unlisted)}. List "
+                "every directory that holds its shards in inference.offline.shard_dirs, and any "
+                "new ones, or replace the capture with --overwrite."
+            )
+        # Damaged files are named below. Without any, the index is all that is left.
+        for home in self._in_order(home for home, state in found.items() if state["has_index"]):
+            if not found[home]["holds_shard"]:
+                raise ValueError(
+                    f"{home[1]} on node {self.addresses[home[0]]} holds {SHARD_INDEX_FILE} but "
+                    f"no {SHARD_PLAN_FILE}, so nothing says where all shards of the capture are. "
+                    "Restore the file, capture to a new path, or start over with --overwrite."
+                )
         self._find_shards(found, len(planned), gone)
         self._open([home for home in self.shard_ids if found[home]["has_dataset"]])
 
     def _inspect(self, directories: list[str]) -> dict[Home, dict[str, Any]]:
-        """Look into ``directories`` and any other that a plan there names, on every node.
+        """Look into ``directories`` on every node.
 
         Any node can hold a shard of an earlier run. One that has nothing to do with this
-        capture may be unable to answer.
+        capture may be unable to answer, or to read one of them.
         """
         found: dict[Home, dict[str, Any]] = {}
-        self.reachable: list[str] = []
         directories = list(dict.fromkeys(directories))
-        asked: set[str] = set()
-        while directories:
-            asked.update(directories)
-            answers, errors = try_on_nodes(_inspect_all, self.addresses, directories)
-            for node, error in errors.items():
-                if node == self.driver or node in self.storage_nodes:
-                    raise RuntimeError(
-                        f"Node {self.addresses[node]} cannot take part in the capture: {error}"
-                    )
-                logger.warning(
-                    "Could not look for a shard of %s on node %s: %s",
-                    ", ".join(directories),
-                    self.addresses[node],
-                    error,
-                )
-            for node, states in answers.items():
-                if node not in self.reachable:
-                    self.reachable.append(node)
-                for directory, state in states.items():
-                    self.addresses[node] = state["address"]
+        answers, errors = try_on_nodes(_inspect_all, self.addresses, directories)
+        self.reachable: list[str] = list(answers)
+        problems = [(node, ", ".join(directories), error) for node, error in errors.items()]
+        for node, states in answers.items():
+            for directory, state in states.items():
+                self.addresses[node] = state["address"]
+                if "error" in state:
+                    problems.append((node, directory, state["error"]))
+                else:
                     found[node, directory] = state
-            # An earlier run may have had other shard directories.
-            listed = [
-                self._entry_home(entry)[1] for state in found.values() for entry in state["listed"]
-            ]
-            directories = [d for d in dict.fromkeys(listed) if d not in asked]
+        for node, where, error in problems:
+            if node == self.driver or node in self.storage_nodes:
+                raise RuntimeError(
+                    f"Node {self.addresses[node]} cannot take part in the capture: {error}"
+                )
+            logger.warning(
+                "Could not look for a shard in %s on node %s: %s",
+                where,
+                self.addresses[node],
+                error,
+            )
         return found
+
+    def _own(self, found: dict[Home, dict[str, Any]]) -> dict[Home, dict[str, Any]]:
+        """Keep the homes that belong to this capture; refuse one it needs that does not.
+
+        A home belongs to the capture whose output path its plan names. A storage home that
+        holds no capture must be empty, because an overwrite deletes everything in it.
+        """
+        used = {self.home, *self.storage_homes}
+        own = {}
+        for home in self._in_order(found):
+            state, (node, directory) = found[home], home
+            where = f"{directory} on node {self.addresses[node]}"
+            # Plans from before shard directories are at their capture's output path.
+            owner = state["owner"] or directory
+            if state["owner"] is None and directory != self.output_dir and state["damage"]:
+                if home in used:
+                    raise ValueError(
+                        f"{where} holds a shard that cannot be used: {state['damage']}. Delete "
+                        "it, or list another shard directory."
+                    )
+                continue
+            if state["holds_shard"] and str(Path(owner)) != self.output_dir:
+                if home in used:
+                    raise ValueError(
+                        f"{where} holds a shard of the capture at {owner}. A directory holds "
+                        "the shards of one capture only, also with --overwrite: list other "
+                        "shard directories, or capture to that path."
+                    )
+                continue  # A node that this capture does not use.
+            if home in used and directory != self.output_dir:
+                if not state["holds_shard"] and not state["is_empty"]:
+                    raise ValueError(
+                        f"{where} is not empty and holds no shard of this capture. A shard "
+                        "directory must be empty or hold this capture's shards, because "
+                        "--overwrite deletes everything in it."
+                    )
+            own[home] = state
+        return own
 
     def _entry_home(self, entry: list[str]) -> tuple[str, str]:
         """The node address and the directory of a shard that a plan lists."""
@@ -553,10 +640,17 @@ class ShardedCapture:
 
     def _shared_path_error(self) -> ValueError:
         paths = ", ".join(dict.fromkeys([self.output_dir, *self.shard_dirs]))
+        advice = (
+            # Only this node stores, with shard_dirs alone or one listed node.
+            "List directories on this node's own disks."
+            if self.storage_nodes == [self.driver]
+            else "For shared storage, unset inference.offline.shard_across_nodes and the storage "
+            "nodes."
+        )
         return ValueError(
             f"Several nodes see the same files at {paths}, or two shard directories are the "
             "same. A sharded capture needs a path on each node's own disk, and a directory of "
-            "its own for each shard. For shared storage, unset inference.offline.shard_across_nodes."
+            f"its own for each shard. {advice}"
         )
 
     def _open(self, homes: list[Home], *, is_new: bool = False) -> None:
@@ -734,8 +828,7 @@ class ShardedCapture:
 
     def _check_local_paths(self, homes: list[Home]) -> None:
         """Refuse homes that share their files: with another node, or with another home."""
-        # Links can put one directory inside another, and they can differ between nodes. A home
-        # of an earlier run may be in a directory that this one does not list.
+        # Links can put one directory inside another, and they can differ between nodes.
         listed = [self.output_dir, *self.shard_dirs]
         directories = {
             node: list(dict.fromkeys([*listed, *(d for n, d in homes if n == node)]))
@@ -772,6 +865,7 @@ class ShardedCapture:
             ]
             plan = {
                 "capture_id": self.capture_id,
+                "output": self.output_dir,
                 "revision": self.revision,
                 "shard_id": self.shard_ids.get(home),
                 "shards": shards,

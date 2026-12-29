@@ -48,7 +48,7 @@ from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 from torchspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
 from torchspec.models.dspark import DSparkModel
 from torchspec.offline.dataset import OfflineDataset
-from torchspec.offline.shards import ShardIndex
+from torchspec.offline.shards import ShardIndex, write_shard, write_shard_index
 from torchspec.train_entry import parse_config
 from torchspec.training import checkpoint
 
@@ -401,6 +401,48 @@ def test_training_needs_a_capture_with_the_last_hidden_states(
         with pytest.raises(ValueError, match="without the last hidden states") as error:
             _check_captured_last_hidden_states(dataset, args, draft)
         assert ("dflash_l1_loss_alpha=0.0" in str(error.value)) is (draft is DFLASH)
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_training_checks_a_sharded_capture_whose_shards_are_all_here(tmp_path, last):
+    """With inference.offline.shard_dirs alone, the shards are all on the node that trains."""
+    capture = {
+        "target_model_path": "t",
+        "aux_hidden_states_layers": [1],
+        "store_last_hidden_states": False,
+    }
+    shards = []
+    for number in range(2):
+        dataset = OfflineDataset(
+            tmp_path / f"disk{number}",
+            create=True,
+            last_hidden_states_prenorm=True,
+            capture=capture,
+        )
+        dataset.append(
+            "train",
+            data_id=f"train-{number}",
+            tensors={
+                "input_ids": torch.arange(4),
+                "hidden_states": torch.zeros(4, 2),
+                "last_hidden_states": torch.zeros(4, 2) if last else None,
+            },
+            packed_loss_mask="1,3",
+        )
+        dataset.close()
+        shards.append(
+            {
+                **write_shard(OfflineDataset(dataset.root), f"shard-0{number}"),
+                "path": str(dataset.root),
+            }
+        )
+    index = write_shard_index(tmp_path / "out", shards, ["train-0", "train-1"], revision="r")
+    args = SimpleNamespace(dflash_l1_loss_alpha=0.9)
+    if last:
+        assert _check_captured_last_hidden_states(index, args, DFLASH) == []
+    else:
+        with pytest.raises(ValueError, match="without the last hidden states"):
+            _check_captured_last_hidden_states(index, args, DFLASH)
 
 
 def test_training_warns_about_a_sharded_capture_it_cannot_read(tmp_path):

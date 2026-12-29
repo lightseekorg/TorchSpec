@@ -226,8 +226,8 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     if missing:
         lost = sum(row["shard_id"] in missing for row in index.entries)
         message = (
-            f"No live node holds {', '.join(missing)} at {data_path}, so {lost} of "
-            f"{len(index.entries)} samples are missing"
+            f"No live node holds {', '.join(f'{s} at {paths[s]}' for s in missing)}, so {lost} "
+            f"of {len(index.entries)} samples are missing"
         )
         if unknown:
             message += (
@@ -304,7 +304,7 @@ def _prepare_offline_replay_engines(
             engines.append(engine)
             init_refs.append(engine.init.remote(mooncake_config=mooncake_config, shard=shard))
     logger.info(
-        "Preparing %d CPU offline replay engine(s) on %d node(s)", len(engines), len(node_ids)
+        "Preparing %d CPU offline replay engine(s) on %d node(s)", len(engines), len(set(node_ids))
     )
     return engines, init_refs
 

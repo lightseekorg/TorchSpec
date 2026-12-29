@@ -631,6 +631,26 @@ def test_overwrite_keeps_the_journal_file_so_its_lock_stays_valid(tmp_path):
     assert (journal.stat().st_ino, journal.stat().st_size) == (inode, 0)
 
 
+def test_an_overwrite_deletes_the_files_named_last_after_all_others(tmp_path, monkeypatch):
+    for name in ("a", "shard_plan.json", "z"):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "part").mkdir()
+    old = segment_store.OldDataset(tmp_path)
+    deleted, unlink = [], Path.unlink
+
+    def unlink_(path, *args, **kwargs):
+        deleted.append(path.name)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink_)
+    old.check()
+    old.clear(last=("shard_plan.json",))
+    old.close()
+    assert {"a", "z"} <= set(deleted) and deleted[-1] == "shard_plan.json"
+    assert deleted.count("shard_plan.json") == 1
+    assert [path.name for path in tmp_path.iterdir()] in ([], ["journal.log"])
+
+
 @pytest.mark.parametrize("link", [os.symlink, os.link])
 def test_overwrite_never_empties_a_linked_journal(tmp_path, link):
     """A hard-linked copy of a dataset shares its journal."""
