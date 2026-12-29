@@ -648,6 +648,33 @@ def test_a_shard_path_that_this_user_cannot_open_only_gives_a_warning(tmp_path, 
     assert "ip-x" in message and "Permission denied" in message
 
 
+def test_a_directory_that_a_node_can_not_read_does_not_hide_its_other_shards(tmp_path, monkeypatch):
+    """After the directories change, a node may hold a shard and be kept out of another path."""
+    disk0, disk1, denied = tmp_path / "disk0", tmp_path / "disk1", tmp_path / "denied"
+    shards = [
+        {**write_shard(_dataset(disk0, ["a"]), "shard-00"), "path": "/disk0"},
+        {**write_shard(_dataset(disk1, ["b"]), "shard-01"), "path": "/disk1"},
+    ]
+    index = write_shard_index(tmp_path / "driver", shards, ["a", "b"], revision="1")
+    read_text = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if denied in path.parents:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    directories = {"x": {"/disk0": disk0, "/disk1": denied}, "y": {"/disk1": disk1}}
+    with patch.object(factory.logger, "warning") as warning:
+        assert _locate(monkeypatch, index, directories) == ["x", "y"]
+    (message,) = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert "ip-x (/disk1) (" in message and "Permission denied" in message
+
+    # If no node can read the shard's directory, the error says where it may be.
+    with pytest.raises(ValueError, match=r"No live node holds shard-01 .*ip-x \(/disk1\) \("):
+        _locate(monkeypatch, index, {"x": {"/disk0": disk0, "/disk1": denied}})
+
+
 def test_a_shard_of_another_capture_is_refused_without_reading_its_samples(tmp_path, monkeypatch):
     """Shard ids repeat between captures, and the other capture can be large or damaged."""
     other, full = tmp_path / "other", tmp_path / "full"

@@ -8,6 +8,7 @@ import shutil
 from argparse import Namespace
 from collections import Counter
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -2293,6 +2294,27 @@ def test_a_shard_directory_around_one_of_an_earlier_run_is_refused(cluster, over
     assert cluster.files() == before
 
 
+def test_a_trailing_slash_names_the_same_directory(cluster):
+    args = {"offline_shard_dirs": [OUTPUT + "/", SHARD_DIRS[1]]}
+    assert cluster.capture(args=args, output=OUTPUT + "/") == {"train": 6, "eval": 2}
+    cluster.train.append(_sample("t6"))
+    args = {"offline_shard_dirs": [OUTPUT, SHARD_DIRS[1] + "/"]}
+    assert cluster.capture(args=args) == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["t6"]  # It found every shard of the first run.
+
+
+def test_the_shard_directories_expand_a_tilde_like_the_output_path(monkeypatch):
+    cli = Namespace(output="~/capture", overwrite=False, allow_changed_input=False)
+    args = Namespace(offline_shard_dirs=["~/capture/", "/mnt/disk1/capture"])
+    monkeypatch.setattr(generate, "_parse_args", lambda: (cli, args))
+    monkeypatch.setattr(generate, "materialize", MagicMock())
+    generate.main()
+    (call,) = generate.materialize.call_args_list
+    home = str(Path("~").expanduser())
+    assert call.args[1] == f"{home}/capture"
+    assert args.offline_shard_dirs == [f"{home}/capture", "/mnt/disk1/capture"]
+
+
 def test_the_output_path_can_also_hold_a_shard(cluster):
     args = {"offline_shard_dirs": [OUTPUT, SHARD_DIRS[1]]}
     assert cluster.capture(args=args) == {"train": 6, "eval": 2}
@@ -2323,6 +2345,7 @@ def test_an_overwrite_replaces_the_shards_in_every_directory(cluster):
         ([], "at least one directory"),
         (["/disk0/capture", "capture"], "absolute paths"),
         (["/disk0/capture", "/disk0/capture"], "more than once"),
+        (["/disk0/capture", "/disk0/capture/"], "more than once"),
     ],
 )
 def test_shard_directories_are_checked_with_the_config(directories, message):

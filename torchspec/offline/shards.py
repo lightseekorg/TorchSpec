@@ -242,9 +242,19 @@ def inspect_shard(
 
 def inspect_shards(
     roots: list[str], empty_shards: dict[str, str] | None = None
-) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]]:
-    """What :func:`inspect_shard` finds in each of ``roots`` on this node."""
-    return {root: inspect_shard(root, empty_shards) for root in roots}
+) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str | None]]:
+    """What :func:`inspect_shard` finds in each of ``roots`` on this node.
+
+    The last value says why this node cannot read a root, or is None. One root that it cannot
+    read, such as a directory of another node, does not hide the shards in the others.
+    """
+    found = {}
+    for root in roots:
+        try:
+            found[root] = (*inspect_shard(root, empty_shards), None)
+        except OSError as exc:
+            found[root] = (None, None, None, str(exc))
+    return found
 
 
 def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None:

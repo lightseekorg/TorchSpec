@@ -190,7 +190,7 @@ def _give_up_overwrite(old: OldDataset | ShardedCapture | None, output_dir: str)
 def _shard_dirs(args) -> list[str] | None:
     """The directories of ``inference.offline.shard_dirs``, or None if it is not set."""
     directories = getattr(args, "offline_shard_dirs", None)
-    return None if directories is None else [str(directory) for directory in directories]
+    return None if directories is None else [str(Path(str(d))) for d in directories]
 
 
 def _is_sharded(args) -> bool:
@@ -553,6 +553,9 @@ def materialize(
 
 def main() -> None:
     cli, args = _parse_args()
+    if getattr(args, "offline_shard_dirs", None) is not None:
+        # Like the output path, so that "~" there and in the shard directories is the same place.
+        args.offline_shard_dirs = [str(Path(str(d)).expanduser()) for d in args.offline_shard_dirs]
     try:
         materialize(
             args,

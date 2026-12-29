@@ -322,7 +322,7 @@ def _validate_offline_config(config: DictConfig) -> None:
                 raise ValueError(
                     f"inference.offline.shard_dirs must hold absolute paths, got {directory!r}"
                 )
-        if len({str(directory) for directory in shard_dirs}) != len(shard_dirs):
+        if len({str(Path(str(directory))) for directory in shard_dirs}) != len(shard_dirs):
             raise ValueError("inference.offline.shard_dirs lists a directory more than once")
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:

@@ -322,10 +322,10 @@ on the local disk of one node, at the same path on every node:
 | `shard.json` | Every node with a shard | The shard's name and digest |
 | `shard_plan.json` | Every node with a shard, and the node that ran the capture | The names, nodes and directories of all shards, and the revision of the capture |
 | `shards.json` | The node that starts training | All shards, and all samples in dataset order |
+| `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
 
 With [several disks per node](#use-several-disks-on-each-node), the first three files are in
 each shard directory instead, and `shards.json` gives every shard's directory.
-| `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
 
 Start training on the node that has `shards.json`, and set `inference.offline.data_path` to
 the shared path, as for any other capture. That node does not need a shard of its own. Every

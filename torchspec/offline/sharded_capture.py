@@ -362,7 +362,9 @@ class ShardedCapture:
         overwrite: bool = False,
         **options: Any,
     ) -> None:
-        self.shard_dirs = list(dict.fromkeys(shard_dirs or [output_dir]))
+        # As written, but without a trailing "/": homes and plans compare directories as strings.
+        output_dir = str(Path(output_dir))
+        self.shard_dirs = list(dict.fromkeys(str(Path(d)) for d in shard_dirs or [output_dir]))
         for kind, directory in [("output path", output_dir)] + [
             ("shard directory", directory) for directory in self.shard_dirs
         ]:
@@ -468,7 +470,7 @@ class ShardedCapture:
 
     def _entry_home(self, entry: list[str]) -> tuple[str, str]:
         """The node address and the directory of a shard that a plan lists."""
-        return entry[1], entry[2] if len(entry) == 3 else self.output_dir
+        return entry[1], str(Path(entry[2])) if len(entry) == 3 else self.output_dir
 
     def _where(self, home: Home) -> str:
         """``home`` as messages name it: the node, and the directory unless it is the output path."""

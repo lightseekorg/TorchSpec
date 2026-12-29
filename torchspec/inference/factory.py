@@ -165,16 +165,15 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
     found, errors = try_on_nodes(inspect_shards, addresses, roots, empty)
     # A node that has nothing to do with training may be unable to answer.
     unknown = [f"{addresses[node]} ({error})" for node, error in errors.items()]
-    if unknown:
-        logger.warning(
-            "Could not look for a shard of %s on: %s", ", ".join(roots), "; ".join(unknown)
-        )
     unlisted, changed, other_capture, unusable = {}, [], [], []
     for node, states in found.items():
         address = addresses[node]
-        for root, (shard, plan, problem) in states.items():
+        for root, (shard, plan, problem, unreadable) in states.items():
             # The capture's path is named only if it is not the one of every shard.
             place = address if root == data_path else f"{address} ({root})"
+            if unreadable is not None:
+                unknown.append(f"{place} ({unreadable})")
+                continue
             if problem is not None:
                 unusable.append(f"On node {place}, {problem}")
             if shard is None:
@@ -198,6 +197,10 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
                 )
                 if plan.get("revision") != index.revision:
                     changed.append(place)
+    if unknown:
+        logger.warning(
+            "Could not look for a shard of %s on: %s", ", ".join(roots), "; ".join(unknown)
+        )
     if unlisted or changed:
         change = (
             "also has " + ", ".join(f"{other} on node {home}" for other, home in unlisted.items())
@@ -227,7 +230,10 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             f"{len(index.entries)} samples are missing"
         )
         if unknown:
-            message += f". These nodes did not answer and may hold them: {'; '.join(unknown)}"
+            message += (
+                f". These nodes did not answer, or could not read a directory, and may hold "
+                f"them: {'; '.join(unknown)}"
+            )
         raise ValueError(message)
     repeated = {
         shard_id: [addresses[node] for node in held_by]
