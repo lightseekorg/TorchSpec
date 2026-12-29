@@ -2408,9 +2408,10 @@ def test_an_output_path_named_through_a_link_is_refused(cluster):
     _link_on_every_node(cluster, "alias", cluster.capture_dir)
     cluster.train.append(_sample("t6"))
     before = cluster.files()
-    with pytest.raises(ValueError, match=r"holds a shard of the capture at ~/capture"):
+    with pytest.raises(ValueError, match=r"holds a shard of the capture at ~/capture") as error:
         cluster.capture(output="~/alias")
     assert cluster.files() == before
+    assert "link" in str(error.value) and "delete" not in str(error.value)  # The only copy.
 
 
 def test_an_unknown_home_in_a_plan_does_not_hide_the_other_directories(tmp_path, monkeypatch):

@@ -578,8 +578,9 @@ class ShardedCapture:
             if state["holds_shard"] and not state["is_ours"]:
                 if home in used:
                     moved = (
-                        " If that capture was moved here, move it back to resume it, or delete "
-                        "it here to start over."
+                        # Through a link, both paths may be one directory: deleting loses it.
+                        " This path may be a link to that one: give the path that its plans "
+                        "name. If that capture was moved here, move it back to resume it."
                         if directory == self.output_dir
                         else ""
                     )
