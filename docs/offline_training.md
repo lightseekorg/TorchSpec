@@ -267,6 +267,30 @@ listed nodes must be in the Ray cluster when the inference GPUs are ready, and o
 needs a Mooncake build that loads without CUDA, such as `mooncake-transfer-engine-non-cuda`. The capture stops before
 it writes or deletes anything if an entry matches no node, or if two entries match the same one.
 
+### Use several disks on each node
+
+A node often has several local disks or volumes, for example one per NUMA node. One shard per
+node writes only to the disk under the output path, so it reads and writes at the speed of that
+disk alone. List one directory on each disk in `inference.offline.shard_dirs`, and every storage
+node gets a shard in each of them, with a saver of its own:
+
+```bash
+  'inference.offline.shard_dirs=[/mnt/disk0/qwen3-8b-offline,/mnt/disk1/qwen3-8b-offline]'
+```
+
+- **The directories are the same on every storage node**, absolute, and each on its own disk.
+  The capture stops if two of them are the same place, or if two nodes see the same files.
+- **The output path holds only `shards.json`**, unless it is also one of the directories. Train
+  from the output path as usual. Every shard is read where it is, with
+  `inference.offline.num_engines` workers each, so a node with two directories gets twice the
+  workers.
+- **Setting `shard_dirs` alone makes the capture sharded.** Without `shard_across_nodes`, the node
+  that runs the command stores all shards.
+- **A resume may list other directories.** Shards in directories that it no longer lists stay
+  part of the capture; new samples go only to the listed ones.
+- A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
+  none of this.
+
 ### Resume a sharded capture
 
 Run the same command again. Only the missing samples go through the target model, with either
@@ -296,8 +320,11 @@ on the local disk of one node, at the same path on every node:
 |---|---|---|
 | `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
 | `shard.json` | Every node with a shard | The shard's name and digest |
-| `shard_plan.json` | Every node with a shard, and the node that ran the capture | The names and nodes of all shards, and the revision of the capture |
+| `shard_plan.json` | Every node with a shard, and the node that ran the capture | The names, nodes and directories of all shards, and the revision of the capture |
 | `shards.json` | The node that starts training | All shards, and all samples in dataset order |
+
+With [several disks per node](#use-several-disks-on-each-node), the first three files are in
+each shard directory instead, and `shards.json` gives every shard's directory.
 | `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
 
 Start training on the node that has `shards.json`, and set `inference.offline.data_path` to

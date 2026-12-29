@@ -202,7 +202,13 @@ def test_index_is_not_written_for_shards_that_do_not_fit(tmp_path):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda index: index.update(version=2), "Unsupported shard index version"),
+        (lambda index: index.update(version=3), "Unsupported shard index version"),
+        # Older code would look for this shard at the capture's path.
+        (lambda index: index["shards"][0].update(path="/disk1/capture"), "Invalid path"),
+        (
+            lambda index: index.update(version=2) or index["shards"][0].update(path="disk1"),
+            "relative path",
+        ),
         (lambda index: index["rows"].pop(), "counts"),
         (lambda index: index["rows"][0].update(shard_id="shard-09"), "unknown shard"),
         (lambda index: index["rows"][0].update(seq_len=9), "Digest"),
@@ -413,9 +419,10 @@ def test_a_damaged_sample_in_any_shard_stops_training(tmp_path, monkeypatch):
 
 
 def _locate(monkeypatch, index, directories):
-    """Find the shards on fake Ray nodes that each see their own directory.
+    """Find the shards on fake Ray nodes that each see their own directory at the data path.
 
-    An exception in place of a directory is what that node raises.
+    An exception in place of a directory is what that node raises. ``directories`` may also map
+    a node to a dict from the paths it is asked about to its directories.
     """
 
     class Probe:
@@ -426,15 +433,22 @@ def _locate(monkeypatch, index, directories):
             assert "runtime_env" not in kwargs  # it has HF_TOKEN, and this runs on every node
             assert kwargs["num_cpus"] == 0  # the trainers may have reserved every CPU
             directory = directories[scheduling_strategy.node_id]
-            return SimpleNamespace(remote=lambda _path, *args: (self.function, directory, args))
+            return SimpleNamespace(
+                remote=lambda paths, *args: (self.function, directory, paths, args)
+            )
 
     def get(refs, timeout):
         if isinstance(refs, list):
             return [get(ref, timeout) for ref in refs]
-        function, directory, args = refs
+        function, directory, paths, args = refs
         if isinstance(directory, Exception):
             raise directory
-        return function(directory, *args)
+        if not isinstance(directory, dict):
+            directory = {"/data/capture": directory}
+        # Each path the node is asked about, as it sees it; a path it lacks is an empty directory.
+        local = {path: directory.get(path, Path("/nonexistent/torchspec")) for path in paths}
+        found = function(list(local.values()), *args)
+        return {path: found[local[path]] for path in paths}
 
     nodes = [
         {"NodeID": name, "NodeManagerAddress": f"ip-{name}", "Alive": True} for name in directories

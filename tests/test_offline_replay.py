@@ -982,6 +982,26 @@ def test_replay_engine_refuses_a_shard_of_another_capture(tmp_path):
     assert engine.health_check()
 
 
+def test_replay_engine_opens_a_shard_in_its_own_directory(tmp_path):
+    # Imported here like the tests above: the engine needs Mooncake, which may be stubbed.
+    from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
+
+    args, writer = _write_dataset(tmp_path / "disk1")
+    shard = {**write_shard(writer, "shard-00"), "path": str(tmp_path / "disk1")}
+    args.offline_data_path = str(tmp_path / "capture")  # Holds only the index.
+    module = "torchspec.inference.engine.offline_replay_engine"
+    with (
+        patch(f"{module}.setup_file_logging"),
+        patch(f"{module}.EagleMooncakeStore"),
+        patch(f"{module}.check_mooncake_master_available"),
+        patch.object(OfflineReplayEngine, "get_node_ip", return_value="127.0.0.1"),
+    ):
+        engine = OfflineReplayEngine(args, rank=0)
+        engine.init(MooncakeConfig(), shard=shard)
+    assert engine.get_status()["data_path"] == str(tmp_path / "disk1")
+    assert engine.get_status()["records"] == 2
+
+
 @pytest.mark.parametrize("engines", [1, 2, 3, 8])
 @pytest.mark.parametrize("samples_per_engine", [1, 4])
 @pytest.mark.parametrize("total", [3000, 3400, 3900, 4125, 4500])

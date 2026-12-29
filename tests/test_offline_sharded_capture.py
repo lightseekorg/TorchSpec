@@ -14,10 +14,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 # Skips where Mooncake cannot be imported. CI runs this file with -p tests.mooncake_cpu_stubs.
 pytest.importorskip("mooncake.store", exc_type=ImportError)
 
+from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.controller import inference_manager, training_controller
 from torchspec.inference import factory
 from torchspec.offline import dataset as offline_dataset
@@ -133,6 +135,14 @@ class _Cluster:
         for node, args in calls.items():
             with self.on(node):
                 results[node] = function(*args)
+        return results
+
+    def _run_on_homes(self, function, calls):
+        assert not self.unusable & {node for node, _directory in calls}
+        results = {}
+        for home, args in calls.items():
+            with self.on(home[0]):
+                results[home] = function(*args)
         return results
 
     def _try_on_nodes(self, function, nodes, *args):
@@ -298,7 +308,7 @@ class _Cluster:
                 OfflineSavingActor=saver_class,
                 _ShardLock=lock_class,
                 _on_node=lambda node: {"node": node},
-                _run_on_nodes=self._run_on_nodes,
+                _run_on_homes=self._run_on_homes,
                 try_on_nodes=self._try_on_nodes,
             ),
             patch.object(_local_class(saving_actor.OfflineSavingActor), "_connect") as connect,
@@ -651,16 +661,18 @@ def test_a_busy_saver_does_not_hold_up_the_others():
     actor.options.side_effect = lambda node, runtime_env: SimpleNamespace(
         remote=lambda *_, **_options: start_saver(node)
     )
+    homes = [("a", "/data"), ("b", "/data")]
     capture = SimpleNamespace(
-        storage_nodes=["a", "b"],
+        storage_homes=homes,
         addresses={"a": "a", "b": "b"},
         owners={},
-        metadata={"a": {}, "b": {}},
+        metadata=dict.fromkeys(homes, {}),
         options={"disk": None, "storage": "pt"},
-        tokens={"a": 0, "b": 0},
+        tokens=dict.fromkeys(homes, 0),
         output_dir="/data",
         overwrite=False,
         check_unchanged=lambda: None,
+        _where=lambda home: home[0],
     )
     queue = Queue()
     for index, node in enumerate("aaabbb"):
@@ -2143,3 +2155,151 @@ def test_training_only_accepts_the_vocab_mapping_of_the_capture(cluster, storage
             load_vocab_mapping(open_training_dataset(path.parent))
         cluster.capture(**options)
         load_vocab_mapping(open_training_dataset(path.parent))
+
+
+SHARD_DIRS = ["~/disk0/capture", "~/disk1/capture"]  # One per local disk of every node.
+
+
+def _shard_dir(cluster, node, number):
+    return cluster.disk(node) / f"disk{number}" / "capture"
+
+
+def _homes_with_shards(cluster):
+    return {
+        (node, number)
+        for node in cluster.nodes
+        for number in range(len(SHARD_DIRS))
+        if (_shard_dir(cluster, node, number) / "shard.json").exists()
+    }
+
+
+def _ids_in(directory):
+    dataset = OfflineDataset(directory)
+    return dataset.ids("train") | dataset.ids("eval")
+
+
+@STORAGES
+def test_every_node_gets_a_shard_in_each_shard_directory(cluster, storage):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    assert cluster.capture(storage=storage, args=args) == {"train": 6, "eval": 2}
+    homes = {(node, number) for node in cluster.nodes for number in range(2)}
+    assert _homes_with_shards(cluster) == homes
+    saved = Counter(
+        data_id for node, number in homes for data_id in _ids_in(_shard_dir(cluster, node, number))
+    )
+    assert saved == Counter(ALL_IDS)
+    # Each node's samples go to both of its disks.
+    assert all(_ids_in(_shard_dir(cluster, node, number)) for node, number in homes)
+    # The output path on the driver holds only the index.
+    output = cluster.capture_dir(cluster.driver)
+    assert not (output / "dataset.json").exists()
+    assert json.loads((output / "shards.json").read_text())["version"] == 2
+    index = load_shard_index(output)
+    assert sorted(shard["path"] for shard in index.shards) == sorted(SHARD_DIRS * 3)
+    plan = json.loads((_shard_dir(cluster, "n1", 1) / "shard_plan.json").read_text())
+    assert sorted(entry[2] for entry in plan["shards"]) == sorted(SHARD_DIRS * 3)
+    # Training finds every shard in its own directory.
+    located = _locate(cluster, cluster.driver)
+    by_shard = {shard["shard_id"]: shard for shard in index.shards_with_samples()}
+    for node, shard in zip(located, by_shard.values(), strict=True):
+        number = SHARD_DIRS.index(shard["path"])
+        assert read_shard(_shard_dir(cluster, node, number))["shard_id"] == shard["shard_id"]
+
+
+def test_without_shard_directories_the_files_are_as_before(cluster):
+    cluster.capture()
+    output = cluster.capture_dir(cluster.driver)
+    index = json.loads((output / "shards.json").read_text())
+    assert index["version"] == 1
+    assert all("path" not in shard for shard in index["shards"])
+    plan = json.loads((output / "shard_plan.json").read_text())
+    assert all(len(entry) == 2 for entry in plan["shards"])
+
+
+def test_shard_directories_alone_put_every_shard_on_the_driver_node(cluster):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    assert cluster.capture(sharded=False, args=args) == {"train": 6, "eval": 2}
+    assert _homes_with_shards(cluster) == {(cluster.driver, 0), (cluster.driver, 1)}
+    first, second = (_ids_in(_shard_dir(cluster, cluster.driver, n)) for n in range(2))
+    assert first and second and not first & second
+    assert first | second == ALL_IDS
+
+
+def test_a_capture_in_shard_directories_resumes(cluster):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    cluster.stop_after = 3
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture(args=args)
+    assert not list(cluster.root.rglob("shards.json"))
+    cluster.stop_after = None
+    assert cluster.capture(args=args) == {"train": 6, "eval": 2}
+    assert len(cluster.inferred) == 5
+
+
+def test_a_resume_finds_the_shards_in_directories_it_no_longer_lists(cluster):
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[:1]})
+    cluster.train.append(_sample("t6"))
+    assert cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[1:]}) == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["t6"]
+    assert len(load_shard_index(cluster.capture_dir(cluster.driver)).shards) == 6
+    new = set().union(*(_ids_in(_shard_dir(cluster, node, 1)) for node in cluster.nodes))
+    assert new == {"t6"}
+
+
+def test_two_shard_directories_that_are_the_same_place_are_refused(cluster):
+    for node in cluster.nodes:
+        (cluster.disk(node) / "disk0").mkdir(parents=True)
+        (cluster.disk(node) / "disk1").symlink_to(cluster.disk(node) / "disk0")
+    with pytest.raises(ValueError, match="two shard directories are the same"):
+        cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
+    assert cluster.files() == {}
+
+
+@pytest.mark.parametrize(
+    "directories", [["~/capture/disk0", "~/disk1/capture"], ["~/disk0", "~/disk0/capture"]]
+)
+def test_a_shard_directory_inside_another_is_refused(cluster, directories):
+    with pytest.raises(ValueError, match="is inside"):
+        cluster.capture(args={"offline_shard_dirs": directories})
+    assert cluster.files() == {}
+
+
+def test_the_output_path_can_also_hold_a_shard(cluster):
+    args = {"offline_shard_dirs": [OUTPUT, SHARD_DIRS[1]]}
+    assert cluster.capture(args=args) == {"train": 6, "eval": 2}
+    index = load_shard_index(cluster.capture_dir(cluster.driver))
+    assert sorted(shard.get("path", "") for shard in index.shards) == sorted(
+        ["", SHARD_DIRS[1]] * 3
+    )
+    assert len(_locate(cluster, cluster.driver)) == len(index.shards_with_samples())
+
+
+def test_an_overwrite_replaces_the_shards_in_every_directory(cluster):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    cluster.capture(storage="segment", args=args)
+    old = {
+        read_shard(_shard_dir(cluster, *home))["shard_id"] for home in _homes_with_shards(cluster)
+    }
+    cluster.train, cluster.eval = [_sample("new")], []
+    assert cluster.capture(storage="segment", args=args, overwrite=True) == {"train": 1, "eval": 0}
+    homes = _homes_with_shards(cluster)
+    assert len(homes) == 6
+    assert set().union(*(_ids_in(_shard_dir(cluster, *home)) for home in homes)) == {"new"}
+    assert not old & {read_shard(_shard_dir(cluster, *home))["shard_id"] for home in homes}
+
+
+@pytest.mark.parametrize(
+    ("directories", "message"),
+    [
+        ([], "at least one directory"),
+        (["/disk0/capture", "capture"], "absolute paths"),
+        (["/disk0/capture", "/disk0/capture"], "more than once"),
+    ],
+)
+def test_shard_directories_are_checked_with_the_config(directories, message):
+    config = OmegaConf.structured(Config)
+    config.inference.offline.shard_dirs = directories
+    with pytest.raises(ValueError, match=message):
+        _validate_offline_config(config)
+    config.inference.offline.shard_dirs = ["/disk0/capture", "~/disk1/capture"]
+    _validate_offline_config(config)

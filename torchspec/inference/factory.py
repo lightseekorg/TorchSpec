@@ -33,7 +33,7 @@ from ray.util.scheduling_strategies import (
 from torchspec.offline.shards import (
     SHARD_INDEX_FILE,
     ShardIndex,
-    inspect_shard,
+    inspect_shards,
     load_shard_index,
 )
 from torchspec.ray.ray_actor import try_on_nodes
@@ -150,36 +150,54 @@ def _warn_if_step_may_not_fit(args, mooncake_config) -> None:
 
 
 def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
-    """Return the id of the one live node that holds each shard with samples, in index order."""
+    """Return the id of the one live node that holds each shard with samples, in index order.
+
+    A shard is looked for in its own directory if it has one, else at ``data_path``.
+    """
     addresses = {
         node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes() if node["Alive"]
     }
+    paths = {shard["shard_id"]: shard.get("path", data_path) for shard in index.shards}
     holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
     digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
     empty = {shard_id: digest for shard_id, digest in digests.items() if shard_id not in holders}
-    found, errors = try_on_nodes(inspect_shard, addresses, data_path, empty)
+    roots = list(dict.fromkeys([data_path, *paths.values()]))
+    found, errors = try_on_nodes(inspect_shards, addresses, roots, empty)
     # A node that has nothing to do with training may be unable to answer.
     unknown = [f"{addresses[node]} ({error})" for node, error in errors.items()]
     if unknown:
-        logger.warning("Could not look for a shard of %s on: %s", data_path, "; ".join(unknown))
+        logger.warning(
+            "Could not look for a shard of %s on: %s", ", ".join(roots), "; ".join(unknown)
+        )
     unlisted, changed, other_capture, unusable = {}, [], [], []
-    for node, (shard, plan, problem) in found.items():
+    for node, states in found.items():
         address = addresses[node]
-        if problem is not None:
-            unusable.append(f"On node {address}, {problem}")
-        if shard is None:
-            continue
-        shard_id = shard["shard_id"]
-        if digests.get(shard_id) != shard["digest"]:
-            other_capture.append(f"Node {address} holds {shard_id}")
-            continue
-        if shard_id in holders:
-            holders[shard_id].append(node)
-        # Shards that got no new samples still match an old index, so only the plan shows it.
-        if plan is not None:
-            unlisted.update({other: home for other, home in plan["shards"] if other not in digests})
-            if plan.get("revision") != index.revision:
-                changed.append(address)
+        for root, (shard, plan, problem) in states.items():
+            # The capture's path is named only if it is not the one of every shard.
+            place = address if root == data_path else f"{address} ({root})"
+            if problem is not None:
+                unusable.append(f"On node {place}, {problem}")
+            if shard is None:
+                continue
+            shard_id = shard["shard_id"]
+            if digests.get(shard_id) != shard["digest"]:
+                other_capture.append(f"Node {place} holds {shard_id}")
+                continue
+            if paths[shard_id] != root:
+                other_capture.append(
+                    f"Node {place} holds {shard_id}, which {SHARD_INDEX_FILE} puts in "
+                    f"{paths[shard_id]}"
+                )
+                continue
+            if shard_id in holders:
+                holders[shard_id].append(node)
+            # Shards that got no new samples still match an old index, so only the plan shows it.
+            if plan is not None:
+                unlisted.update(
+                    {entry[0]: entry[1] for entry in plan["shards"] if entry[0] not in digests}
+                )
+                if plan.get("revision") != index.revision:
+                    changed.append(place)
     if unlisted or changed:
         change = (
             "also has " + ", ".join(f"{other} on node {home}" for other, home in unlisted.items())
@@ -229,8 +247,8 @@ def _prepare_offline_replay_engines(
 ) -> tuple[list, list]:
     """Create CPU replay actors; they do not consume inference placement GPUs.
 
-    Every node that holds a shard gets ``num_engines`` of them. A capture that is not sharded
-    is replayed on this node.
+    Every shard gets ``num_engines`` of them on the node that holds it. A capture that is not
+    sharded is replayed on this node.
     """
     # Loads that engine's packages.
     from torchspec.inference.engine.offline_replay_engine import (  # noqa: PLC0415
