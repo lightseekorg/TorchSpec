@@ -100,7 +100,8 @@ With `segment`:
   Mooncake sends from. With `pt`, it is mapped into memory and then copied there.
 - **An interrupted capture stays usable.** Samples are committed in batches of up
   to 16 samples or about 1 GiB. After a crash, the dataset holds every batch
-  committed before it.
+  committed before it. One batch is synced to disk while the next one is written, so a crash can
+  lose up to two.
 - **Resuming skips saved samples.** Run the same command again and only the missing
   samples go through the target model. With `pt`, a resumed capture runs inference
   for every sample and skips only the write.
