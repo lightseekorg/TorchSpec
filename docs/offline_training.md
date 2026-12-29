@@ -28,11 +28,15 @@ python -m torchspec.offline.generate \
 ```
 
 This runs Qwen3-8B with SGLang on one GPU. The config uses the bundled sample
-dataset and produces 1,000 replay samples. Expect the output to use about 6 GB. The capture also
+dataset and produces 1,000 replay samples. Expect the output to use about 7 GB. The capture also
 leaves 10 GiB of the disk [free](#disk-space).
 
 Materialization resumes by default. Add `--overwrite` to
 [replace an existing output directory](#replace-a-capture).
+
+Keep `inference.store_last_hidden_states=true`, the default, when you capture. DFlash needs the
+last hidden states only for distillation, but without them you would have to capture again to
+switch to it.
 
 ### 2. Train from the saved data
 

@@ -3,7 +3,7 @@
 # DSpark = DFlash block-diffusion drafter + EAGLE-style Markov & confidence
 # heads, trained with cross-entropy + L1 distribution distillation + confidence
 # BCE. The L1 / confidence terms need the target's final hidden state, so
-# inference.store_last_hidden_states MUST be true (DFlash leaves it false).
+# inference.store_last_hidden_states MUST be true.
 #
 # GPU allocation (8x GPU):
 #   - 4 GPUs for inference (SGLang engine, tp_size=1, duplicate mode)

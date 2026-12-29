@@ -53,7 +53,7 @@ training:
 
 inference:
   inference_engine_type: vllm
-  store_last_hidden_states: false  # DFlash projects from the 5 aux layers, not the last hidden state
+  store_last_hidden_states: true  # Only distillation reads it, but a capture can then switch to it.
   inference_num_gpus: 2
   inference_num_gpus_per_engine: 2
   inference_num_gpus_per_node: 4

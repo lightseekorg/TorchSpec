@@ -235,7 +235,12 @@ class VllmEngine(InferenceEngine, RayActor):
         # is vllm's reserved post-last-layer / pre-`norm` slot, so training
         # can apply the model's final norm itself on top of this.
         final_layer_id = num_layers
-        if final_layer_id not in self.aux_hidden_state_layer_ids:
+        if not getattr(self.args, "store_last_hidden_states", True):
+            # Never a training layer: the slot is reserved for last_hidden_states.
+            self.aux_hidden_state_layer_ids = [
+                lid for lid in self.aux_hidden_state_layer_ids if lid != final_layer_id
+            ]
+        elif final_layer_id not in self.aux_hidden_state_layer_ids:
             self.aux_hidden_state_layer_ids.append(final_layer_id)
             if self.rank == 0:
                 logger.info(
@@ -321,6 +326,9 @@ class VllmEngine(InferenceEngine, RayActor):
                     "torchspec.inference.engine.mooncake_hidden_states_connector"
                 ),
                 "kv_role": "kv_producer",
+                "kv_connector_extra_config": {
+                    "store_last_hidden_states": getattr(self.args, "store_last_hidden_states", True)
+                },
             },
         }
 

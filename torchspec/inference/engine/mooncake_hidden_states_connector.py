@@ -243,10 +243,15 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self.num_hidden_states = len(self._layer_ids)
         self._hidden_size = vllm_config.model_config.get_hidden_size()
 
-        # The last aux layer is the model's final layer (appended by
-        # VllmEngine for last_hidden_states capture).  Training hidden
-        # states use the remaining layers.
-        self._num_training_layers = max(self.num_hidden_states - 1, 1)
+        # With store_last_hidden_states, the last aux layer is the model's
+        # final layer (appended by VllmEngine).  Training hidden states use
+        # the remaining layers.
+        self._store_last_hidden_states = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config("store_last_hidden_states", True)
+        )
+        self._num_training_layers = max(
+            self.num_hidden_states - int(self._store_last_hidden_states), 1
+        )
 
         # Scheduler-side state: track requests and pre-computed metadata
         self._request_token_ids: dict[str, list[int]] = {}
@@ -275,7 +280,13 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 "eagle_aux_hidden_state_layer_ids must be strictly ascending, "
                 f"got {self._layer_ids}"
             )
-        if self._layer_ids[-1] != self._num_target_layers:
+        if not self._store_last_hidden_states:
+            if self._layer_ids[-1] >= self._num_target_layers:
+                raise ValueError(
+                    "Without store_last_hidden_states, every aux layer id must be below the "
+                    f"target model's {self._num_target_layers} layers, got {self._layer_ids}"
+                )
+        elif self._layer_ids[-1] != self._num_target_layers:
             raise ValueError(
                 "Final aux layer id must be the target model's post-last-layer "
                 f"slot: got eagle_aux_hidden_state_layer_ids={self._layer_ids} "
@@ -715,16 +726,18 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 "tensor_shapes": {
                     "hidden_states": (seq_len, training_hidden_size),
                     "input_ids": (seq_len,),
-                    "last_hidden_states": (seq_len, self._hidden_size),
                 },
                 "tensor_dtypes": {
                     "hidden_states": HIDDEN_STATES_DTYPE_STR,
                     "input_ids": "int64",
-                    "last_hidden_states": HIDDEN_STATES_DTYPE_STR,
                 },
                 "num_layers": self.num_hidden_states,
                 "input_ids_list": token_ids,
             }
+            if self._store_last_hidden_states:
+                metadata = self._req_metadata[new_req.req_id]
+                metadata["tensor_shapes"]["last_hidden_states"] = (seq_len, self._hidden_size)
+                metadata["tensor_dtypes"]["last_hidden_states"] = HIDDEN_STATES_DTYPE_STR
             # Keep one object per captured layer for every topology. This maps
             # directly to paged cache fragments and avoids rebuilding the old
             # token-major packed object for TP-only engines. The metadata key is
