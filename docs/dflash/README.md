@@ -255,7 +255,7 @@ Trained on 800K PerfectBlend for 3 epochs with WSD (Warmup-Stable-Decay) LR sche
 | `dflash_dpace_alpha` | 0.5 | D-PACE smoothing factor used only when computing dynamic position weights |
 | `dflash_loss_decay_gamma` | 7.0 | Exponential decay rate for position-wise loss weighting |
 | `dflash_ce_loss_alpha` | 1.0 | Weight of the cross-entropy loss |
-| `dflash_l1_loss_alpha` | 0.0 | Weight of the L1 distillation loss; needs `inference.store_last_hidden_states=true` |
+| `dflash_l1_loss_alpha` | 0.0 | Weight of the L1 distillation loss; needs `inference.store_last_hidden_states=true`. With Qwen3-8B and 512 anchors it takes about 21 GiB more GPU memory and 40% more compute time per step |
 | `dflash_num_target_layers` | 5 | Number of target model layers to project from |
 
 ### Anchor Trimming
@@ -322,7 +322,7 @@ a draft that is already good. It is off by default and needs `dataset.eval_data_
 |-------|---------|-----|
 | Missing RDMA libs | `ImportError: libibverbs.so.1` | Install system libs (see Prerequisites) |
 | Slow training (3x expected) | step time >3 s | Set `TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS=ATEN,TRITON` |
-| OOM on A100 40GB | CUDA out of memory | Use H100/A100 80GB, or reduce `max_seq_length` / `dflash_num_anchors` |
+| OOM on A100 40GB | CUDA out of memory | Use H100/A100 80GB, reduce `max_seq_length` / `dflash_num_anchors`, or turn distillation off with `dflash_ce_loss_alpha=1.0 dflash_l1_loss_alpha=0.0` |
 | Loss stuck at ~10 | No convergence after 500 steps | Check data format, ensure conversations have assistant turns |
 | `No module named 'sglang'` | Import error | Install SGLang (Step 2) |
 | HF cache miss in Ray workers | Model re-downloads on each step | Set `HF_HOME` env var before launching |
