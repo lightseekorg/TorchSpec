@@ -55,7 +55,7 @@ class DFlashTrainer(Trainer):
 
     _draft_config_class = DFlashConfig
     _anchor_slot_offset = 1
-    _extra_loss_component_keys: list[str] = []
+    _extra_loss_component_keys: list[str] = ["l1_loss"]
 
     def _build_draft_model(self, config):
         """Instantiate the draft network. Overridden by subclasses."""
