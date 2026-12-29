@@ -2371,24 +2371,39 @@ def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(c
     before, args = cluster.files(), {"offline_shard_dirs": SHARD_DIRS[1:]}
     with (
         patch.object(sharded_capture, "_inspect", inspect_),
-        pytest.raises(ValueError, match=r"node 10\.0\.0\.3 \(~/disk0/capture\)"),
+        pytest.raises(ValueError, match=r"node 10\.0\.0\.3 \(~/disk0/capture\)") as error,
     ):
         cluster.capture(storage="segment", args=args, overwrite=True)
     assert cluster.files() == before
+    # The other nodes' copies of that directory are this capture's; n3's shows nothing.
+    unsure = str(error.value).split("Its plans also name ")[1]
+    assert "10.0.0.3" in unsure and "delete" not in unsure
 
 
-def test_an_overwrite_passes_over_a_left_out_directory_that_holds_an_older_capture(cluster):
-    """Plans from before shard directories belong to the capture at their own directory."""
+@pytest.mark.parametrize("old", [True, False])
+def test_a_left_out_directory_is_passed_over_only_for_a_plan_from_before_shard_dirs(cluster, old):
+    """Such a plan belongs to the capture at its own directory; one that lost the field does not."""
     cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
     for node in cluster.nodes:
         path = _shard_dir(cluster, node, 0) / "shard_plan.json"
         plan = json.loads(path.read_text())
         del plan["output"]
+        if old:  # Another capture, whose shards were at its output path: id and address only.
+            plan["capture_id"] = "older"
+            plan["shards"] = [entry[:2] for entry in plan["shards"] if entry[0] == plan["shard_id"]]
         path.write_text(json.dumps(plan))
     kept = {path: data for path, data in cluster.files().items() if "disk0" in path.parts}
     args = {"offline_shard_dirs": SHARD_DIRS[1:]}
-    assert cluster.capture(storage="segment", args=args, overwrite=True) == {"train": 6, "eval": 2}
-    assert {path: cluster.files().get(path) for path in kept} == kept
+    if old:
+        result = cluster.capture(storage="segment", args=args, overwrite=True)
+        assert result == {"train": 6, "eval": 2}
+        assert {path: cluster.files().get(path) for path in kept} == kept
+        return
+    before = cluster.files()
+    with pytest.raises(ValueError, match="nothing shows whose shard it holds") as error:
+        cluster.capture(storage="segment", args=args, overwrite=True)
+    assert "delete" not in str(error.value)  # It may be another capture's.
+    assert cluster.files() == before
 
 
 def test_a_copy_of_a_shard_does_not_hide_the_directory_it_was_copied_from(cluster):

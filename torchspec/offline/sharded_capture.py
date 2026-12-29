@@ -170,6 +170,17 @@ def _inspect_all(directories: list[str], output_dir: str) -> dict[str, dict[str,
     return found
 
 
+def _names_another(state: dict[str, Any]) -> bool:
+    """Whether an intact plan shows that a directory holds the shard of another capture.
+
+    A plan without an output path is from before shard directories only if its shards are pairs
+    of id and address; one that lost the field otherwise shows nothing.
+    """
+    if not state["plan"] or state["is_ours"]:
+        return False
+    return state["owner"] is not None or all(len(entry) == 2 for entry in state["listed"])
+
+
 def _is_leftover(path: Path) -> bool:
     """Whether ``path`` is all that a cleared dataset, or a stopped check, can leave behind."""
     if path.is_symlink() or not path.is_file():
@@ -460,18 +471,27 @@ class ShardedCapture:
         # Shards in directories that this run does not list, by name: links are not followed.
         unlisted = {shard: home for shard, home in sorted(planned.items()) if home[1] not in listed}
         kept = self._still_there(unlisted)
-        if kept:
-            advice = (
-                # Only an overwrite gives up the old samples, so only then may a directory go.
-                " To stop using one, delete it on those nodes first." if overwrite else ""
-            )
-            raise ValueError(
-                f"The capture at {output_dir} also has {self._name_shards(kept)}, or its node "
-                "cannot read the directory. List every directory that holds its shards in "
-                "inference.offline.shard_dirs, as the run that made them named it "
-                f"({', '.join(dict.fromkeys(d for _a, d in kept.values()))}), and any new ones, "
-                f"also with --overwrite.{advice}"
-            )
+        if kept or self.unsure:
+            texts = []
+            if kept:
+                advice = (
+                    # Only an overwrite gives up the old samples, so only then may a directory go.
+                    " To stop using one, delete it on those nodes first." if overwrite else ""
+                )
+                texts.append(
+                    f"The capture at {output_dir} also has {self._name_shards(kept)}. List every "
+                    "directory that holds its shards in inference.offline.shard_dirs, as the run "
+                    f"that made them named it ({', '.join(dict.fromkeys(d for _a, d in kept.values()))}"
+                    f"), and any new ones, also with --overwrite.{advice}"
+                )
+            if self.unsure:
+                # Perhaps another capture's: nothing here may say to delete it.
+                texts.append(
+                    f"Its plans also name {self._name_shards(self.unsure)}, but that directory "
+                    "cannot be read or holds a damaged shard_plan.json, so nothing shows whose "
+                    "shard it holds. Check it, restore the file, or list the directory."
+                )
+            raise ValueError(" ".join(texts))
         # A shard whose directory this run looked into and found without it was deleted.
         gone = {
             shard: home
@@ -614,6 +634,7 @@ class ShardedCapture:
             if address in nodes
         }
         self.unseen = set(unlisted) - set(wanted)
+        self.unsure: dict[str, tuple[str, str]] = {}  # Directories that show nothing either way.
         if not wanted:
             return {}
         # One call for all of them; only nodes that answered before are asked.
@@ -624,9 +645,11 @@ class ShardedCapture:
         kept = {}
         for shard, home in wanted.items():
             state = found.get(home)
-            # Only an intact plan of another capture shows that a directory is not ours.
-            if state is None or (state["holds_shard"] and (state["is_ours"] or not state["plan"])):
+            if state is not None and state["holds_shard"] and state["plan"] and state["is_ours"]:
                 kept[shard] = unlisted[shard]
+            # Only an intact plan of another capture shows that a directory is not ours.
+            elif state is None or (state["holds_shard"] and not _names_another(state)):
+                self.unsure[shard] = unlisted[shard]
         return kept
 
     def _entry_home(self, entry: list[str]) -> tuple[str, str]:
