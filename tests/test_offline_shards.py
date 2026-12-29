@@ -666,6 +666,17 @@ def test_a_shard_of_another_capture_in_a_directory_of_the_same_name_is_ignored(
     assert _locate(monkeypatch, index, directories) == ["x"]
 
 
+def test_a_capture_that_was_moved_is_found_although_its_plans_name_the_old_path(
+    tmp_path, monkeypatch
+):
+    full = tmp_path / "full"
+    shards = [write_shard(_dataset(full, ["a"]), "shard-00")]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    plan = {"capture_id": "c", "output": "/old/capture", "revision": "1", "shard_id": "shard-00"}
+    (full / SHARD_PLAN_FILE).write_text(json.dumps({**plan, "shards": [["shard-00", "ip-x"]]}))
+    assert _locate(monkeypatch, index, {"x": full}) == ["x"]
+
+
 def test_a_directory_that_a_node_can_not_read_does_not_hide_its_other_shards(tmp_path, monkeypatch):
     """After the directories change, a node may hold a shard and be kept out of another path."""
     disk0, disk1, denied = tmp_path / "disk0", tmp_path / "disk1", tmp_path / "denied"

@@ -292,7 +292,8 @@ node gets a shard in each of them, with a saver of its own:
 - **A shard directory belongs to one capture,** whose output path its `shard_plan.json` names.
   The capture stops if a directory it lists holds a shard of another capture, or holds other
   files: `--overwrite` deletes everything in the capture's directories, so one must be empty the
-  first time.
+  first time. A capture that was moved still trains from its new path, but resumes only at the
+  one it was made at.
 - **A resume lists every directory that already holds a shard,** in any order, and may add new
   ones. It stops and names a directory that it leaves out. `--overwrite` deletes only the shards
   in the directories that it lists, and warns about the others; delete those yourself.

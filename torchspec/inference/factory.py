@@ -183,14 +183,15 @@ def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
             if unreadable is not None:
                 unknown.append(f"{place} ({unreadable})")
                 continue
-            if plan is not None and _owner(plan, root) != _owner({}, data_path):
-                continue  # A shard directory of the same name on a node of another capture.
             if problem is not None:
                 unusable.append(f"On node {place}, {problem}")
             if shard is None:
                 continue
             shard_id = shard["shard_id"]
             if digests.get(shard_id) != shard["digest"]:
+                # A capture that was moved still names its old path, but its shards match.
+                if plan is not None and _owner(plan, root) != _owner({}, data_path):
+                    continue  # A shard directory of the same name on a node of another capture.
                 other_capture.append(f"Node {place} holds {shard_id}")
                 continue
             if paths[shard_id] != root:

@@ -2266,6 +2266,18 @@ def test_a_capture_does_not_take_the_shard_directories_of_another(cluster, overw
     assert cluster.files() == before
 
 
+def test_a_capture_that_was_moved_resumes_only_where_it_was_made(cluster):
+    """Its plans name the old output path, which may also be a shard directory of another."""
+    cluster.capture()
+    for node in cluster.nodes:
+        cluster.capture_dir(node).rename(cluster.disk(node) / "moved")
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    with pytest.raises(ValueError, match=r"capture at ~/capture\. .*was moved here, move it back"):
+        cluster.capture(output="~/moved")
+    assert cluster.files() == before
+
+
 @pytest.mark.parametrize("overwrite", [False, True])
 def test_a_shard_directory_with_other_files_is_refused(cluster, overwrite):
     """An overwrite would delete them, also if it is the first capture there."""

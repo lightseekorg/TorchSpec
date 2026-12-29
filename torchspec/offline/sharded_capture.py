@@ -539,10 +539,16 @@ class ShardedCapture:
                 continue
             if state["holds_shard"] and str(Path(owner)) != self.output_dir:
                 if home in used:
+                    moved = (
+                        " If that capture was moved here, move it back to resume it, or delete "
+                        "it here to start over."
+                        if directory == self.output_dir
+                        else ""
+                    )
                     raise ValueError(
                         f"{where} holds a shard of the capture at {owner}. A directory holds "
                         "the shards of one capture only, also with --overwrite: list other "
-                        "shard directories, or capture to that path."
+                        f"shard directories, or capture to that path.{moved}"
                     )
                 continue  # A node that this capture does not use.
             if home in used and directory != self.output_dir:
