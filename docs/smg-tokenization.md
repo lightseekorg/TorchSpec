@@ -9,10 +9,15 @@ no SMG fork is needed. TorchSpec's adapter is `torchspec/data/renderers/smg_toke
 
 SMG renders each conversation as the gateway renders a `/v1/chat/completions`
 request, under a model id that selects SMG's provider profile: the Hub id of a
-Hugging Face cache snapshot, `moonshotai/Kimi-K3` for K3, and otherwise the
-checkpoint directory's name. Any rewrite SMG reports while rendering (a tool
-argument that is not JSON, a dropped field) is an error. Tool calls carry `id`
-and `type`, as SMG's request schema requires.
+Hugging Face cache snapshot, `moonshotai/Kimi-K3` for K3, and otherwise the fixed
+id `local/checkpoint`, so a directory's name cannot change its tokens. The text
+profiles (`llama3`, `qwen`, `qwen3-thinking`) require SMG's generic profile and
+refuse a checkpoint whose Hub id selects another one. Any rewrite SMG reports
+while rendering (a tool argument that is not JSON, a dropped field) is an error.
+SMG's request schema requires tool calls in `{"id", "type", "function"}` form, so
+a flat `{"name", "arguments"}` call is wrapped, a missing `type` becomes
+`"function"` and a missing `id` becomes `""`, which templates print as HF prints
+a missing one.
 
 SMG owns chat formatting and encoding. TorchSpec owns assistant supervision,
 last-turn selection, and truncation. Rendering always consumes a complete
@@ -86,6 +91,16 @@ Install from this checkout with the normal command:
 python -m pip install -e .
 ```
 
+Into an environment that already has an inference engine, hold its `grpcio` and
+`protobuf` (as `tools/build_conda.sh` and the Dockerfiles do). SMG needs
+`grpcio-health-checking`, which has no upper bound, and its newest release would
+upgrade both past what packages such as `grpcio-status` accept:
+
+```bash
+python -m pip freeze | grep -iE '^(grpcio|protobuf)==' > engine-pins.txt
+python -m pip install -c engine-pins.txt -e .
+```
+
 This installs SMG's tokenizer as the pinned `smg` dependency in `pyproject.toml`.
 Its wheels are prebuilt for Linux (x86_64 and aarch64), macOS and Windows, so no
 compiler is needed. The HF runtime fallback (`dataset.rendering_backend=huggingface`)
@@ -128,6 +143,8 @@ would otherwise parse as floats. Decimal spelling may change while the numeric
 value stays the same. Nested argument values are written as the checkpoint's
 encoder writes them (`{"a": 1}`); SMG builds before the Python package wrote
 them compactly (`{"a":1}`), so the K3 cache version changed with the switch.
+Whitespace-only assistant reasoning is left out before SMG renders, as the
+checkpoint encoder leaves it out; SMG 1.18 would write it into the think block.
 Exponent spellings may still differ from HF; formatting equality with HF is not
 an acceptance requirement. TorchSpec preserves SMG's native IDs
 and derives the mask from those same IDs. No prompt/ID rewriting or silent
@@ -162,16 +179,30 @@ PYTHONPATH=. python tools/qualification/k3_tokenizer_contract.py \
   --checkpoint /path/to/Kimi-K3 --report k3-contract.json
 ```
 
-Moving from the bundled binding (SMG `df17c6c`) to `smg==1.18.0` passed both
-contracts unchanged, with identical K3 reports. On 634 stratified real K3 training
-rows (tools, reasoning, multi-turn, long and Unicode), SMG K3 IDs and masks equal
-the checkpoint renderer's on every row, all-turns and last-turn, including all 258
-rows with tools. The earlier binding differed from the checkpoint on rows with
-nested tool-call argument values. Through the Qwen3 text profile, rows with tool
-definitions change only in the key order of those definitions, which SMG writes
-in the OpenAI schema's order (`type`, then `function` with `name`, `description`,
-`parameters`); the rest of the text is unchanged. Rebuild pretokenized data and
-caches that contain tool rows to adopt either change.
+Moving from the bundled binding (SMG `df17c6c`) to `smg==1.18.0` was qualified
+with the same gates as the binding:
+
+- **Full real K3 corpus:** all 874,295 rows of the four K3 training lanes (3.29B
+  tokens) match the checkpoint's own segment ownership in IDs and masks, under both
+  mask policies, at 512/2048/8192/46000 and the last mask boundary, and through the
+  packed-mask round trip (12.2M truncation comparisons). The oracle keeps the
+  checkpoint's own tool-value spelling, where the binding's audit had to adapt it to
+  the binding's compact JSON. Against the binding's per-row ledger, 13,505 rows
+  changed; the sampled ones all carry nested tool-call arguments.
+- **Contracts:** the tokenizer contract passes, and the K3 contract passes with
+  added whitespace-only-reasoning and nested-argument cases, its 126 earlier cases
+  unchanged.
+- **Convergence inputs:** the 320 K3 samples of the 1,000-step comparison render to
+  the IDs and masks that run trained on, and the 320 Qwen3/UltraChat samples equal
+  the independent HF reference, the gate that run applied. The earlier training
+  results therefore hold for this backend without a rerun.
+- **Packaging:** the sdist and a pure-Python wheel build with no compiler on ARM64,
+  and both the wheel and an editable install render K3 from outside the checkout.
+
+Through the Qwen3 text profile, rows with tool definitions change only in the key
+order of those definitions, which SMG writes in the OpenAI schema's order (`type`,
+then `function` with `name`, `description`, `parameters`). Rebuild pretokenized data
+and caches that contain tool rows to adopt either change.
 
 Additional local qualification used an independent checkpoint segment-ownership
 oracle and CPU probes through dataset loading, cache reload, batching, three

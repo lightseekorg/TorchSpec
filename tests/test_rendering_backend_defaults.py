@@ -9,7 +9,12 @@ from omegaconf import OmegaConf
 
 from torchspec.config.train_config import Config, config_to_flat_args, load_config, save_config
 from torchspec.data.renderers import smg as smg_renderers
-from torchspec.data.renderers.smg import effective_renderer, prepare_checkpoint
+from torchspec.data.renderers.smg import (
+    check_render_clock,
+    effective_renderer,
+    prepare_checkpoint,
+    render_epoch,
+)
 
 
 @pytest.mark.parametrize("template", ["llama3", "qwen", "qwen3-thinking"])
@@ -105,3 +110,24 @@ def test_outdated_smg_is_not_silently_used(monkeypatch, version):
     monkeypatch.setattr(smg_renderers, "_installed_smg_version", lambda: version)
     with pytest.raises(ImportError, match=r"smg>=1\.18\.0"):
         prepare_checkpoint("unused")
+
+
+def test_render_clock_checks_need_no_smg(tmp_path, monkeypatch):
+    monkeypatch.delenv("TZ", raising=False)
+    assert render_epoch(None) is None
+    assert render_epoch("2026-10-26T00:00:00Z") == "1792972800"
+    for bad, match in (
+        ("yesterday", "RFC3339"),
+        ("2026-10-26T00:00:00-08:00", "UTC"),
+        ("2026-10-26T00:00:00.5Z", "whole second"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            render_epoch(bad)
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    with pytest.raises(ValueError, match="TZ=UTC"):
+        render_epoch("2026-10-26T00:00:00Z")
+    monkeypatch.setenv("TZ", "UTC")
+    (tmp_path / "chat_template.jinja").write_text("{{ strftime_now('%Y') }}")
+    with pytest.raises(ValueError, match="smg_render_instant"):
+        check_render_clock(tmp_path, None)
+    check_render_clock(tmp_path, "2026-10-26T00:00:00Z")

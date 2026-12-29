@@ -41,7 +41,12 @@ from torchspec.data.parse import (
 )
 from torchspec.data.preprocessing import _normalize_conversation, preprocess_conversations
 from torchspec.data.renderers import RENDERER_REGISTRY
-from torchspec.data.renderers.smg import SmgRenderer, effective_renderer, prepare_checkpoint
+from torchspec.data.renderers.smg import (
+    SmgRenderer,
+    check_render_clock,
+    effective_renderer,
+    prepare_checkpoint,
+)
 from torchspec.data.renderers.smg_k3 import SmgK3Renderer
 from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.data.utils import (
@@ -470,6 +475,9 @@ def load_conversation_dataset(args):
             "include_end_token": getattr(args, "smg_include_end_token", True),
             "render_instant": getattr(args, "smg_render_instant", None),
         }
+        if renderer_name == "smg":
+            # Pool workers that fail to start are restarted, not reported.
+            check_render_clock(tokenizer_path, smg_options["render_instant"])
 
     custom_template = TEMPLATE_REGISTRY.get(chat_template_name) if not renderer_name else None
 

@@ -84,13 +84,32 @@ class _K3Tokenizer:
                     "set dataset.rendering_backend=huggingface for the legacy path"
                 )
         result = self.native.render(
-            messages,
+            _drop_blank_reasoning(messages),
             tools=tools,
             template_kwargs=template_kwargs,
         )
         if not result["segmentwise"]:
             raise ValueError("Expected the native segmented K3 renderer")
         return result if return_dict else result["input_ids"]
+
+
+def _drop_blank_reasoning(messages):
+    """Remove whitespace-only reasoning, which the checkpoint encoder never writes.
+
+    The checkpoint renders an assistant turn's ``reasoning_content or reasoning``
+    only when it has non-space text, leaving an empty think block otherwise.
+    SMG writes such text into the think block, one token more than the checkpoint.
+    """
+    result = []
+    for message in messages:
+        if message.get("role") == "assistant":
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            if reasoning is not None and not str(reasoning).strip():
+                message = {
+                    k: v for k, v in message.items() if k not in K3Renderer._REASONING_FIELDS
+                }
+        result.append(message)
+    return result
 
 
 class SmgK3Renderer(K3Renderer):
@@ -104,7 +123,8 @@ class SmgK3Renderer(K3Renderer):
     # Reuse the established thinking validation, token-ID matcher, EOM policy,
     # last-turn selection. SMG owns tool-argument serialization.
     # v5: SMG's Python tokenizer writes nested tool-call argument values as the
-    # checkpoint's encoder does ({"a": 1}), where the earlier binding wrote {"a":1}.
+    # checkpoint's encoder does ({"a": 1}), where the earlier binding wrote {"a":1};
+    # whitespace-only reasoning is left out, as the checkpoint leaves it out.
     CACHE_VERSION = "smg-k3-native-v5-" + K3Renderer.CACHE_VERSION
 
     def __init__(self, source):

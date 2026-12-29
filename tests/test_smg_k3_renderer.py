@@ -149,6 +149,50 @@ def test_k3_passes_nested_and_float_tool_values_to_native_render(value, as_json)
     ) == [99]
 
 
+@pytest.mark.parametrize(
+    "fields, sent",
+    [
+        # Whitespace-only reasoning: the checkpoint writes an empty think block.
+        ({"reasoning_content": "\n\n\n", "thinking": "\n\n\n"}, {}),
+        ({"reasoning": " \t"}, {}),
+        # The checkpoint reads reasoning_content first, so a blank one wins.
+        ({"reasoning_content": "\n", "reasoning": "real"}, {}),
+        # Text with surrounding whitespace is written unchanged.
+        ({"reasoning_content": "\nthink\n"}, {"reasoning_content": "\nthink\n"}),
+        (
+            {"reasoning_content": "", "reasoning": "real"},
+            {"reasoning_content": "", "reasoning": "real"},
+        ),
+    ],
+)
+def test_k3_leaves_out_blank_reasoning_as_the_checkpoint_does(fields, sent):
+    messages = [
+        {"role": "user", "content": "q", "reasoning_content": "\n"},
+        {"role": "assistant", "content": "a", **fields},
+    ]
+    original = json.loads(json.dumps(messages))
+
+    class Native:
+        def render(self, actual, **kwargs):
+            # Only assistant reasoning is touched; the caller's rows are not.
+            assert actual == [messages[0], {"role": "assistant", "content": "a", **sent}]
+            return {"segmentwise": True, "input_ids": [99]}
+
+    tokenizer = object.__new__(_K3Tokenizer)
+    tokenizer.native = Native()
+    tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=False,
+        preserve_thinking=True,
+        padding=False,
+        truncation=False,
+        return_tensors=None,
+        return_dict=False,
+    )
+    assert messages == original
+
+
 def test_k3_refuses_flat_encoding_and_nontext_inputs():
     class Native:
         def render(self, *args, **kwargs):

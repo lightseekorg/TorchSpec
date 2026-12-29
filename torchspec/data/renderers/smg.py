@@ -28,7 +28,9 @@ errors, not a reason to silently fall back to a different tokenizer.
 import hashlib
 import importlib.metadata
 import json
+import os
 from copy import deepcopy
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from huggingface_hub import snapshot_download
@@ -202,6 +204,65 @@ def prepare_checkpoint(source, revision=None):
     return str(root.resolve()), digest.hexdigest()
 
 
+_UTC_ZONES = ("UTC", "UTC0", "Etc/UTC")
+
+
+def render_epoch(render_instant):
+    """Return the ``SOURCE_DATE_EPOCH`` SMG needs to render at an instant.
+
+    Args:
+        render_instant: RFC3339 instant in UTC at a whole second, or None.
+
+    Returns:
+        The instant as Unix seconds in a string, or None without an instant.
+
+    Raises:
+        ValueError: The instant is not RFC3339, not UTC or not a whole
+            second, or TZ names a zone other than UTC.
+    """
+    if render_instant is None:
+        return None
+    try:
+        instant = datetime.fromisoformat(render_instant)
+    except ValueError as exc:
+        raise ValueError(f"smg_render_instant must be RFC3339, got {render_instant!r}") from exc
+    if instant.utcoffset() != timedelta(0):
+        raise ValueError(
+            "smg_render_instant must be in UTC (Z or +00:00): SMG writes template dates in UTC"
+        )
+    if instant.microsecond:
+        raise ValueError("smg_render_instant must be a whole second")
+    zone = os.environ.get("TZ", "UTC")
+    if zone not in _UTC_ZONES:
+        raise ValueError(f"smg_render_instant needs TZ=UTC, but TZ={zone!r}")
+    return str(int(instant.timestamp()))
+
+
+def check_render_clock(source, render_instant):
+    """Check a checkpoint's template clock before any worker loads it.
+
+    Call this in the parent: a ``multiprocessing.Pool`` restarts workers whose
+    initializer raises, so an error there never reaches the caller.
+
+    Args:
+        source: Local checkpoint directory.
+        render_instant: RFC3339 UTC instant, or None.
+
+    Raises:
+        ValueError: A template reads the clock and no instant is pinned, or the
+            instant or TZ is invalid (see ``render_epoch``).
+    """
+    root = Path(source)
+    templates = [root / "tokenizer_config.json", *root.rglob("*.jinja")]
+    if render_instant is None and any(
+        p.is_file() and "strftime_now" in p.read_text() for p in templates
+    ):
+        raise ValueError(
+            "Clock-dependent SMG templates require dataset.smg_render_instant (RFC3339, UTC)"
+        )
+    render_epoch(render_instant)
+
+
 def _strings(value):
     if isinstance(value, str):
         yield value
@@ -245,15 +306,16 @@ class SmgRenderer:
             raise ValueError(
                 "SMG supervision needs a chat_template with assistant_header and end_of_turn_token"
             )
-        root = Path(source)
-        templates = [root / "tokenizer_config.json", *root.rglob("*.jinja")]
-        if render_instant is None and any(
-            p.is_file() and "strftime_now" in p.read_text() for p in templates
-        ):
-            raise ValueError(
-                "Clock-dependent SMG templates require dataset.smg_render_instant (RFC3339, UTC)"
-            )
+        check_render_clock(source, render_instant)
         self.tokenizer = SmgTokenizer(source, render_instant=render_instant)
+        # The registry's text profiles describe SMG's generic chat rendering. A
+        # Hub id can select another provider profile (glm, minimax, kimi).
+        if self.tokenizer.provider_profile != "generic":
+            raise ValueError(
+                f"SMG renders {source} under its {self.tokenizer.provider_profile!r} provider "
+                f"profile, but the {chat_template_name!r} template needs the generic one; set "
+                "dataset.rendering_backend=huggingface for this checkpoint"
+            )
         self.template_kwargs = dict(template_kwargs or {})
         self.include_end_token = include_end_token
         self.render_instant = render_instant
@@ -318,7 +380,20 @@ class SmgRenderer:
         delimiters = {self.header.rstrip("\n"), self.end.rstrip("\n")}
         if self.template.user_header:
             delimiters.add(self.template.user_header.rstrip("\n"))
-        for text in _strings([messages, tools]):
+        payloads = [messages, tools]
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                arguments = call.get("function", call).get("arguments")
+                if isinstance(arguments, str):
+                    # SMG decodes argument text before templates print it, so an
+                    # escape such as \u003c must not hide a delimiter.
+                    try:
+                        payloads.append(json.loads(arguments))
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            "Tool arguments must contain valid JSON for this SMG renderer"
+                        ) from exc
+        for text in _strings(payloads):
             if any(delimiter in text for delimiter in delimiters):
                 raise ValueError(
                     "Literal chat delimiters in message/tool content make SMG supervision ambiguous"

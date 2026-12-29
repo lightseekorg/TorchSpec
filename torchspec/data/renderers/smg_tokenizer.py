@@ -31,15 +31,20 @@ import copy
 import json
 import os
 import re
-from datetime import datetime, timedelta
 from pathlib import Path
 
 from smg.tokenizer import Tokenizer
 from tokenizers import Tokenizer as OffsetTokenizer
 
+from torchspec.data.renderers.smg import render_epoch
+
 # Strings stay opaque so digits in keys, text and raw tool arguments are skipped.
 _JSON_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
 _HUB_SNAPSHOT = re.compile(r"/models--[^/]+--[^/]+/snapshots/[^/]+")
+# SMG picks a provider profile from substrings of the model id (kimi, glm,
+# minimax, ...). A local directory renders under this fixed id instead of its
+# name, so renaming a checkpoint cannot change its tokens.
+LOCAL_MODEL_ID = "local/checkpoint"
 # Request fields this module sets itself; template kwargs may not replace them.
 _REQUEST_FIELDS = frozenset(
     {"add_generation_prompt", "continue_final_message", "messages", "tools"}
@@ -73,37 +78,22 @@ def validate_json_integers(text):
             )
 
 
-def _render_epoch(render_instant):
-    if render_instant is None:
-        return None
-    try:
-        instant = datetime.fromisoformat(render_instant)
-    except ValueError as exc:
-        raise ValueError(f"smg_render_instant must be RFC3339, got {render_instant!r}") from exc
-    if instant.utcoffset() != timedelta(0):
-        raise ValueError(
-            "smg_render_instant must be in UTC (Z or +00:00): SMG writes template dates in UTC"
-        )
-    if instant.microsecond:
-        raise ValueError("smg_render_instant must be a whole second")
-    return str(int(instant.timestamp()))
-
-
 def _pin_clock(render_instant):
     """Set the template clock for this process before SMG loads a chat template."""
     global _loaded, _loaded_epoch
-    epoch = _render_epoch(render_instant)
+    # Validates the instant and TZ on every call, before the environment changes.
+    epoch = render_epoch(render_instant)
     if not _loaded:
         if epoch is not None:
-            os.environ["SOURCE_DATE_EPOCH"] = epoch
             os.environ.setdefault("TZ", "UTC")
-            if os.environ["TZ"] not in ("UTC", "UTC0", "Etc/UTC"):
-                raise ValueError(f"smg_render_instant needs TZ=UTC, but TZ={os.environ['TZ']!r}")
+            os.environ["SOURCE_DATE_EPOCH"] = epoch
         _loaded, _loaded_epoch = True, os.environ.get("SOURCE_DATE_EPOCH")
     elif epoch is not None and epoch != _loaded_epoch:
+        # Also after a failed first load: SMG may already have read the clock.
         raise ValueError(
-            f"this process already loaded a chat template with SOURCE_DATE_EPOCH={_loaded_epoch}; "
-            f"smg_render_instant={render_instant!r} needs a new process"
+            f"this process already started loading a chat template with "
+            f"SOURCE_DATE_EPOCH={_loaded_epoch}; smg_render_instant={render_instant!r} "
+            "needs a new process"
         )
 
 
@@ -123,7 +113,7 @@ class SmgTokenizer:
             source: Local checkpoint directory.
             model: Model id the chat requests render under, which selects
                 SMG's provider profile. Defaults to the Hub id of a Hugging
-                Face cache snapshot, else the directory name.
+                Face cache snapshot, else ``LOCAL_MODEL_ID``.
             render_instant: Optional RFC3339 UTC instant for templates that
                 call ``strftime_now``. It applies to the whole process.
 
@@ -132,14 +122,17 @@ class SmgTokenizer:
                 this process already uses.
         """
         _pin_clock(render_instant)
-        path = Path(source)
-        if model is None and not _HUB_SNAPSHOT.search(path.absolute().as_posix()):
+        # Resolve first, so a link to a Hub cache snapshot still gets its Hub id.
+        path = Path(source).resolve()
+        if model is None and not _HUB_SNAPSHOT.search(path.as_posix()):
             # SMG derives the id itself only for Hub cache snapshots.
-            model = path.resolve().name
+            model = LOCAL_MODEL_ID
         self.inner = Tokenizer(str(path), model=model)
         self.provider_profile = self.inner.provider_profile
-        offsets = path / "tokenizer.json"
-        self._offsets = OffsetTokenizer.from_file(str(offsets)) if offsets.is_file() else None
+        self._offsets_path = path / "tokenizer.json"
+        # Loaded on the first render encoded from text; segmented renderers
+        # such as K3 never need it.
+        self._offsets = None
 
     @property
     def fingerprint(self):
@@ -161,8 +154,12 @@ class SmgTokenizer:
         client sends them; SMG parses them for templates that take objects.
 
         Args:
-            messages: Message dictionaries in conversation order. Tool calls
-                carry ``id`` and ``type``, as SMG's request schema requires.
+            messages: Message dictionaries in conversation order. SMG's
+                request schema requires tool calls in ``{"id", "type",
+                "function"}`` form; a flat ``{"name", "arguments"}`` call is
+                wrapped, a missing ``type`` becomes ``"function"`` and a missing
+                ``id`` becomes ``""``, which templates print as HF prints a
+                missing one.
             tools: Optional list of tool definitions.
             template_kwargs: Optional template variables, sent as the request's
                 ``chat_template_kwargs``.
@@ -182,10 +179,21 @@ class SmgTokenizer:
             raise ValueError(f"{key} cannot override the complete-conversation contract")
         messages = copy.deepcopy(messages)
         for message in messages:
-            for call in message.get("tool_calls") or []:
+            calls = message.get("tool_calls") or []
+            for index, call in enumerate(calls):
+                if isinstance(call, dict) and "function" not in call and "name" in call:
+                    call = calls[index] = {
+                        "function": {k: call.pop(k) for k in ("name", "arguments") if k in call},
+                        **call,
+                    }
+                if isinstance(call, dict):
+                    call.setdefault("id", "")
+                    call.setdefault("type", "function")
                 function = call.get("function", call)
                 if "arguments" in function and not isinstance(function["arguments"], str):
-                    function["arguments"] = json.dumps(function["arguments"], ensure_ascii=False)
+                    function["arguments"] = json.dumps(
+                        function["arguments"], ensure_ascii=False, allow_nan=False
+                    )
                 if isinstance(function.get("arguments"), str):
                     # SMG parses argument text too; the request scan skips strings.
                     validate_json_integers(function["arguments"])
@@ -204,6 +212,8 @@ class SmgTokenizer:
         text, ids = rendered["text"], rendered["token_ids"]
         segmentwise = not rendered["from_text"]
         offsets = None
+        if not segmentwise and self._offsets is None and self._offsets_path.is_file():
+            self._offsets = OffsetTokenizer.from_file(str(self._offsets_path))
         if not segmentwise and self._offsets is not None:
             aligned = self._offsets.encode(text, add_special_tokens=False)
             if aligned.ids != ids:
