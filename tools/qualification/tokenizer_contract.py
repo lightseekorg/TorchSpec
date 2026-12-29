@@ -41,14 +41,8 @@ class RequiredCases:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=["hf", "smg"], required=True)
-    parser.add_argument(
-        "--encode-path",
-        help="Require an exact encoder, e.g. v1; default uses the manifest's per-model paths",
-    )
     parser.add_argument("--report", required=True)
     args = parser.parse_args()
-    if args.backend == "smg" and not args.encode_path:
-        parser.error("--backend smg requires --encode-path to detect fallback")
     manifest = load_manifest()
     versions = {name: importlib.metadata.version(name) for name in manifest["reference_versions"]}
     if versions != manifest["reference_versions"]:
@@ -63,26 +57,15 @@ def main():
     }
     files = ["tests/tokenizer_contract/test_reference.py"]
     if args.backend == "smg":
-        from torchspec_smg import Tokenizer, build_features
+        # Only the smg backend needs SMG installed; the hf gate runs without it.
+        from torchspec.data.renderers.smg import smg_version
+        from torchspec.data.renderers.smg_tokenizer import SmgTokenizer
 
-        info.update(build_features=build_features, required_encode_path=args.encode_path)
-        from torchspec_smg import __version__
-
-        info["versions"]["torchspec-smg-binding"] = __version__
-        info["actual_encode_paths"] = {
-            name: Tokenizer(resolve_checkpoint(name)).encode_path for name in manifest["profiles"]
+        info["versions"]["smg"] = smg_version()
+        info["smg_fingerprints"] = {
+            name: SmgTokenizer(resolve_checkpoint(name)).fingerprint
+            for name in manifest["profiles"]
         }
-        expected_paths = {
-            name: profile["default_encode_path"]
-            if args.encode_path == "default"
-            else args.encode_path
-            for name, profile in manifest["profiles"].items()
-        }
-        if args.encode_path == "default" and build_features != "default":
-            raise RuntimeError("The default encoder profile requires a default-feature binding")
-        if info["actual_encode_paths"] != expected_paths:
-            raise RuntimeError(f"Encoder fallback: {info['actual_encode_paths']}")
-        os.environ["TORCHSPEC_REQUIRED_ENCODE_PATHS"] = json.dumps(expected_paths)
         files.append("tests/tokenizer_contract/test_smg.py")
     plugin = RequiredCases()
     # Do not inherit caller flags that could select only passing cases.

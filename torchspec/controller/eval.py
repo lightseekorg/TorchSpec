@@ -35,7 +35,7 @@ from tqdm import tqdm
 
 from torchspec.data.parse import THINKING_POLICY_CACHE_VERSION, KimiK25Parser
 from torchspec.data.renderers import RENDERER_REGISTRY
-from torchspec.data.renderers.smg import SMG_MIN_BINDING_VERSION, SmgRenderer, effective_renderer
+from torchspec.data.renderers.smg import INSTALLED_SMG_VERSION, SmgRenderer, effective_renderer
 from torchspec.data.renderers.smg_k3 import SmgK3Renderer
 from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.models.ops.loss_mask import DYNAMIC_LOSS_MASK_CACHE_VERSION
@@ -405,7 +405,8 @@ def _legacy_eval_cache_key(args) -> str:
         renderer = effective_renderer(args)
         template_name = getattr(args, "chat_template", None)
         if renderer in ("smg", "smg-kimi-k3"):
-            cache_policy += f"|{renderer}-binding={SMG_MIN_BINDING_VERSION}"
+            version = (SmgK3Renderer if renderer == "smg-kimi-k3" else SmgRenderer).CACHE_VERSION
+            cache_policy += f"|{renderer}={version};smg={INSTALLED_SMG_VERSION}"
         elif renderer is None and template_name:
             template = TEMPLATE_REGISTRY.get(template_name)
             if template.parser_type == "kimi-k25":
@@ -482,12 +483,12 @@ def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
         if renderer == "smg-kimi-k3":
             payload["renderer_version"] = {
                 "version": SmgK3Renderer.CACHE_VERSION,
-                "binding": SMG_MIN_BINDING_VERSION,
+                "smg": INSTALLED_SMG_VERSION,
             }
         elif renderer == "smg":
             payload["renderer_version"] = {
                 "version": SmgRenderer.CACHE_VERSION,
-                "binding": SMG_MIN_BINDING_VERSION,
+                "smg": INSTALLED_SMG_VERSION,
             }
         elif renderer and renderer in RENDERER_REGISTRY.get_all_renderer_names():
             payload["renderer_version"] = RENDERER_REGISTRY.cache_version(renderer)

@@ -27,15 +27,23 @@ class _K3Tokenizer:
     """Adapt SMG's native segmented encoding to the K3 checkpoint interface.
 
     Attributes:
-        native: Bundled SMG tokenizer used for rendering and encoding.
+        native: SMG tokenizer used for rendering and encoding.
         special_tokens: K3 message-boundary token strings mapped to their IDs.
     """
 
-    def __init__(self, source):
-        # Optional package.
-        from torchspec_smg import Tokenizer  # noqa: PLC0415
+    # SMG selects its Kimi provider profile, which owns K3 rendering, by model id.
+    MODEL_ID = "moonshotai/Kimi-K3"
 
-        self.native = Tokenizer(source)
+    def __init__(self, source):
+        # Imported here so the legacy backend never loads SMG's Rust runtime.
+        from torchspec.data.renderers.smg_tokenizer import SmgTokenizer  # noqa: PLC0415
+
+        self.native = SmgTokenizer(source, model=self.MODEL_ID)
+        if self.native.provider_profile != "kimi":
+            raise ValueError(
+                f"SMG rendered {self.MODEL_ID} under the {self.native.provider_profile!r} "
+                "profile; K3 needs SMG's kimi profile"
+            )
         self.special_tokens = {
             token: self.native.token_to_id(token)
             for token in ("<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>")
@@ -95,7 +103,9 @@ class SmgK3Renderer(K3Renderer):
 
     # Reuse the established thinking validation, token-ID matcher, EOM policy,
     # last-turn selection. SMG owns tool-argument serialization.
-    CACHE_VERSION = "smg-k3-native-v4-" + K3Renderer.CACHE_VERSION
+    # v5: SMG's Python tokenizer writes nested tool-call argument values as the
+    # checkpoint's encoder does ({"a": 1}), where the earlier binding wrote {"a":1}.
+    CACHE_VERSION = "smg-k3-native-v5-" + K3Renderer.CACHE_VERSION
 
     def __init__(self, source):
         super().__init__(_K3Tokenizer(source))

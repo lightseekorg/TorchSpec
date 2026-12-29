@@ -4,13 +4,6 @@ Thank you for your interest in contributing to TorchSpec! This guide will help y
 
 ## Development Setup
 
-Source installs compile the bundled tokenizer. Install [Rust/rustup](https://rustup.rs/)
-and the pinned toolchain before running the environment installer:
-
-```bash
-rustup toolchain install 1.98.0 --profile minimal
-```
-
 1. Clone the repository and create the conda environment:
 
 ```bash
@@ -32,9 +25,9 @@ Or install into your current environment:
 pip install -e ".[dev]"
 ```
 
-The native SMG extension is bundled automatically. See
-[installation details](docs/smg-tokenization.md#installation) for wheel builds
-and the explicit `dataset.rendering_backend=huggingface` runtime fallback.
+This installs SMG's tokenizer (`smg` on PyPI) as a dependency. See
+[installation details](docs/smg-tokenization.md#installation) and the explicit
+`dataset.rendering_backend=huggingface` runtime fallback.
 
 3. (Optional) Install Flash Attention for full feature support:
 

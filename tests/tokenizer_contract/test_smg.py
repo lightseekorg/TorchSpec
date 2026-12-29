@@ -2,17 +2,16 @@
 
 import copy
 import json
-import os
 import random
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 import torch
-from torchspec_smg import Tokenizer
 
 from tests.tokenizer_contract.support import expected_mask, load_cases, load_manifest
 from torchspec.data.renderers.smg import SmgRenderer
+from torchspec.data.renderers.smg_tokenizer import SmgTokenizer
 from torchspec.data.utils import DataCollatorWithPadding, pack_loss_mask, unpack_loss_mask
 
 MANIFEST = load_manifest()
@@ -22,13 +21,7 @@ ACCEPTED = [(p, c) for p, c in CASES if "reject" not in c]
 
 @pytest.fixture(scope="session")
 def tokenizers(checkpoints):
-    result = {p: Tokenizer(path) for p, path in checkpoints.items()}
-    required_paths = os.environ.get("TORCHSPEC_REQUIRED_ENCODE_PATHS")
-    if required_paths:
-        assert {p: t.encode_path for p, t in result.items()} == json.loads(required_paths), (
-            "Selected encoder silently fell back"
-        )
-    return result
+    return {p: SmgTokenizer(path) for p, path in checkpoints.items()}
 
 
 @pytest.mark.parametrize("profile,case", CASES, ids=[f"{p}-{c['name']}" for p, c in CASES])
@@ -129,7 +122,7 @@ def test_differential_unicode_cache_and_concurrency(
     assert [smg.encode(text) for text in texts] == wanted
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(smg.encode, texts)) == wanted
-    fresh = Tokenizer(checkpoints[profile])
+    fresh = SmgTokenizer(checkpoints[profile])
     assert [fresh.encode(text) for text in reversed(texts)] == list(reversed(wanted))
 
 

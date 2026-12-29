@@ -119,14 +119,6 @@ Override config values directly from the CLI:
 
 ### Quick Setup
 
-Source installs build the bundled Rust tokenizer. Install [Rust/rustup](https://rustup.rs/)
-and select the pinned toolchain first (prebuilt wheels and Docker runtime images
-do not need a compiler):
-
-```bash
-rustup toolchain install 1.98.0 --profile minimal
-```
-
 ```bash
 # Install with vLLM
 ./tools/build_conda.sh 1 vllm
@@ -159,17 +151,16 @@ pip install -e ".[fa]"
 ### Training tokenizer
 
 Supported text profiles (`llama3`, `qwen`, `qwen3-thinking`) and
-Kimi-K3 use SMG's Rust tokenizer in-process by default. Its native extension ships
-in the TorchSpec wheel, and `pip install -e .` builds it automatically. Source
-builds need Rust 1.98.0; prebuilt wheels and our Docker runtime images do not.
+Kimi-K3 use SMG's tokenizer in-process by default, through its Python package
+(`smg` on PyPI), which TorchSpec installs as a dependency. No compiler is needed.
 See [installation details](docs/smg-tokenization.md#installation).
 
 To explicitly use the old tokenizer, set `dataset.rendering_backend: huggingface`
 or pass `dataset.rendering_backend=huggingface` on the CLI. Non-K3 deferred/decode training,
 other templates, and custom renderers retain their existing auto routing. Both built-in
 K3 backends require complete, unformatted conversations; the HF fallback does not
-enable deferred/decode or preformatted/generation-prefix modes. Missing
-SMG bindings and rendering errors never silently change the selected backend.
+enable deferred/decode or preformatted/generation-prefix modes. A missing
+SMG package and rendering errors never silently change the selected backend.
 See [SMG setup, supported paths, and correctness gates](docs/smg-tokenization.md).
 
 ### Backend-Specific Usage

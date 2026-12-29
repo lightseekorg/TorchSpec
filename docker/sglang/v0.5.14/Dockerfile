@@ -1,12 +1,5 @@
 ARG SGLANG_IMAGE=lmsysorg/sglang:v0.5.14-cu130
-FROM ${SGLANG_IMAGE} AS base
-
-# Compile against the runtime base for matching architecture and libc.
-FROM base AS torchspec-builder
-COPY . /tmp/torchspec
-RUN bash /tmp/torchspec/bindings/smg-tokenizer/build-wheel.sh
-
-FROM base AS sglang
+FROM ${SGLANG_IMAGE} AS sglang
 
 WORKDIR /root/
 
@@ -16,14 +9,15 @@ RUN cd /sgl-workspace/sglang && \
     rm /sgl-workspace/sglang.patch && \
     cd python && pip install -e .
 
-# Install this checkout as one wheel, then resolve its Python dependencies.
-COPY --from=torchspec-builder /opt/torchspec-wheels/ /tmp/torchspec-wheels/
-RUN python3 -m pip install --no-cache-dir --no-deps --force-reinstall /tmp/torchspec-wheels/*.whl && \
-    python3 -c "from torchspec_smg import Tokenizer, build_features; assert build_features == 'default'" && \
-    rm -rf /tmp/torchspec-wheels
-
 COPY . /root/torchspec
-RUN python3 -m pip install --no-cache-dir "torchspec[fa]==$(python3 -c 'from importlib.metadata import version; print(version("torchspec"))')"
+# Install the checkout as a regular package; its dependencies include SMG's
+# tokenizer. SMG needs grpcio-health-checking, whose newest release would upgrade
+# the base image's grpcio and protobuf: hold both at the image's versions.
+RUN python3 -m pip freeze | grep -iE '^(grpcio|protobuf)==' > /tmp/base-pins.txt; \
+    python3 -m pip install --no-cache-dir -c /tmp/base-pins.txt "/root/torchspec[fa]" && \
+    rm -f /tmp/base-pins.txt && \
+    rm -rf /root/torchspec/build /root/torchspec/torchspec.egg-info && \
+    python3 -c "import smg.tokenizer"
 
 # TorchSpec's dependency pulls the generic CUDA 12 Mooncake wheel. Replace it
 # with the CUDA 13 wheel that matches this image family.

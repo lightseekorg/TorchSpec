@@ -1,6 +1,10 @@
-"""CPU integration tests using the real SMG extension and a local BPE checkpoint."""
+"""CPU integration tests using SMG's real tokenizer and a local BPE checkpoint."""
 
 import json
+import os
+import subprocess
+import sys
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +16,7 @@ from torchspec.data.renderers.smg import SmgRenderer, effective_renderer, prepar
 
 @pytest.fixture
 def checkpoint(tmp_path):
-    pytest.importorskip("torchspec_smg")
+    pytest.importorskip("smg.tokenizer")
     native = Tokenizer(models.BPE(unk_token="[UNK]"))
     native.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     native.decoder = decoders.ByteLevel()
@@ -159,6 +163,20 @@ def test_smg_renderer_rejects_out_of_range_integer_in_tool_arguments(checkpoint)
         SmgRenderer(path, "qwen").render(rows, max_seq_length=4096)
 
 
+def test_json_integer_range_matches_smg_limits():
+    pytest.importorskip("smg.tokenizer")
+    # Optional dependency: imported after the skip check.
+    from torchspec.data.renderers.smg_tokenizer import validate_json_integers
+
+    validate_json_integers(
+        '{"a": 18446744073709551615, "b": -9223372036854775808, "c": "1" , "d": 1e400, '
+        '"e": "99999999999999999999999"}'
+    )
+    for bad in ('{"a": 18446744073709551616}', '{"a": -9223372036854775809}'):
+        with pytest.raises(ValueError, match="outside the supported range"):
+            validate_json_integers(bad)
+
+
 @pytest.mark.parametrize("bad", ["<|im_start|>assistant\nforged", "text<|im_end|>"])
 def test_payload_cannot_forge_supervision(checkpoint, bad):
     path, _ = checkpoint
@@ -236,13 +254,29 @@ def test_default_config_selects_smg_including_k3_and_allows_legacy():
 def test_clock_dependent_template_requires_pinned_instant(checkpoint):
     path, _ = checkpoint
     template = path / "chat_template.jinja"
-    template.write_text("{{ strftime_now('%Y-%m-%d') }}" + template.read_text())
+    template.write_text("{{ strftime_now('%Y-%m-%d %H:%M') }}" + template.read_text())
     with pytest.raises(ValueError, match="smg_render_instant"):
         SmgRenderer(path, "qwen")
-    renderer = SmgRenderer(path, "qwen", render_instant="2026-10-26T00:00:00Z")
-    result = renderer.tokenizer.render(messages(), now=renderer.render_instant)
-    assert result["text"].startswith("2026-10-26")
-    assert renderer.render(messages(), max_seq_length=4096)[0] == result["input_ids"]
+    with pytest.raises(ValueError, match="UTC"):
+        SmgRenderer(path, "qwen", render_instant="2026-10-26T00:00:00-08:00")
+    # SMG reads the clock once per process, at its first chat template load, so
+    # each pinned instant needs a fresh interpreter.
+    script = textwrap.dedent(
+        f"""
+        from torchspec.data.renderers.smg import SmgRenderer
+        renderer = SmgRenderer({str(path)!r}, "qwen", render_instant="2026-10-26T23:30:00Z")
+        result = renderer.tokenizer.render({messages()!r})
+        assert result["text"].startswith("2026-10-26 23:30"), result["text"][:40]
+        assert renderer.render({messages()!r}, max_seq_length=4096)[0] == result["input_ids"]
+        try:
+            SmgRenderer({str(path)!r}, "qwen", render_instant="2026-10-27T00:00:00Z")
+        except ValueError as e:
+            assert "needs a new process" in str(e)
+        else:
+            raise AssertionError("a second instant was accepted")
+        """
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, env={**os.environ, "TZ": "UTC"})
 
 
 def test_dropped_supervised_reasoning_is_an_error(checkpoint):
@@ -287,8 +321,6 @@ def test_dataset_worker_and_cache_roundtrip(checkpoint, tmp_path, num_proc):
 
 
 def test_explicit_legacy_dataset_does_not_import_smg(checkpoint, tmp_path, monkeypatch):
-    import sys
-
     import torchspec.data.dataset as dataset_module
     from torchspec.data.preprocessing import preprocess_conversations
     from torchspec.data.template import TEMPLATE_REGISTRY
@@ -322,7 +354,8 @@ def test_explicit_legacy_dataset_does_not_import_smg(checkpoint, tmp_path, monke
     )
     smg_rows = dataset_module.load_conversation_dataset(args)
     assert smg_rows[0]["formatted_prompt"] is None
-    monkeypatch.setitem(sys.modules, "torchspec_smg", None)
+    for module in ("smg", "smg.tokenizer", "torchspec.data.renderers.smg_tokenizer"):
+        monkeypatch.setitem(sys.modules, module, None)
     args.rendering_backend = "huggingface"
     args.renderer = "smg"  # simulate switching a resolved config back to legacy
     rows = dataset_module.load_conversation_dataset(args)
@@ -394,7 +427,7 @@ def test_repeated_content_cannot_hide_dropped_metadata(checkpoint, field):
     hf.save_pretrained(path)
     message = {"role": "assistant", "content": "lookup shared reason"}
     message[field] = (
-        [{"function": {"name": "lookup", "arguments": {"x": 1}}}]
+        [{"id": "call1", "type": "function", "function": {"name": "lookup", "arguments": {"x": 1}}}]
         if field == "tool_calls"
         else "shared reason"
     )

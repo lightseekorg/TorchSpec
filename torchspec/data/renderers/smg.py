@@ -26,6 +26,7 @@ errors, not a reason to silently fall back to a different tokenizer.
 """
 
 import hashlib
+import importlib.metadata
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -35,7 +36,9 @@ from packaging.version import Version
 
 from torchspec.data.template import TEMPLATE_REGISTRY
 
-SMG_MIN_BINDING_VERSION = "0.1.4"
+# Qualified release of SMG's Python tokenizer (`smg` on PyPI). Token IDs can
+# change between releases, so the installed version is part of every cache key.
+SMG_MIN_VERSION = "1.18.0"
 
 # Default routing is deliberately bounded to the supported text profiles.
 # Additional templates can still be requested explicitly with backend="smg".
@@ -113,6 +116,37 @@ def effective_renderer(args):
     return "smg-kimi-k3" if is_k3 else "smg"
 
 
+def _installed_smg_version():
+    return importlib.metadata.version("smg")
+
+
+try:
+    # For cache keys only; smg_version() enforces the requirement.
+    INSTALLED_SMG_VERSION = _installed_smg_version()
+except importlib.metadata.PackageNotFoundError:
+    INSTALLED_SMG_VERSION = "missing"
+
+
+def smg_version():
+    """Return the installed SMG version, or raise if it is missing or unqualified.
+
+    Raises:
+        ImportError: SMG is not installed or is older than SMG_MIN_VERSION.
+    """
+    try:
+        version = _installed_smg_version()
+    except importlib.metadata.PackageNotFoundError:
+        version = None
+    if version is None or Version(version) < Version(SMG_MIN_VERSION):
+        found = "is not installed" if version is None else f"{version} is installed"
+        raise ImportError(
+            f"SMG rendering needs smg>={SMG_MIN_VERSION}, but smg {found}; reinstall TorchSpec "
+            "(see docs/smg-tokenization.md), or set dataset.rendering_backend=huggingface to use "
+            "the legacy tokenizer"
+        )
+    return version
+
+
 def prepare_checkpoint(source, revision=None):
     """Resolve once before multiprocessing, and fingerprint actual tokenizer assets.
 
@@ -122,27 +156,13 @@ def prepare_checkpoint(source, revision=None):
 
     Returns:
         A (resolved_path, digest) tuple containing the absolute local checkpoint
-        directory and a SHA-256 fingerprint of the binding version, build features,
-        adapter cache version, and tokenizer asset paths and contents.
+        directory and a SHA-256 fingerprint of the SMG version, adapter cache
+        version, and tokenizer asset paths and contents.
 
     Raises:
-        ImportError: The bundled native binding is missing or older than required.
+        ImportError: SMG is missing or older than SMG_MIN_VERSION.
     """
-    try:
-        # Optional package.
-        from torchspec_smg import __version__ as version  # noqa: PLC0415
-        from torchspec_smg import build_features  # noqa: PLC0415
-
-        if Version(version) < Version(SMG_MIN_BINDING_VERSION):
-            raise ImportError(
-                f"smg-tokenizer {version} is older than the required {SMG_MIN_BINDING_VERSION}"
-            )
-    except ImportError as exc:
-        raise ImportError(
-            f"SMG rendering needs TorchSpec's bundled native binding >={SMG_MIN_BINDING_VERSION}; "
-            "reinstall TorchSpec with its native extension (see docs/smg-tokenization.md), or set "
-            "dataset.rendering_backend=huggingface to use the legacy tokenizer"
-        ) from exc
+    version = smg_version()
 
     root = Path(source)
     if not root.is_dir():
@@ -161,9 +181,7 @@ def prepare_checkpoint(source, revision=None):
                 ],
             )
         )
-    digest = hashlib.sha256(
-        f"smg-tokenizer={version};features={build_features};adapter={SmgRenderer.CACHE_VERSION}".encode()
-    )
+    digest = hashlib.sha256(f"smg={version};adapter={SmgRenderer.CACHE_VERSION}".encode())
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
         if any(part.startswith(".") for part in relative.parts) or not path.is_file():
@@ -197,14 +215,16 @@ def _strings(value):
 
 
 class SmgRenderer:
-    """Render complete text conversations with the bundled SMG tokenizer.
+    """Render complete text conversations with SMG's Python tokenizer.
 
     Assistant supervision is derived from template delimiter spans and aligned
     token offsets. Ambiguous delimiters, native segmented encodings and dropped
     supervised reasoning raise errors rather than selecting another backend.
     """
 
-    CACHE_VERSION = "text-spans-v3-content-preservation"
+    # v4: SMG's Python tokenizer renders through the gateway's request path,
+    # which writes tool definitions in the OpenAI schema's field order.
+    CACHE_VERSION = "text-spans-v4-smg-python"
 
     def __init__(
         self,
@@ -215,8 +235,8 @@ class SmgRenderer:
         include_end_token=True,
         render_instant=None,
     ):
-        # Optional package.
-        from torchspec_smg import Tokenizer  # noqa: PLC0415
+        # Imported here so the legacy backend never loads SMG's Rust runtime.
+        from torchspec.data.renderers.smg_tokenizer import SmgTokenizer  # noqa: PLC0415
 
         self.template = TEMPLATE_REGISTRY.get(chat_template_name)
         self.header = self.template.assistant_header
@@ -225,18 +245,18 @@ class SmgRenderer:
             raise ValueError(
                 "SMG supervision needs a chat_template with assistant_header and end_of_turn_token"
             )
-        self.tokenizer = Tokenizer(source)
-        self.template_kwargs = dict(template_kwargs or {})
-        self.include_end_token = include_end_token
-        self.render_instant = render_instant
         root = Path(source)
         templates = [root / "tokenizer_config.json", *root.rglob("*.jinja")]
         if render_instant is None and any(
             p.is_file() and "strftime_now" in p.read_text() for p in templates
         ):
             raise ValueError(
-                "Clock-dependent SMG templates require dataset.smg_render_instant (RFC3339)"
+                "Clock-dependent SMG templates require dataset.smg_render_instant (RFC3339, UTC)"
             )
+        self.tokenizer = SmgTokenizer(source, render_instant=render_instant)
+        self.template_kwargs = dict(template_kwargs or {})
+        self.include_end_token = include_end_token
+        self.render_instant = render_instant
 
     def render(
         self,
@@ -293,17 +313,6 @@ class SmgRenderer:
                     "SMG training currently accepts text-only string content; for multimodal training "
                     "set dataset.rendering_backend=huggingface"
                 )
-            if not self.tokenizer.raw_tool_call_arguments:
-                for call in message.get("tool_calls") or []:
-                    function = call.get("function", call)
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str):
-                        try:
-                            function["arguments"] = json.loads(arguments)
-                        except json.JSONDecodeError as exc:
-                            raise ValueError(
-                                "Tool arguments must contain valid JSON for this SMG renderer"
-                            ) from exc
         # Delimiter searching is only safe when payloads cannot forge those
         # delimiters. Fail instead of training user/tool text as assistant text.
         delimiters = {self.header.rstrip("\n"), self.end.rstrip("\n")}
@@ -335,9 +344,7 @@ class SmgRenderer:
             ):
                 if key in generation_config:
                     kwargs[key] = generation_config[key]
-        rendered = self.tokenizer.render(
-            messages, tools=tools, template_kwargs=kwargs, now=self.render_instant
-        )
+        rendered = self.tokenizer.render(messages, tools=tools, template_kwargs=kwargs)
         text, ids = rendered["text"], rendered["input_ids"]
         if rendered["segmentwise"]:
             raise ValueError(
@@ -384,9 +391,7 @@ class SmgRenderer:
             if call_index is not None:
                 call = probe[message_index]["tool_calls"][call_index]
                 call.get("function", call)["name"] = marker
-            probe_text = self.tokenizer.render(
-                probe, tools=tools, template_kwargs=kwargs, now=self.render_instant
-            )["text"]
+            probe_text = self.tokenizer.render(probe, tools=tools, template_kwargs=kwargs)["text"]
             turns = probe_text.split(self.header)
             if len(turns) != expected + 1:
                 raise ValueError("SMG metadata probe changed assistant turn boundaries")
