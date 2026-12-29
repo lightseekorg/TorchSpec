@@ -123,7 +123,10 @@ def test_a_capture_needs_no_directory_sync_on_mounts_without_it(tmp_path, storag
             raise OSError(code, "sync")
         real(fd)
 
-    with patch("torchspec.offline.segment_store.os.fsync", fsync):
+    with (
+        patch("torchspec.offline.segment_store.os.fsync", fsync),
+        patch("torchspec.offline.segment_store.logger") as logger,
+    ):
         if code == errno.EIO:
             with pytest.raises(OSError, match="sync"):
                 _open(tmp_path, storage, overwrite=True)
@@ -133,6 +136,10 @@ def test_a_capture_needs_no_directory_sync_on_mounts_without_it(tmp_path, storag
         _append(dataset, "b", "digest-b")
         dataset.close()
     assert OfflineDataset(tmp_path).ids("train") == {"b"}
+    messages = [call.args[0] for call in logger.warning.call_args_list]
+    assert ["cannot sync directories" in text for text in messages] == [True] * (
+        storage == "segment"
+    )
 
 
 @patch("torchspec.offline.dataset.get_target_num_hidden_layers", lambda _args: 36)
