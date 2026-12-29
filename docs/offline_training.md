@@ -245,8 +245,9 @@ python -m torchspec.offline.generate \
 - **A full disk gets no new samples.** When the [disk limits](#disk-space) leave no room on a
   node, its samples go to the other storage nodes, and the capture stops only when none of them
   has room. Before it changes anything, it also stops if a directory of the capture cannot take
-  1 MiB for its plan, or the node that gets `shards.json` has no room for it. An overwrite needs
-  neither where it deletes old data first.
+  1 MiB for its plan, unless an overwrite deletes old data there first. If `shards.json` does not
+  fit at the end, every sample is still saved: free space and run the same command again, which
+  publishes the capture without inference.
 - **Every node with a shard holds a normal offline dataset** plus `shard.json`. The node that ran
   the command gets `shards.json`, which lists every shard and sample, even if it has no shard.
 - **Every storage node must be able to run Mooncake**, because it runs a saver. Otherwise the

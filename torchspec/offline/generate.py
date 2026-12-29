@@ -33,6 +33,7 @@ from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.offline.segment_store import OldDataset
 from torchspec.offline.sharded_capture import (
     MissingShardError,
+    NotPublishedError,
     ShardedCapture,
     ShardSavers,
 )
@@ -102,6 +103,12 @@ def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullErr
     total = sum(len(ids) for ids in input_digests.values())
     # Ray adds the actor's traceback to the message; ``cause`` is the error as it was raised.
     reason = getattr(exc, "cause", exc)
+    if isinstance(reason, NotPublishedError):
+        return DiskFullError(
+            f"The disk is full: all {total} samples are saved in {dataset.root}, but the capture "
+            f"is not published. {reason} Free space, then run the same command again without "
+            "--overwrite: it publishes the capture without inference."
+        )
     return DiskFullError(
         f"The disk is full: {saved} of {total} samples are saved in {dataset.root}. {reason} "
         "To capture the rest, free space or change the limit, then run the same command again "

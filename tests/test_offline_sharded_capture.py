@@ -1683,28 +1683,30 @@ def _record_probes(monkeypatch, refuse=lambda root, size: False):
     return sizes
 
 
-def test_the_node_that_gets_the_index_needs_room_for_it(cluster, monkeypatch):
-    monkeypatch.setattr(sharded_capture, "PROBE_BYTES", 0)  # Only the index counts.
-    sizes = _record_probes(monkeypatch)
-    cluster.capture()
-    driver = cluster.capture_dir(cluster.driver).resolve()
-    rows = json.loads((driver / "shards.json").read_text())["rows"]
-    assert len(json.dumps(rows)) <= sizes[driver] <= 3 * len(json.dumps(rows))
-    assert {size for root, size in sizes.items() if root != driver} == {0}
+def test_a_capture_whose_index_does_not_fit_publishes_on_the_next_run(cluster, monkeypatch):
+    write = sharded_capture.write_shard_index
 
+    def no_room(*args, **kwargs):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
-def test_a_resume_without_room_for_the_index_changes_nothing(cluster, monkeypatch):
-    cluster.capture()
-    cluster.train.extend(_sample(f"new-{i}") for i in range(4))
-    before, driver = cluster.files(), cluster.capture_dir(cluster.driver).resolve()
-    # The plans fit everywhere, but the index does not.
-    _record_probes(
-        monkeypatch, lambda root, size: root == driver and size > sharded_capture.PROBE_BYTES
-    )
-    monkeypatch.setattr(sharded_capture, "INDEX_ROW_BYTES", 1 << 20)
-    with pytest.raises(DiskFullError, match=r"10\.0\.0\.2: No space left on device for the test"):
+    monkeypatch.setattr(sharded_capture, "write_shard_index", no_room)
+    with pytest.raises(
+        DiskFullError,
+        match=r"all 8 samples are saved .*not published\. .*no room "
+        r"for shards\.json .*without inference",
+    ):
         cluster.capture()
-    assert cluster.files() == before
+    monkeypatch.setattr(sharded_capture, "write_shard_index", write)
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert not cluster.inferred
+
+
+def test_an_overwrite_of_a_dataset_that_is_not_sharded_needs_no_room_there(cluster, monkeypatch):
+    cluster.capture(sharded=False)
+    driver = cluster.capture_dir(cluster.driver).resolve()
+    sizes = _record_probes(monkeypatch, lambda root, size: root == driver and size > 0)
+    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
+    assert sizes[driver] == 0
 
 
 def test_an_overwrite_needs_no_room_where_it_deletes_the_old_data_first(cluster, monkeypatch):

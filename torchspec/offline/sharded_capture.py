@@ -23,7 +23,8 @@ import os
 import re
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -198,9 +199,6 @@ def _inspect(output_dir: str) -> dict[str, Any]:
         "address": get_current_node_ip(),
         "has_dataset": (root / "dataset.json").exists(),
         "has_index": (root / SHARD_INDEX_FILE).exists(),
-        "index_bytes": (root / SHARD_INDEX_FILE).stat().st_size
-        if (root / SHARD_INDEX_FILE).exists()
-        else 0,
         # An overwrite leaves an empty journal behind.
         "has_samples": (root / "manifest.jsonl").exists()
         or (journal.exists() and journal.stat().st_size > 0),
@@ -244,8 +242,6 @@ def _check_shard_inputs(
 
 # Room for the plan and dataset files that every home gets, also one without new samples.
 PROBE_BYTES = 1 << 20
-# The most that a row of shards.json takes besides its data id and input digest.
-INDEX_ROW_BYTES = 128
 
 
 def _write_probe(output_dir: str, token: str, shard_id: str, size: int) -> str | None:
@@ -264,10 +260,7 @@ def _write_probe(output_dir: str, token: str, shard_id: str, size: int) -> str |
         if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
             raise
         path.unlink(missing_ok=True)
-        return (
-            f"{exc.strerror} for {size / 2**20:.1f} MiB, so the disk can not hold the plan or "
-            "index of the capture either."
-        )
+        return f"{exc.strerror}, so the disk can not hold the small files of the capture either."
     return None
 
 
@@ -341,7 +334,25 @@ def _plan_revision(output_dir: str) -> str | None:
 
 def _publish_shard(output_dir: str, shard_id: str) -> dict[str, Any]:
     # Opened again, so only what is really on the disk is published.
-    return write_shard(OfflineDataset(output_dir), shard_id)
+    with _no_room_for(SHARD_FILE, output_dir):
+        return write_shard(OfflineDataset(output_dir), shard_id)
+
+
+class NotPublishedError(DiskFullError):
+    """Every sample is saved, but a file that publishes the capture does not fit."""
+
+
+@contextmanager
+def _no_room_for(name: str, output_dir: str) -> Iterator[None]:
+    """Report a full disk while writing ``name`` after every sample is saved."""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        raise NotPublishedError(
+            f"Node {get_current_node_ip()} has no room for {name} in {output_dir}: {exc.strerror}."
+        ) from exc
 
 
 @ray.remote
@@ -489,8 +500,12 @@ class ShardedCapture:
         self.plans = {home: state["plan"] for home, state in found.items() if state["plan"]}
         # Also homes whose plan is damaged, or was already deleted by an interrupted overwrite.
         self.holders = [home for home, state in found.items() if state["holds_shard"]]
-        # A new index replaces this one, so it may use its space.
-        self.index_bytes = found[self.home]["index_bytes"] if self.home in found else 0
+        # An overwrite deletes these first, so they need no room before that.
+        self.old_data = {
+            home
+            for home, state in found.items()
+            if state["holds_shard"] or state["has_dataset"] or state["has_samples"]
+        }
         # A stopped update can leave some homes with an older plan, so use all of them.
         planned = {
             entry[0]: self._entry_home(entry)
@@ -872,7 +887,7 @@ class ShardedCapture:
         members = self._in_order({self.home, *self.shard_ids, *self.storage_homes})
         dropped = [home for home in self.holders if home not in members]
         homes = [*members, *dropped]
-        self._check_local_paths(homes, {home: self._room_needed(home, digests) for home in homes})
+        self._check_local_paths(homes, {home: self._room_needed(home) for home in homes})
         if self.overwrite:
             # All homes, also those that get no shard this time.
             self._lock_old([*members, *dropped])
@@ -969,29 +984,17 @@ class ShardedCapture:
                     "one again."
                 )
 
-    def _room_needed(self, home: Home, digests: dict[str, dict]) -> int:
-        """The bytes that ``home`` needs before any old data is deleted."""
-        if self.overwrite and home in self.holders:
+    def _room_needed(self, home: Home) -> int:
+        """The bytes that ``home`` needs before any old data is deleted.
+
+        Not the size of the index: if the driver's node has no room for it at the end, every
+        sample is saved, and the same command publishes them without inference.
+        """
+        if self.overwrite and home in self.old_data:
             return 0  # Its old data goes first.
         if home not in self.shard_ids and home not in self.storage_homes and home != self.home:
             return 0  # It only loses its plan and index.
-        if home != self.home:
-            return PROBE_BYTES
-        # Every sample of the capture gets a row in the index: the saved ones and the new ones.
-        rows = {
-            (split, data_id): digest
-            for split in digests
-            for data_id, digest in digests[split].items()
-        }
-        for split, saved in self.saved.items():
-            rows.update(
-                {(split, data_id): None for data_id in saved if (split, data_id) not in rows}
-            )
-        index = sum(
-            INDEX_ROW_BYTES + len(json.dumps(data_id)) + len(json.dumps(digest))
-            for (_split, data_id), digest in rows.items()
-        )
-        return PROBE_BYTES + max(0, index - (0 if self.overwrite else self.index_bytes))
+        return PROBE_BYTES
 
     def _check_local_paths(self, homes: list[Home], room: dict[Home, int]) -> None:
         """Refuse homes that share their files: with another node, or with another home.
@@ -1065,7 +1068,8 @@ class ShardedCapture:
                 shard["path"] = home[1]  # Training finds the others at its own path.
         shards = sorted(published.values(), key=lambda shard: shard["shard_id"])
         order = [data_id for split in ("train", "eval") for data_id in digests[split]]
-        index = write_shard_index(self.output_dir, shards, order, revision=self.revision)
+        with _no_room_for(SHARD_INDEX_FILE, self.output_dir):
+            index = write_shard_index(self.output_dir, shards, order, revision=self.revision)
         return {split: len(index.rows(split)) for split in ("train", "eval")}
 
 
