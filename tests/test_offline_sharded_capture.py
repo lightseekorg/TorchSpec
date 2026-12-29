@@ -1690,12 +1690,13 @@ def test_a_capture_whose_index_does_not_fit_publishes_on_the_next_run(cluster, m
         raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
     monkeypatch.setattr(sharded_capture, "write_shard_index", no_room)
-    with pytest.raises(
-        DiskFullError,
-        match=r"all 8 samples are saved .*not published\. .*no room "
-        r"for shards\.json .*without inference",
-    ):
+    message = r"all 8 samples are saved .*not published\. .*no room for shards\.json .*without --overwrite"
+    with pytest.raises(DiskFullError, match=message):
         cluster.capture()
+    # A run that only publishes says the same if the disk is still full.
+    with pytest.raises(DiskFullError, match=message):
+        cluster.capture()
+    assert not cluster.inferred
     monkeypatch.setattr(sharded_capture, "write_shard_index", write)
     assert cluster.capture() == {"train": 6, "eval": 2}
     assert not cluster.inferred

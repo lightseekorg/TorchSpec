@@ -396,7 +396,10 @@ def materialize(
                 ray.get(controller.shutdown.remote())
                 counts = {split: len(ids) for split, ids in saved.items()}
                 if sharded:  # The run that saved the last sample may have stopped before this.
-                    counts = dataset.publish(input_digests)
+                    try:
+                        counts = dataset.publish(input_digests)
+                    except DiskFullError as exc:
+                        raise _disk_full_report(dataset, input_digests, exc) from exc
                 logger.info("Offline dataset at %s is already complete: %s", output_dir, counts)
                 return counts
 
