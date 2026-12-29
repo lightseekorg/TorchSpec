@@ -60,12 +60,19 @@ def _write_all(fd: int, chunk: Any, offset: int) -> None:
         offset += written
 
 
-def _sync_dir(path: Path) -> None:
+def _sync_dir(path: Path) -> bool:
+    """Make new and deleted names in ``path`` durable; False if the filesystem cannot do that."""
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
+    except OSError as exc:
+        # Some network mounts can only sync files.
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        return False
     finally:
         os.close(fd)
+    return True
 
 
 def _lock_journal(fd: int, root: Path) -> None:
@@ -118,12 +125,7 @@ def _delete_manifest(root: Path) -> None:
     the old samples as its own.
     """
     (root / "manifest.jsonl").unlink(missing_ok=True)
-    try:
-        _sync_dir(root)
-    except OSError as exc:
-        # Some network mounts cannot sync a directory, and pt storage may be on one.
-        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
-            raise
+    _sync_dir(root)
 
 
 def lock_dataset(root: Path) -> int:
@@ -336,7 +338,12 @@ class SegmentStore:
             if self._journal_end < self._journal_size:
                 os.ftruncate(fd, self._journal_end)
             os.fsync(fd)
-            _sync_dir(self.root)
+            if not _sync_dir(self.root):
+                logger.warning(
+                    "The filesystem of %s cannot sync directories; if its server crashes, new "
+                    "files may be lost",
+                    self.root,
+                )
             self._segments_dir_fd = os.open(self.segments_dir, os.O_RDONLY)
         except BaseException:
             os.close(fd)
