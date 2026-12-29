@@ -141,7 +141,7 @@ Key hyperparameters in `configs/sglang_qwen3_8b_dflash.yaml`:
 | `dflash_l1_loss_alpha` | 0.9 | Weight of the L1 distillation loss |
 | `save_interval` | 1000 | Checkpoint every N steps |
 
-Expected throughput: **~5 step/s** (~15 samples/sec) on 4x H100.
+Expected throughput: **~5 step/s** (~15 samples/sec) on 4x H100, measured with cross-entropy only. Distillation makes a step slower; see [DFlash-Specific Parameters](#dflash-specific-parameters).
 
 ### Resume from Checkpoint
 
@@ -154,13 +154,15 @@ python -m torchspec.train_entry \
 
 The trainer reads `latest_checkpointed_iteration.txt` and resumes from that step, restoring model weights, optimizer state, LR scheduler, and RNG state.
 
+The loss weights come from the config, not from the checkpoint. The example configs used cross-entropy only before they switched to distillation. To resume such a run unchanged, add `training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0`.
+
 ---
 
 ## Monitoring
 
 | Metric | Healthy | Problem |
 |--------|---------|---------|
-| step time | ~1.0 s/step | >2 s/step |
+| step time | ~1.0 s/step with cross-entropy only | >2 s/step |
 | loss | Decreasing (10 -> 3 over epoch 1). This is the unweighted cross-entropy, also with distillation | Flat or increasing |
 | accuracy | Increasing (0 -> 0.25 over epoch 1) | Stuck at 0 |
 | data_time | <0.7 s | >1 s consistently |
@@ -322,7 +324,7 @@ a draft that is already good. It is off by default and needs `dataset.eval_data_
 |-------|---------|-----|
 | Missing RDMA libs | `ImportError: libibverbs.so.1` | Install system libs (see Prerequisites) |
 | Slow training (3x expected) | step time >3 s | Set `TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS=ATEN,TRITON` |
-| OOM on A100 40GB | CUDA out of memory | Use H100/A100 80GB, reduce `max_seq_length` / `dflash_num_anchors`, or turn distillation off with `training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0` |
+| OOM on A100 40GB | CUDA out of memory | Use H100/A100 80GB, or reduce `max_seq_length` / `dflash_num_anchors`. Turning distillation off with `training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0` also saves memory, but is not enough alone with 512 anchors |
 | Loss stuck at ~10 | No convergence after 500 steps | Check data format, ensure conversations have assistant turns |
 | `No module named 'sglang'` | Import error | Install SGLang (Step 2) |
 | HF cache miss in Ray workers | Model re-downloads on each step | Set `HF_HOME` env var before launching |
