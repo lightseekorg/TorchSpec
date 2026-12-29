@@ -317,12 +317,12 @@ def _validate_offline_config(config: DictConfig) -> None:
         if not shard_dirs:
             raise ValueError("inference.offline.shard_dirs must name at least one directory")
         for directory in shard_dirs:
-            # Not expanded here: every node resolves "~" against its own home.
             if not Path(str(directory)).expanduser().is_absolute():
                 raise ValueError(
                     f"inference.offline.shard_dirs must hold absolute paths, got {directory!r}"
                 )
-        if len({str(Path(str(directory))) for directory in shard_dirs}) != len(shard_dirs):
+        # Expanded like torchspec.offline.generate does, so "~/disk" and its full path are one.
+        if len({Path(str(directory)).expanduser() for directory in shard_dirs}) != len(shard_dirs):
             raise ValueError("inference.offline.shard_dirs lists a directory more than once")
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:

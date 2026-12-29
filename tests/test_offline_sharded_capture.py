@@ -2346,6 +2346,7 @@ def test_an_overwrite_replaces_the_shards_in_every_directory(cluster):
         (["/disk0/capture", "capture"], "absolute paths"),
         (["/disk0/capture", "/disk0/capture"], "more than once"),
         (["/disk0/capture", "/disk0/capture/"], "more than once"),
+        (["~/disk0", str(Path("~/disk0").expanduser())], "more than once"),
     ],
 )
 def test_shard_directories_are_checked_with_the_config(directories, message):
