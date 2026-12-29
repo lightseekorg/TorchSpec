@@ -55,7 +55,7 @@ training:
 
 inference:
   inference_engine_type: trtllm
-  store_last_hidden_states: false
+  store_last_hidden_states: true  # Only distillation reads it, but a capture can then switch to it.
   inference_num_gpus: 4
   inference_num_gpus_per_engine: 1
   inference_num_gpus_per_node: 4

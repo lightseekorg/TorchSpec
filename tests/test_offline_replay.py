@@ -456,11 +456,13 @@ class _FragmentStore:
         self.fragments.pop(key, None)
 
 
-def _vllm_sample():
+def _vllm_sample(last=True):
     from torchspec.training.data_fetcher import TrainSample
 
     seq_len, hidden_size = 5, 3
-    layers = {3: "hidden_states", 31: "hidden_states", 64: "last_hidden_states"}
+    layers = {3: "hidden_states", 31: "hidden_states"}
+    if last:
+        layers[64] = "last_hidden_states"
     fragments = {
         f"key_layer{layer}": {
             "hidden_states": torch.randn(seq_len, hidden_size).to(torch.bfloat16),
@@ -491,6 +493,8 @@ def _vllm_sample():
             ],
         },
     )
+    if not last:
+        del sample.tensor_shapes["last_hidden_states"], sample.tensor_dtypes["last_hidden_states"]
     return sample, fragments
 
 
@@ -506,13 +510,16 @@ def _make_saving_actor(dataset, store, sample):
     return actor
 
 
+@pytest.mark.parametrize("last", [False, True])
 @pytest.mark.parametrize("first", [False, True])
 @pytest.mark.parametrize("storage", ["pt", "segment"])
-def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, storage, first):
+def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(
+    tmp_path, storage, first, last
+):
     """``first`` is the sample that waits in memory while an overwrite deletes the old data."""
     from torchspec.training.data_fetcher import MooncakeDataset
 
-    sample, fragments = _vllm_sample()
+    sample, fragments = _vllm_sample(last)
     sample.metadata["source"] = "x" * 10_000  # More than the alignment of a segment hides.
     dataset = OfflineDataset(
         tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage
@@ -539,9 +546,13 @@ def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, s
     trainer = MooncakeDataset(Queue(), _FragmentStore(fragments), torch.device("cpu"))
     streamed = trainer._load_from_mooncake(sample)
     assert sorted(trainer.mooncake_store.removed) == sorted(fragments)
-    for name in ("input_ids", "hidden_states", "last_hidden_states"):
+    assert record["hidden_states"].shape == sample.tensor_shapes["hidden_states"]
+    for name in ("input_ids", "hidden_states", "last_hidden_states")[: 2 + last]:
         assert record[name].dtype == streamed[name].dtype
         assert torch.equal(record[name], streamed[name]), name
+    if not last:
+        assert record.get("last_hidden_states") is None
+        assert streamed.get("last_hidden_states") is None
 
 
 def test_saving_actor_removes_vllm_fragments_when_the_write_fails():

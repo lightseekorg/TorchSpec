@@ -12,7 +12,7 @@ Use offline training if:
 - you train several draft models, or tune one, on the same data and target model.
 
 Use online training, as in the [other examples](../README.md), if the hidden states do not fit on
-your disks, or if you train on the data only once. The bundled 1,000 samples take about 6 GB with
+your disks, or if you train on the data only once. The bundled 1,000 samples take about 7 GB with
 Qwen3-8B. Longer samples, more layers and larger models need more.
 
 ## Before you start

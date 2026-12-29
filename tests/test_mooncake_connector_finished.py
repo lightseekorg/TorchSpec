@@ -30,6 +30,7 @@ def _scheduler_connector() -> MooncakeHiddenStatesConnector:
     connector._pp_size = 2
     connector._layer_ids = [2, 46, 90, 93]
     connector._num_target_layers = 93
+    connector._store_last_hidden_states = True
     return connector
 
 
@@ -295,6 +296,60 @@ def test_build_connector_meta_includes_layer_manifest_for_tp():
         {"layer_id": 90, "mooncake_key": "req_layer90", "role": "hidden_states"},
         {"layer_id": 93, "mooncake_key": "req_layer93", "role": "last_hidden_states"},
     ]
+
+
+def test_build_connector_meta_without_last_hidden_states():
+    connector = _scheduler_connector()
+    connector._layer_ids = [2, 46, 90]
+    connector.num_hidden_states = 3
+    connector._store_last_hidden_states = False
+
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="req", prompt_token_ids=[10, 20, 30])]
+        )
+    )
+
+    metadata = connector._req_metadata["req"]
+    assert metadata["tensor_shapes"] == {"hidden_states": (3, 24), "input_ids": (3,)}
+    assert metadata["tensor_dtypes"].keys() == metadata["tensor_shapes"].keys()
+    assert [entry["role"] for entry in metadata["pp_layer_manifest"]] == ["hidden_states"] * 3
+
+
+@pytest.mark.parametrize(
+    ("store_last", "layer_ids", "valid"),
+    [
+        (True, [2, 93], True),
+        (True, [2, 90], False),
+        (False, [2, 90], True),
+        (False, [2, 93], False),
+        (False, [2, 94], False),
+    ],
+)
+def test_the_last_layer_must_agree_with_the_setting(monkeypatch, store_last, layer_ids, valid):
+    monkeypatch.setenv("MOONCAKE_MASTER_SERVER", "localhost:1")
+    extra = {"store_last_hidden_states": store_last}
+    draft = SimpleNamespace(hf_config=SimpleNamespace(eagle_aux_hidden_state_layer_ids=layer_ids))
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(draft_model_config=draft),
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=extra.get),
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 8, get_total_num_hidden_layers=lambda: 93
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        cache_config=SimpleNamespace(block_size=16),
+    )
+
+    def base_init(self, vllm_config, role, kv_cache_config):
+        self._vllm_config = vllm_config
+
+    monkeypatch.setattr(MooncakeHiddenStatesConnector.__mro__[1], "__init__", base_init)
+    if valid:
+        connector = MooncakeHiddenStatesConnector(vllm_config, role=None)
+        assert connector._num_training_layers == len(layer_ids) - store_last
+    else:
+        with pytest.raises(ValueError, match="aux layer id"):
+            MooncakeHiddenStatesConnector(vllm_config, role=None)
 
 
 def test_response_metadata_holds_plain_lists():

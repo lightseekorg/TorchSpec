@@ -425,6 +425,7 @@ class TestConnectorFailClosed:
         connector._tp_rank = 0
         connector._pp_rank = 0
         connector._pp_size = 1
+        connector._store_last_hidden_states = True
         return connector
 
     def test_missing_master_is_rejected_at_construction(self, monkeypatch):
@@ -540,6 +541,7 @@ class TestAuxLayerIdResolution:
         pp_size: int = 1,
         attn_res_block_size: int | None = None,
         architecture: str = "MockForCausalLM",
+        store_last_hidden_states: bool = True,
     ) -> list[int]:
         """Drive ``VllmEngine.init()`` with heavy deps stubbed and return
         the resolved ``aux_hidden_state_layer_ids``."""
@@ -560,6 +562,7 @@ class TestAuxLayerIdResolution:
         args.vllm_pp_size = pp_size
         args.vllm_nnodes = 1
         args.vllm_mem_fraction_static = None
+        args.store_last_hidden_states = store_last_hidden_states
 
         engine = VllmEngine.__new__(VllmEngine)
         engine.args = args
@@ -630,6 +633,13 @@ class TestAuxLayerIdResolution:
         """Sanity: a mid-layer post-layer id N maps to vllm capture index N+1."""
         result = self._run_init(monkeypatch, num_hidden_layers=36, aux_layers=[10])
         assert result == [11, 36]
+
+    @pytest.mark.parametrize("aux_layers", [[1, 9, 33], [1, 9, 33, 35]])
+    def test_no_final_layer_without_last_hidden_states(self, monkeypatch, aux_layers):
+        result = self._run_init(
+            monkeypatch, 36, aux_layers=aux_layers, store_last_hidden_states=False
+        )
+        assert result == [2, 10, 34]
 
 
 class TestAttnResStageBoundary:
