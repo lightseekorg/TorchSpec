@@ -51,11 +51,13 @@ training:
   dflash_block_size: 16
   dflash_num_anchors: 512
   dflash_loss_decay_gamma: 7.0
+  dflash_ce_loss_alpha: 0.1
+  dflash_l1_loss_alpha: 0.9  # Distill from the target. Needs inference.store_last_hidden_states.
   dflash_num_target_layers: 5
 
 inference:
   inference_engine_type: trtllm
-  store_last_hidden_states: true  # Only distillation reads it, but a capture can then switch to it.
+  store_last_hidden_states: true
   inference_num_gpus: 4
   inference_num_gpus_per_engine: 1
   inference_num_gpus_per_node: 4

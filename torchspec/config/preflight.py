@@ -57,7 +57,11 @@ from torchspec.models.draft.dspark import DSparkConfig
 from torchspec.models.draft.moe import refuse_moe_serving
 from torchspec.models.ops.anchors import validate_anchor_trim
 from torchspec.models.ops.loss import validate_dflash_loss_weights, validate_dspark_loss_weights
-from torchspec.offline.dataset import check_training_capture, configure_offline_args
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    check_training_capture,
+    configure_offline_args,
+)
 from torchspec.offline.shards import (
     SHARD_INDEX_FILE,
     ShardIndex,
@@ -875,6 +879,58 @@ def _configure_dflash_capture(
     return derived_sources
 
 
+def _reads_last_hidden_states(args: argparse.Namespace, draft_model_config: Any) -> bool:
+    """Whether the training objective needs the target's last hidden states."""
+    if isinstance(draft_model_config, DSparkConfig):
+        return float(getattr(args, "dspark_l1_loss_alpha", 0.9)) > 0.0 or (
+            bool(getattr(draft_model_config, "enable_confidence_head", False))
+            and float(getattr(args, "dspark_confidence_head_alpha", 1.0)) > 0.0
+        )
+    if isinstance(draft_model_config, DFlashConfig):
+        return float(getattr(args, "dflash_l1_loss_alpha", 0.0)) > 0.0
+    return True  # EAGLE3, also without a config: the launch then generates one.
+
+
+def _check_captured_last_hidden_states(
+    dataset: OfflineDataset | ShardIndex, args: argparse.Namespace, draft_model_config: Any
+) -> list[str]:
+    """Reject a capture without the last hidden states that training needs; return warnings."""
+    recorded = (dataset.metadata.get("capture") or {}).get("store_last_hidden_states")
+    # The V4.1 trainer reads them whatever the loss weights are.
+    needed = isinstance(draft_model_config, DeepseekV41DraftConfig) or _reads_last_hidden_states(
+        args, draft_model_config
+    )
+    if recorded or not needed:
+        return []
+    help_text = "Capture again with inference.store_last_hidden_states=true"
+    if isinstance(draft_model_config, DFlashConfig) and not isinstance(
+        draft_model_config, DSparkConfig
+    ):
+        help_text += (
+            ", or train without distillation: "
+            "training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0"
+        )
+    if isinstance(dataset, ShardIndex):
+        return [
+            f"Offline dataset {dataset.root} may lack the last hidden states that the training "
+            f"objective needs. Its samples are on other nodes, so this is not checked. {help_text}."
+        ]
+    # The recorded setting is not enough: older versions captured the layer with vLLM whatever it
+    # was, and did not always record it. A capture that a newer version resumed has the layer in
+    # the first samples only.
+    evaluated = dataset.rows("eval")
+    dp_size = max(int(getattr(args, "dp_size", None) or 1), 1)
+    evaluated = evaluated[: len(evaluated) // dp_size * dp_size]  # Replay leaves out the rest.
+    for rows in (dataset.rows("train"), evaluated):
+        for row in (*rows[:1], *rows[-1:]):
+            if dataset.load(row).get("last_hidden_states") is None:
+                raise ValueError(
+                    f"Offline dataset {dataset.root} has samples without the last hidden states, "
+                    f"which the training objective needs. {help_text}."
+                )
+    return []
+
+
 def _validate_dflash_family_objective(
     args: argparse.Namespace, draft_model_config: Any, *, algo: str
 ) -> None:
@@ -902,8 +958,7 @@ def _validate_dflash_family_objective(
             conf_alpha,
             has_confidence_head=enable_confidence_head,
         )
-        needs_last_hidden = l1_alpha > 0.0 or (enable_confidence_head and conf_alpha > 0.0)
-        if needs_last_hidden and not store_last_hidden_states:
+        if _reads_last_hidden_states(args, draft_model_config) and not store_last_hidden_states:
             raise ValueError(
                 "DSpark L1/confidence losses require target last_hidden_states; set "
                 "inference.store_last_hidden_states=true in the run config."
@@ -1423,6 +1478,9 @@ def validate_offline_dataset_config(
     configure_offline_args(offline_dataset, args)
     capture_warnings = check_training_capture(
         offline_dataset, args, local_files_only=not allow_remote_target_config
+    )
+    capture_warnings += _check_captured_last_hidden_states(
+        offline_dataset, args, draft_model_config or getattr(args, "draft_model_config_obj", None)
     )
     if warnings is not None:
         warnings.extend(capture_warnings)

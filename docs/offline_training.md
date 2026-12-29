@@ -34,9 +34,9 @@ leaves 10 GiB of the disk [free](#disk-space).
 Materialization resumes by default. Add `--overwrite` to
 [replace an existing output directory](#replace-a-capture).
 
-Keep `inference.store_last_hidden_states=true`, the default, when you capture. DFlash needs the
-last hidden states only for distillation, but without them you would have to capture again to
-switch to it.
+Keep `inference.store_last_hidden_states=true`, the default, when you capture. The
+example configs distill from the target, which needs the last hidden states. To train on a capture
+without them, set `training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0`.
 
 ### 2. Train from the saved data
 

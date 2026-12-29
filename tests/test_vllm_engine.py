@@ -729,10 +729,14 @@ class TestDeepseekV41:
         engine.aux_hidden_state_layer_ids = [37, 38, 39, 40]
         engine._is_deepseek_v41 = is_v41
         engine.args = types.SimpleNamespace(
-            target_model_path="mock-model", vllm_extra_args={"swa_bounded_replay": True}
+            target_model_path="mock-model",
+            vllm_extra_args={"swa_bounded_replay": True},
+            store_last_hidden_states=is_v41,
         )
         engine._init_engine(1, 1, 1, 0.8, None)
         assert llm.call_args.kwargs["swa_bounded_replay"] is not is_v41
+        connector = llm.call_args.kwargs["kv_transfer_config"]["kv_connector_extra_config"]
+        assert connector == {"store_last_hidden_states": is_v41}
 
 
 # =============================================================================
