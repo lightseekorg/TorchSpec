@@ -127,7 +127,7 @@ the file would:
 
 Both are in GiB. Free space is read again for every file, because other processes may write to
 the same disk. If the disk still fills up while a file is being written, the capture stops in
-the same way, but may lose the samples of the last unfinished batch.
+the same way, but may lose the samples of the last two batches.
 
 The capture then exits with an error that says how many samples are saved and why it stopped.
 Those samples stay valid. Free some space or change the setting, then run the same command

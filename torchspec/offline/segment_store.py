@@ -327,10 +327,13 @@ class SegmentStore:
             if path.stat().st_size < end:
                 raise SegmentFormatError(f"Offline segment is truncated: {path}")
 
-    def open_writer(self) -> None:
-        """Take the writer lock, which :meth:`close` releases."""
+    def _check_not_failed(self) -> None:
         if self._failed:
             raise RuntimeError(f"An earlier write to {self.root} failed; reopen it to continue")
+
+    def open_writer(self) -> None:
+        """Take the writer lock, which :meth:`close` releases."""
+        self._check_not_failed()
         if self._journal_fd is not None:
             return
         self.segments_dir.mkdir(exist_ok=True)
@@ -439,6 +442,7 @@ class SegmentStore:
 
     def commit(self) -> None:
         """Make every appended record durable."""
+        self._check_not_failed()  # Records of a failed commit are no longer pending.
         self._start_commit()
         self._finish_commit()
 

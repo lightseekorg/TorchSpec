@@ -427,8 +427,9 @@ def test_a_failed_commit_in_the_background_is_reported(tmp_path, slow_sync, then
         _append(dataset, 1) if then == "append" else getattr(dataset, then)()
 
     if then != "close":
-        with pytest.raises(RuntimeError, match="reopen"):
-            _append(dataset, 1)
+        for call in (lambda: _append(dataset, 1), dataset.flush):
+            with pytest.raises(RuntimeError, match="reopen"):
+                call()
         dataset.close()  # Reported already.
     slow_sync.error = None
     assert OfflineDataset(tmp_path).count("train") == 0
