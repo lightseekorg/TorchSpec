@@ -2353,13 +2353,15 @@ def test_a_link_that_points_elsewhere_later_does_not_change_the_owner(cluster, o
     assert cluster.files() == before
 
 
-@pytest.mark.parametrize("damage", ["unreadable", "damaged plan"])
+@pytest.mark.parametrize("damage", ["unreadable", "damaged plan", "plan naming another output"])
 def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(cluster, damage):
     """Nothing shows that it no longer holds a shard of the capture, or where it is."""
     cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
     denied, inspect = _shard_dir(cluster, "n3", 0).resolve(), sharded_capture._inspect
     if damage == "damaged plan":
         (denied / "shard_plan.json").write_text("{")
+    if damage == "plan naming another output":  # Damaged otherwise, so it shows nothing.
+        (denied / "shard_plan.json").write_text(json.dumps({"output": "~/elsewhere"}))
 
     def inspect_(output_dir):
         if damage == "unreadable" and sharded_capture._root(output_dir) == denied:
@@ -2373,6 +2375,20 @@ def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(c
     ):
         cluster.capture(storage="segment", args=args, overwrite=True)
     assert cluster.files() == before
+
+
+def test_an_overwrite_passes_over_a_left_out_directory_that_holds_an_older_capture(cluster):
+    """Plans from before shard directories belong to the capture at their own directory."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
+    for node in cluster.nodes:
+        path = _shard_dir(cluster, node, 0) / "shard_plan.json"
+        plan = json.loads(path.read_text())
+        del plan["output"]
+        path.write_text(json.dumps(plan))
+    kept = {path: data for path, data in cluster.files().items() if "disk0" in path.parts}
+    args = {"offline_shard_dirs": SHARD_DIRS[1:]}
+    assert cluster.capture(storage="segment", args=args, overwrite=True) == {"train": 6, "eval": 2}
+    assert {path: cluster.files().get(path) for path in kept} == kept
 
 
 def test_a_copy_of_a_shard_does_not_hide_the_directory_it_was_copied_from(cluster):

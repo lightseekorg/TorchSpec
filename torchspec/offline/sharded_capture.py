@@ -623,8 +623,8 @@ class ShardedCapture:
         kept = {}
         for shard, home in wanted.items():
             state = found.get(home)
-            # A damaged plan names no capture: only another one's plan shows that it is not ours.
-            if state is None or (state["holds_shard"] and (state["is_ours"] or not state["owner"])):
+            # Only an intact plan of another capture shows that a directory is not ours.
+            if state is None or (state["holds_shard"] and (state["is_ours"] or not state["plan"])):
                 kept[shard] = unlisted[shard]
         return kept
 
