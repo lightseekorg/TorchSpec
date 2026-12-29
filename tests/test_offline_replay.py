@@ -24,6 +24,7 @@ from torchspec.offline.dataset import (
     OfflineDataset,
     configure_offline_args,
 )
+from torchspec.offline.disk_budget import NoRoomError
 from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.segment_store import segment_layout
 from torchspec.offline.shards import write_shard, write_shard_index
@@ -553,6 +554,42 @@ def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(
     if not last:
         assert record.get("last_hidden_states") is None
         assert streamed.get("last_hidden_states") is None
+
+
+def test_a_saver_without_room_leaves_the_vllm_fragments_to_another_one(tmp_path):
+    """vLLM sends every sample as layer fragments, so a refused sample is read from them twice."""
+    from torchspec.training.data_fetcher import MooncakeDataset
+
+    sample, fragments = _vllm_sample()
+    store = _FragmentStore(fragments)  # Drops a fragment once a saver removes it.
+    full = _make_saving_actor(MagicMock(), store, sample)
+    full.node, full.no_room, full.held = "10.0.0.1 (/disk0)", None, {}
+    full.dataset.append.side_effect = NoRoomError("There are 5.0 GiB free.")
+    full.dataset.ids.return_value = set()
+
+    reason = "Node 10.0.0.1 (/disk0): There are 5.0 GiB free."
+    assert full.save_if_room("train", sample, "digest") == reason
+    assert store.removed == []
+    # Later samples are refused without being read, and stay too.
+    later, _ = _vllm_sample()
+    later.data_id = "train-2"
+    assert full.save_if_room("train", later, "digest") == reason
+    assert full.dataset.append.call_count == 1 and store.removed == []
+
+    dataset = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=True, storage="segment"
+    )
+    other = _make_saving_actor(dataset, store, sample)
+    other.node, other.no_room, other.held = "10.0.0.1 (/disk1)", None, {}
+    assert other.save_if_room("train", sample, "digest") is True
+    assert sorted(store.removed) == sorted(fragments)
+    dataset.close()
+
+    record = OfflineDataset(tmp_path).load("train-1")
+    trainer = MooncakeDataset(Queue(), _FragmentStore(fragments), torch.device("cpu"))
+    streamed = trainer._load_from_mooncake(sample)
+    for name in ("input_ids", "hidden_states", "last_hidden_states"):
+        assert torch.equal(record[name], streamed[name]), name
 
 
 def test_saving_actor_removes_vllm_fragments_when_the_write_fails():

@@ -363,7 +363,9 @@ def materialize(
                 )
             if any(ids.keys() - dataset.ids(split) for split, ids in input_digests.items()):
                 try:
-                    dataset.check_disk()  # before writing anything or loading the target model
+                    # Before writing anything or loading the target model. The savers of a
+                    # sharded capture skip full disks, so it stops only if all of them are.
+                    dataset.check_disk(each=False) if sharded else dataset.check_disk()
                 except DiskFullError as exc:
                     raise _disk_full_report(dataset, input_digests, exc) from exc
         elif sharded:

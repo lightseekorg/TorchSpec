@@ -23,6 +23,7 @@ import re
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -449,6 +450,8 @@ class ShardedCapture:
         self.saved: dict[str, set[str]] = {"train": set(), "eval": set()}
         # Tokens stand in for bytes: with one model and one set of layers they are proportional.
         self.tokens: Counter[Home] = Counter()
+        # Storage home -> why it had no room for new samples when the disks were last checked.
+        self.no_room: dict[Home, str] = {}
 
         found = self._own(self._inspect([output_dir, *self.shard_dirs]))
         self.plans = {home: state["plan"] for home, state in found.items() if state["plan"]}
@@ -801,15 +804,23 @@ class ShardedCapture:
     def holds_all(self, digests: dict[str, dict]) -> bool:
         return all(digests[split].keys() <= self.saved[split] for split in digests)
 
-    def check_disk(self, new_bytes: int = 0) -> None:
-        """Raise ``DiskFullError`` that names every storage home without room for new samples."""
+    def check_disk(self, new_bytes: int = 0, *, each: bool = True) -> None:
+        """Find the storage homes without room for new samples.
+
+        Raise ``DiskFullError`` that names them if there is one and ``each`` is true, as an
+        overwrite needs, or if no storage home has room. Otherwise the savers skip them.
+        """
         calls = {
             home: (home[1], self.options, self.overwrite, new_bytes) for home in self.storage_homes
         }
         problems = _run_on_homes(_disk_problem, calls)
-        full = [f"Node {self._where(home)}: {text}" for home, text in problems.items() if text]
-        if full:
-            raise DiskFullError(" ".join(full))
+        self.no_room = {
+            home: f"Node {self._where(home)}: {text}" for home, text in problems.items() if text
+        }
+        if self.no_room and (each or len(self.no_room) == len(self.storage_homes)):
+            raise DiskFullError(" ".join(self.no_room.values()))
+        for home, text in self.no_room.items():
+            logger.warning("%s It gets no new samples.", text)
 
     def begin(self, digests: dict[str, dict]) -> None:
         """Give every storage home a shard and withdraw the index, unless every sample is saved.
@@ -990,8 +1001,31 @@ class ShardedCapture:
         return {split: len(index.rows(split)) for split in ("train", "eval")}
 
 
+@dataclass
+class _Save:
+    """A sample on its way to the saver of ``home``. ``sample`` is None for the first one of an
+    overwrite, which that saver already holds in memory."""
+
+    home: Home
+    split: str
+    data_id: str
+    seq_len: int
+    sample: Any = None
+    digest: str | None = None
+    engine_nodes: list[str] = field(default_factory=list)
+
+
 class ShardSavers:
     """One saving actor per storage home, and the choice of which one saves a sample.
+
+    A sample goes to a home on a node of its engine, if there is one, and among those to the one
+    that holds the fewest tokens. A home whose saver already has its share of the pending samples
+    is passed over while another one has not, so a slower disk gets fewer samples instead of
+    holding up the others.
+
+    A saver whose disk limits leave no room says so and keeps the sample in Mooncake. Its home then
+    gets no new samples, and the sample goes to another home, on another node if need be. The
+    capture stops only when no home has room.
 
     At most ``max_pending`` samples wait for all savers together. A limit per saver would leave
     the others idle whenever one engine delivers a batch.
@@ -1006,7 +1040,9 @@ class ShardSavers:
         self.capture = capture
         self.queues = queues
         self.max_pending = max_pending
-        self.pending: list = []
+        self.pending: dict[Any, _Save] = {}  # Ray reference of a save -> what it saves
+        self.backlog: Counter[Home] = Counter()  # samples on their way to the saver of each home
+        self.full: dict[Home, str] = dict(capture.no_room)  # home -> why it gets no new samples
         # Kept here and sent with each sample, because the whole dataset can be large.
         self.digests = digests
         runtime_env = {"env_vars": get_torchspec_env_vars()}
@@ -1021,7 +1057,7 @@ class ShardSavers:
             )
             for home in capture.storage_homes
         }
-        self.first: tuple[Home, str, int] | None = None  # home, data id and length of a sample
+        self.first: _Save | None = None  # the first sample of an overwrite
         try:
             if capture.overwrite:
                 ray.get([saver.counts.remote() for saver in self.savers.values()])
@@ -1051,7 +1087,9 @@ class ShardSavers:
         # Samples can share an id. The saver of the first one drops the others.
         if data_id in self.capture.owners:
             return self.capture.owners[data_id]
-        homes = self.capture.storage_homes
+        homes = [home for home in self.capture.storage_homes if home not in self.full]
+        if not homes:
+            raise DiskFullError(" ".join(self.full.values()))
         # In the order of the engine's nodes, which breaks ties.
         near = [
             home
@@ -1059,7 +1097,14 @@ class ShardSavers:
             for home in homes
             if self.capture.addresses[home[0]] == address
         ]
-        return min(near or homes, key=self.capture.tokens.__getitem__)
+        candidates = near or homes
+        share = max(1, self.max_pending // len(candidates))
+
+        def load(home: Home) -> tuple[int, int]:
+            busy = self.backlog[home] >= share
+            return (self.backlog[home] if busy else 0), self.capture.tokens[home]
+
+        return min(candidates, key=load)
 
     def wait_for_slot(self) -> None:
         """Wait until fewer than ``max_pending`` samples are not saved yet.
@@ -1067,46 +1112,75 @@ class ShardSavers:
         A save that failed is reported here, also below the limit.
         """
         if self.pending:
-            done, self.pending = ray.wait(self.pending, num_returns=len(self.pending), timeout=0)
-            ray.get(done)
+            done, _ = ray.wait(list(self.pending), num_returns=len(self.pending), timeout=0)
+            self._settle(done)
         while len(self.pending) >= self.max_pending:
-            done, self.pending = ray.wait(self.pending)
-            ray.get(done)
+            done, _ = ray.wait(list(self.pending))
+            self._settle(done)
+
+    def _settle(self, done: list) -> None:
+        """Take finished saves off the list; send each sample that found no room elsewhere."""
+        saves = [self.pending.pop(ref) for ref in done]
+        for save in saves:
+            self.backlog[save.home] -= 1
+        for save, result in zip(saves, ray.get(done), strict=True):
+            if isinstance(result, str):
+                self._refused(save, result)
+
+    def _refused(self, save: _Save, reason: str) -> None:
+        if save.home not in self.full:
+            self.full[save.home] = reason
+            logger.warning("%s It gets no new samples.", reason)
+        if self.capture.owners.get(save.data_id) == save.home:
+            del self.capture.owners[save.data_id]
+            self.capture.tokens[save.home] -= save.seq_len
+        self._send(save.split, save.sample, save.digest, save.engine_nodes)
 
     def save_from_queue(self, split: str) -> None:
         """Hand the next sample to its saver. Call ``wait_for_slot`` before dispatching it."""
-        home, sample, digest = self._next_sample(split)
-        self._assign(home, str(sample.data_id), sample.tensor_shapes["input_ids"][-1])
-        self.pending.append(self.savers[home].save.remote(split, sample, digest))
+        self._send(split, *self._next_sample(split))
+
+    def _send(self, split: str, sample, digest: str | None, engine_nodes: list[str]) -> None:
+        data_id = str(sample.data_id)
+        home = self._choose(data_id, engine_nodes)
+        seq_len = sample.tensor_shapes["input_ids"][-1]
+        save = _Save(home, split, data_id, seq_len, sample, digest, engine_nodes)
+        self._assign(save)
+        self.pending[self.savers[home].save_if_room.remote(split, sample, digest)] = save
 
     def receive_first(self, split: str) -> int:
         """Load the next sample into the memory of its saver; return the space it needs."""
-        home, sample, digest = self._next_sample(split)
-        self.first = home, str(sample.data_id), sample.tensor_shapes["input_ids"][-1]
+        sample, digest, engine_nodes = self._next_sample(split)
+        data_id = str(sample.data_id)
+        home = self._choose(data_id, engine_nodes)
+        self.first = _Save(home, split, data_id, sample.tensor_shapes["input_ids"][-1])
         return ray.get(self.savers[home].receive.remote(split, sample, digest))
 
     def save_first(self) -> None:
         """Let all savers open the new shards, and save the sample from :meth:`receive_first`."""
         ray.get([s.open.remote(self.capture.metadata[home]) for home, s in self.savers.items()])
         self._check_started()
-        self._assign(*self.first)
-        self.pending.append(self.savers[self.first[0]].save_received.remote())
+        self._assign(self.first)
+        # Every home had room for it right before the delete, so it is saved, not refused.
+        self.pending[self.savers[self.first.home].save_received.remote()] = self.first
 
-    def _next_sample(self, split: str) -> tuple[Home, Any, str | None]:
-        """Take a sample from the queue; return its home, the sample and its digest."""
+    def _next_sample(self, split: str) -> tuple[Any, str | None, list[str]]:
+        """Take a sample from the queue; return it, its digest and the nodes of its engine."""
         sample = self.queues[split].get()
         sample.metadata = dict(sample.metadata or {})
         engine_nodes = sample.metadata.pop(ENGINE_NODES, None) or []
-        data_id = str(sample.data_id)
-        return self._choose(data_id, engine_nodes), sample, self.digests[split].get(data_id)
+        return sample, self.digests[split].get(str(sample.data_id)), engine_nodes
 
-    def _assign(self, home: Home, data_id: str, seq_len: int) -> None:
-        if data_id not in self.capture.owners:
-            self.capture.owners[data_id] = home
-            self.capture.tokens[home] += seq_len
+    def _assign(self, save: _Save) -> None:
+        self.backlog[save.home] += 1
+        if save.data_id not in self.capture.owners:
+            self.capture.owners[save.data_id] = save.home
+            self.capture.tokens[save.home] += save.seq_len
 
     def flush(self) -> None:
-        ray.get(self.pending)
+        while self.pending:
+            done, _ = ray.wait(list(self.pending), num_returns=len(self.pending))
+            self._settle(done)
         ray.get([saver.flush.remote() for saver in self.savers.values()])
 
     def close(self) -> None:

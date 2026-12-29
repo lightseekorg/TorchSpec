@@ -13,7 +13,7 @@ import ray
 import torch
 
 from torchspec.offline.dataset import OfflineDataset, tensors_to_save
-from torchspec.offline.disk_budget import DiskFullError
+from torchspec.offline.disk_budget import DiskFullError, NoRoomError
 from torchspec.offline.segment_format import record_extent
 from torchspec.ray.ray_actor import RayActor
 from torchspec.training.data_fetcher import (
@@ -69,6 +69,9 @@ class OfflineSavingActor:
         self.dataset: OfflineDataset | None = None
         self.received: dict[str, Any] | None = None
         self.queues = {}
+        # Why :meth:`save_if_room` refuses new samples, and the ids it held then.
+        self.no_room: str | None = None
+        self.held: dict[str, set[str]] = {}
         if dataset_metadata is not None:
             self.open(dataset_metadata)
         try:
@@ -124,6 +127,23 @@ class OfflineSavingActor:
         with self._fetch(split, sample, input_digest) as record:
             return self.dataset.append(**record)
 
+    @_name_full_node
+    def save_if_room(self, split: str, sample: TrainSample, input_digest: str | None) -> bool | str:
+        """Like :meth:`save`, but if the disk limits leave no room, say why instead.
+
+        The sample then stays in Mooncake for another saver. So do all later new samples,
+        because one that still fits beside the last file could share its id with a refused one.
+        """
+        if self.no_room is not None and str(sample.data_id) not in self.held[split]:
+            return self.no_room
+        try:
+            with self._fetch(split, sample, input_digest, keep_on=NoRoomError) as record:
+                return self.dataset.append(**record)
+        except NoRoomError as exc:
+            self.no_room = f"Node {self.node}: {exc}" if self.node is not None else str(exc)
+            self.held = {split: self.dataset.ids(split) for split in ("train", "eval")}
+            return self.no_room
+
     def receive(self, split: str, sample: TrainSample, input_digest: str | None) -> int:
         """Keep one sample in memory for :meth:`save_received`; return the space it takes in a segment.
 
@@ -156,9 +176,16 @@ class OfflineSavingActor:
 
     @contextlib.contextmanager
     def _fetch(
-        self, split: str, sample: TrainSample, input_digest: str | None
+        self,
+        split: str,
+        sample: TrainSample,
+        input_digest: str | None,
+        keep_on: type[BaseException] | tuple[()] = (),
     ) -> Iterator[dict[str, Any]]:
-        """Read a sample from Mooncake as arguments for ``append``, and delete it there after."""
+        """Read a sample from Mooncake as arguments for ``append``, and delete it there after.
+
+        It stays in Mooncake if ``keep_on`` is raised.
+        """
         if not sample.data_id:
             raise ValueError("Offline saving requires TrainSample.data_id")
         dtypes = {
@@ -174,6 +201,7 @@ class OfflineSavingActor:
             "input_digest": input_digest,
         }
         manifest = metadata.get("vllm_pp_layer_manifest")
+        keep = False
         if manifest is not None:
             # Replay writes one packed object, so a saved manifest would send
             # the trainer to fragments that no longer exist.
@@ -184,8 +212,12 @@ class OfflineSavingActor:
                     self.store, sample, manifest, dtypes, torch.device("cpu")
                 )
                 yield record
+            except keep_on:
+                keep = True
+                raise
             finally:
-                remove_vllm_layer_fragments(self.store, manifest)
+                if not keep:
+                    remove_vllm_layer_fragments(self.store, manifest)
             return
         output = self.store.get(
             key=sample.mooncake_key,
@@ -196,12 +228,16 @@ class OfflineSavingActor:
         try:
             record["tensors"] = output.to_tensor_dict()
             yield record
+        except keep_on:
+            keep = True
+            raise
         finally:
-            self.store.remove_eagle3_tensors(
-                sample.mooncake_key,
-                has_last_hidden_states="last_hidden_states" in sample.tensor_shapes,
-                has_target="target" in sample.tensor_shapes,
-            )
+            if not keep:
+                self.store.remove_eagle3_tensors(
+                    sample.mooncake_key,
+                    has_last_hidden_states="last_hidden_states" in sample.tensor_shapes,
+                    has_target="target" in sample.tensor_shapes,
+                )
 
     def counts(self) -> dict[str, int]:
         if self.dataset is None:  # Nothing can be saved before the old data is deleted.

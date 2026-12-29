@@ -12,7 +12,7 @@ from omegaconf import OmegaConf
 from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.offline import disk_budget, segment_store
 from torchspec.offline.dataset import OfflineDataset
-from torchspec.offline.disk_budget import GIB, DiskBudget, DiskFullError
+from torchspec.offline.disk_budget import GIB, DiskBudget, DiskFullError, NoRoomError
 
 SEGMENT = 8192  # holds two of the records below
 COUNT = 7
@@ -262,6 +262,29 @@ def test_an_overwrite_on_a_disk_without_free_space_is_refused(tmp_path, monkeypa
     assert _saved(tmp_path) == COUNT
 
 
+@pytest.mark.parametrize("budget", ["reserve", "limit"])
+def test_a_refused_file_leaves_the_dataset_usable(tmp_path, monkeypatch, budget):
+    """A sharded capture keeps a refused sample for another disk, and saves later ones here."""
+    disk = _Disk(tmp_path, size=6 * SEGMENT)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
+    if budget == "reserve":
+        budget = DiskBudget(reserve_gb=4 * SEGMENT / GIB)
+    else:
+        budget = DiskBudget(limit_gb=2 * SEGMENT / GIB)
+    dataset = _open(tmp_path, budget)
+    for index in range(4):
+        _append(dataset, index)
+    for _ in range(2):  # Asked again, it refuses again, and writes nothing.
+        with pytest.raises(NoRoomError):
+            _append(dataset, 4)
+    assert _used(tmp_path) == 2 * SEGMENT
+    assert dataset.ids("train") == {"0", "1", "2", "3"}
+
+    dataset.flush()
+    dataset.close()
+    assert _saved(tmp_path) == 4
+
+
 @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
 @pytest.mark.parametrize(
     ("function", "target"),
@@ -298,9 +321,11 @@ def test_a_disk_that_fills_during_a_write_keeps_the_commits(
         return real(fd, *args)
 
     monkeypatch.setattr(segment_store.os, function, full)
-    with pytest.raises(DiskFullError, match=os.strerror(code)):
+    with pytest.raises(DiskFullError, match=os.strerror(code)) as error:
         _append(dataset, 2)
         dataset.flush()
+    # Part of the sample may be on the disk, so no other disk may take it in its place.
+    assert not isinstance(error.value, NoRoomError)
     dataset.close()
     monkeypatch.setattr(segment_store.os, function, real)
 

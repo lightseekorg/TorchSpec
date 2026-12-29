@@ -239,7 +239,12 @@ python -m torchspec.offline.generate \
 - **The output must be an absolute path on local disk**, and it is the same on every node. The
   capture stops if two nodes see the same files there.
 - **Each sample is saved once**, on the node whose engine produced it. If that engine spans
-  several nodes, the sample goes to the one of them that has stored the least.
+  several nodes, the sample goes to the one of them that has stored the least. A saver that
+  already has its share of the samples waiting to be saved is passed over while another one has
+  not, so a slow disk does not hold up the others.
+- **A full disk gets no new samples.** When the [disk limits](#disk-space) leave no room on a
+  node, its samples go to the other storage nodes, and the capture stops only when none of them
+  has room.
 - **Every node with a shard holds a normal offline dataset** plus `shard.json`. The node that ran
   the command gets `shards.json`, which lists every shard and sample, even if it has no shard.
 - **Every storage node must be able to run Mooncake**, because it runs a saver. Otherwise the
@@ -265,7 +270,8 @@ one of these, not both:
   'inference.offline.storage_node_ips=[10.0.0.5,10.0.0.6]'
 ```
 
-Each sample then goes to the listed node that has stored the least, wherever it was produced. All
+Each sample then goes to the listed node that has stored the least, wherever it was produced,
+unless that node's saver is behind, as above. All
 listed nodes must be in the Ray cluster when the inference GPUs are ready, and one without a GPU
 needs a Mooncake build that loads without CUDA, such as `mooncake-transfer-engine-non-cuda`. The capture stops before
 it writes or deletes anything if an entry matches no node, or if two entries match the same one.
@@ -300,6 +306,9 @@ node gets a shard in each of them, with a saver of its own:
   a directory that it leaves out, or that its node cannot read. A resume needs every shard, so
   keep them all; to drop a directory when you replace the capture with `--overwrite`, delete it
   on its nodes first.
+- **A full directory gets no new samples.** They go to the other directories on the same node,
+  and to other nodes only when all of these are full. Training then reads the later samples from
+  fewer disks.
 - A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
   none of this.
 
@@ -315,9 +324,12 @@ storage backend, and the checks described above cover the samples on all nodes.
   with a shard. If one of those disks has no free space at all, which `pt` storage does not
   prevent, first free a few megabytes there outside the capture directory.
 - **The [disk limits](#disk-space) apply to each shard directory on its own.** With two
-  directories on one disk or quota, `disk_limit_gb` allows twice as much there. If a `segment`
-  capture has no room in one of them, it stops and names it. Free space there, or continue with
-  other storage nodes.
+  directories on one disk or quota, `disk_limit_gb` allows twice as much there. A `segment`
+  capture with no room in one of them goes on with the others, and gives a warning that names
+  it. It stops when none has room, and says how many samples are saved. Free space, or list
+  other storage nodes, then run the same command again.
+- **`--overwrite` needs room on every storage node.** Otherwise it deletes nothing and names the
+  nodes without room.
 - **`--overwrite` also deletes the shards on nodes that no longer store samples.** It gives a
   warning for a shard that it cannot reach. It [deletes nothing](#replace-a-capture) before every
   node with old data is locked and the first new sample has arrived. All of these nodes must stay
