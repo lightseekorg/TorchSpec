@@ -158,8 +158,8 @@ class OfflineTrainingConfig:
     # Replay workers per node that holds data: the node that starts training, or every node with
     # a shard. With two, one can read from disk while the other copies into Mooncake.
     num_engines: int = 2
-    # Format torchspec.offline.generate writes: "pt" or "segment". Training detects it.
-    storage_backend: str = "pt"
+    # Format torchspec.offline.generate writes: "segment" or "pt". Training detects it.
+    storage_backend: str = "segment"
     # Checksum tensor data when capturing to "segment" and verify it on every load. Off by
     # default because it slows down both.
     checksum: bool = False

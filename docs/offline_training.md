@@ -28,7 +28,8 @@ python -m torchspec.offline.generate \
 ```
 
 This runs Qwen3-8B with SGLang on one GPU. The config uses the bundled sample
-dataset and produces 1,000 replay samples. Expect the output to use about 6 GB.
+dataset and produces 1,000 replay samples. Expect the output to use about 6 GB. The capture also
+leaves 10 GiB of the disk [free](#disk-space).
 
 Materialization resumes by default. Add `--overwrite` to
 [replace an existing output directory](#replace-a-capture).
@@ -82,14 +83,14 @@ a dataset uses, so its config does not need this setting.
 
 | `inference.offline.storage_backend` | Files | Use it for |
 |---|---|---|
-| `pt` (default) | One `.pt` file per sample | Small captures that are cheap to repeat |
-| `segment` | Files of about 1 GiB that each hold many samples | Captures that are large or slow to repeat |
+| `segment` (default) | Files of about 1 GiB that each hold many samples | Almost every capture |
+| `pt` | One `.pt` file per sample | Small captures whose files you want to open with `torch.load` |
 
 ```bash
 python -m torchspec.offline.generate \
   --config configs/sglang_qwen3_8b_dflash.yaml \
-  --output outputs/qwen3-8b-dflash-offline-segment \
-  inference.offline.storage_backend=segment \
+  --output outputs/qwen3-8b-dflash-offline-pt \
+  inference.offline.storage_backend=pt \
   inference.inference_num_gpus=1 \
   inference.inference_num_gpus_per_node=1
 ```
@@ -108,6 +109,10 @@ With `segment`:
 
 The format is chosen when the output directory is created. To switch an existing
 directory, capture again with `--overwrite` or to a new path.
+
+Older versions of TorchSpec used `pt` by default. Training still reads those captures. To add
+samples to one, set `inference.offline.storage_backend=pt`; without it, the capture stops and
+leaves the old samples as they are.
 
 Do not start two captures on the same directory. With `segment`, a file lock refuses the
 second one. Some network mounts have no locks, or apply them only within one node, such
@@ -220,7 +225,6 @@ python -m torchspec.offline.generate \
   --config configs/sglang_qwen3_8b_dflash.yaml \
   --output /local_disk/qwen3-8b-dflash-offline \
   inference.offline.shard_across_nodes=true \
-  inference.offline.storage_backend=segment \
   inference.inference_num_gpus=16 \
   inference.inference_num_gpus_per_node=8
 ```

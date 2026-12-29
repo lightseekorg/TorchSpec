@@ -104,8 +104,11 @@ def test_offline_dataset_round_trip_and_resume(tmp_path):
     assert "input_ids_cpu" not in record
 
 
-def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path):
-    writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path, storage):
+    writer = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
+    )
     tensors = _tensors()
     tensors["last_hidden_states"] = None
 
@@ -115,6 +118,7 @@ def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path):
         tensors=tensors,
         packed_loss_mask=None,
     )
+    writer.close()
 
     record = OfflineDataset(tmp_path).load("dflash-1")
     assert set(record) >= {"input_ids", "hidden_states"}
@@ -848,7 +852,7 @@ def test_training_rejects_a_capture_of_other_layers_before_starting_ray(tmp_path
         create=True,
         last_hidden_states_prenorm=False,
         capture=capture_settings(_args(tmp_path)),
-    )
+    ).close()
     args = _args(tmp_path, inference_engine_type="offline", draft_model_config_obj=MagicMock())
 
     def resolve_layers(args, _config):

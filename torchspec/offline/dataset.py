@@ -56,7 +56,7 @@ class OfflineDataset:
         create: bool = False,
         last_hidden_states_prenorm: bool | None = None,
         overwrite: bool = False,
-        storage: str = "pt",
+        storage: str = "segment",
         checksum: bool = False,
         capture: dict[str, Any] | None = None,
         disk: DiskBudget | None = None,
