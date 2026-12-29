@@ -109,8 +109,8 @@ def test_segment_records_equal_pt_records(tmp_path):
                     assert record[name] == value
 
 
-def test_pt_is_the_default_and_its_layout_is_unchanged(tmp_path):
-    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+def test_the_layout_of_pt_is_unchanged(tmp_path):
+    dataset = _create(tmp_path, storage="pt")
     _append(dataset, 0)
 
     assert json.loads((tmp_path / "dataset.json").read_text()) == {
@@ -765,9 +765,22 @@ def test_storage_backend_must_match_an_existing_dataset(tmp_path):
     assert _create(tmp_path, storage="pt", overwrite=True).count("train") == 0
 
 
+def test_the_default_storage_does_not_mix_with_an_old_pt_capture(tmp_path):
+    old = _create(tmp_path, storage="pt")
+    _append(old, 0)
+    old.close()
+    files = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    default = OmegaConf.structured(Config).inference.offline.storage_backend
+    with pytest.raises(ValueError, match="storage_backend=pt to add to it"):
+        _create(tmp_path, storage=default)
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files
+    assert OfflineDataset(tmp_path).count("train") == 1
+
+
 def test_config_rejects_an_unknown_storage_backend():
     config = OmegaConf.structured(Config)
-    assert config.inference.offline.storage_backend == "pt"
+    assert config.inference.offline.storage_backend == "segment"
     _validate_offline_config(config)
 
     config.inference.offline.storage_backend = "zip"

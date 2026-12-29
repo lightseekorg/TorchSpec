@@ -36,7 +36,6 @@ Capture the hidden states with one GPU:
 python -m torchspec.offline.generate \
   --config configs/sglang_qwen3_8b_dflash.yaml \
   --output outputs/qwen3-8b-offline \
-  inference.offline.storage_backend=segment \
   inference.inference_num_gpus=1 \
   inference.inference_num_gpus_per_node=1
 ```
@@ -105,7 +104,6 @@ python -m torchspec.offline.generate \
   --config configs/sglang_qwen3_8b_dflash.yaml \
   --output /local_disk/qwen3-8b-offline \
   inference.offline.shard_across_nodes=true \
-  inference.offline.storage_backend=segment \
   inference.inference_num_gpus=16 \
   inference.inference_num_gpus_per_node=8
 ```
@@ -120,7 +118,6 @@ python -m torchspec.offline.generate \
   --output /local_disk/qwen3-8b-offline \
   inference.offline.shard_across_nodes=true \
   'inference.offline.storage_node_ips=[10.0.0.5,10.0.0.6]' \
-  inference.offline.storage_backend=segment \
   inference.inference_num_gpus=16 \
   inference.inference_num_gpus_per_node=8
 ```
