@@ -146,7 +146,7 @@ def _read_shard_files(root: Path) -> dict[str, Any]:
     owner = plan.get("output")
     return {
         "plan": plan if _is_plan(plan) else None,
-        "owner": owner if isinstance(owner, str) else None,
+        "owner": owner if isinstance(owner, str) and owner else None,  # "" names no capture.
         "damage": "; ".join(damage),
         "holds_shard": bool(files),
         "identified": bool(ids),
@@ -582,8 +582,9 @@ class ShardedCapture:
             if state["owner"] is None and directory != self.output_dir and state["damage"]:
                 if home in used:
                     raise ValueError(
-                        f"{where} holds a shard that cannot be used: {state['damage']}. Delete "
-                        "it, or list another shard directory."
+                        # It may hold the only copy of its samples, so nothing says to delete it.
+                        f"{where} holds a shard that cannot be used: {state['damage']}. Restore "
+                        "the file to keep its samples, or list another shard directory."
                     )
                 self.passed_over.setdefault(self.addresses[node], []).append(
                     f"{where} holds damaged files: {state['damage']}."

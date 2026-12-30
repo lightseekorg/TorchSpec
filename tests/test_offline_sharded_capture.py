@@ -2385,18 +2385,21 @@ def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(c
     assert "10.0.0.3" in unsure and "delete" not in unsure
 
 
-def test_a_listed_directory_whose_plan_lost_its_output_path_is_damaged(cluster):
+@pytest.mark.parametrize("output", [None, ""])
+def test_a_listed_directory_whose_plan_lost_its_output_path_is_damaged(cluster, output):
     """Not a capture from before shard directories at that directory: its shards name places."""
     cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
     path = _shard_dir(cluster, "n3", 0) / "shard_plan.json"
     plan = json.loads(path.read_text())
     del plan["output"]
-    path.write_text(json.dumps(plan))
+    path.write_text(json.dumps(plan if output is None else {**plan, "output": output}))
     cluster.train.append(_sample("t6"))
     before = cluster.files()
-    with pytest.raises(ValueError, match=r"10\.0\.0\.3 holds a shard that cannot be used: "):
+    message = r"10\.0\.0\.3 holds a shard that cannot be used: .*Restore the file"
+    with pytest.raises(ValueError, match=message) as error:
         cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
     assert cluster.files() == before
+    assert "delete" not in str(error.value).lower()  # It may hold the only copy of its samples.
 
 
 @pytest.mark.parametrize("old", [True, False])
