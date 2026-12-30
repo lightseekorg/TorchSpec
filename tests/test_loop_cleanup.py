@@ -934,7 +934,10 @@ def test_an_unhealthy_last_step_does_not_hide_why_training_stops(
     assert inference.saved_steps == saved_steps
     assert [call.args[1] for call in rotate.call_args_list] == rotations
     failed_save.assert_not_called()
-    assert unhealthy.called == stopped
+    # The skill's grep looks for the class name.
+    assert ["TrainingUnhealthy" in call.args[0] for call in unhealthy.call_args_list] == (
+        [True] if stopped else []
+    )
 
 
 @pytest.mark.parametrize("grad_norm", [1.0, float("nan")], ids=["saved", "skipped"])

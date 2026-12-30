@@ -467,7 +467,7 @@ def training_loop(
                                 except eval_utils.TrainingCollapsed:
                                     raise  # More samples would not help this run.
                                 except TrainingUnhealthy as unhealthy:
-                                    logger.error(f"The last step was also unhealthy. {unhealthy}")
+                                    logger.error(f"TrainingUnhealthy: {unhealthy}")
                                 except Exception:
                                     logger.exception(
                                         f"Failed to save or evaluate the final checkpoint at step "
