@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -48,7 +49,7 @@ from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 from torchspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
 from torchspec.models.dspark import DSparkModel
 from torchspec.offline.dataset import OfflineDataset
-from torchspec.offline.shards import ShardIndex
+from torchspec.offline.shards import ShardIndex, write_shard, write_shard_index
 from torchspec.train_entry import parse_config
 from torchspec.training import checkpoint
 
@@ -401,6 +402,97 @@ def test_training_needs_a_capture_with_the_last_hidden_states(
         with pytest.raises(ValueError, match="without the last hidden states") as error:
             _check_captured_last_hidden_states(dataset, args, draft)
         assert ("dflash_l1_loss_alpha=0.0" in str(error.value)) is (draft is DFLASH)
+
+
+def _sharded_capture_here(tmp_path, last):
+    capture = {
+        "target_model_path": "t",
+        "aux_hidden_states_layers": [1],
+        "store_last_hidden_states": False,
+    }
+    shards = []
+    for number in range(2):
+        dataset = OfflineDataset(
+            tmp_path / f"disk{number}",
+            create=True,
+            last_hidden_states_prenorm=True,
+            capture=capture,
+        )
+        dataset.append(
+            "train",
+            data_id=f"train-{number}",
+            tensors={
+                "input_ids": torch.arange(4),
+                "hidden_states": torch.zeros(4, 2),
+                "last_hidden_states": torch.zeros(4, 2) if last else None,
+            },
+            packed_loss_mask="1,3",
+        )
+        dataset.close()
+        shards.append(
+            {
+                **write_shard(OfflineDataset(dataset.root), f"shard-0{number}"),
+                "path": str(dataset.root),
+            }
+        )
+    return write_shard_index(tmp_path / "out", shards, ["train-0", "train-1"], revision="r")
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_training_checks_a_sharded_capture_whose_shards_are_all_here(tmp_path, last):
+    """With inference.offline.shard_dirs alone, the shards are all on the node that trains."""
+    index = _sharded_capture_here(tmp_path, last)
+    args = SimpleNamespace(dflash_l1_loss_alpha=0.9)
+    if last:
+        assert _check_captured_last_hidden_states(index, args, DFLASH) == []
+    else:
+        with pytest.raises(ValueError, match="without the last hidden states"):
+            _check_captured_last_hidden_states(index, args, DFLASH)
+
+
+def test_training_stops_at_the_first_sample_of_a_sharded_capture_without_the_layer(
+    tmp_path, monkeypatch
+):
+    """Samples can be large, so each is loaded and checked before the next one."""
+    index, loaded, load = _sharded_capture_here(tmp_path, False), [], OfflineDataset.load
+    monkeypatch.setattr(
+        OfflineDataset, "load", lambda self, *a, **k: loaded.append(a) or load(self, *a, **k)
+    )
+    with pytest.raises(ValueError, match="without the last hidden states"):
+        _check_captured_last_hidden_states(index, SimpleNamespace(dflash_l1_loss_alpha=0.9), DFLASH)
+    assert len(loaded) == 1
+
+
+def test_training_holds_no_sample_while_it_loads_the_next(tmp_path, monkeypatch):
+    """A tensor of a segment record keeps the whole record in memory."""
+    index, live, load = _sharded_capture_here(tmp_path, True), [], OfflineDataset.load
+
+    def tracked(self, *args, **kwargs):
+        assert not [ref for ref in live if ref() is not None], "an earlier sample is still held"
+        sample = load(self, *args, **kwargs)
+        live.append(weakref.ref(sample["last_hidden_states"]))
+        return sample
+
+    monkeypatch.setattr(OfflineDataset, "load", tracked)
+    assert (
+        _check_captured_last_hidden_states(index, SimpleNamespace(dflash_l1_loss_alpha=0.9), DFLASH)
+        == []
+    )
+    assert len(live) == 2
+
+
+def test_training_warns_if_a_sample_is_missing_from_its_local_shard(tmp_path, monkeypatch):
+    """Replay explains it; preflight does not check what it cannot read."""
+    index = _sharded_capture_here(tmp_path, True)
+
+    def missing(self, data_id):
+        raise KeyError(data_id)
+
+    monkeypatch.setattr(OfflineDataset, "load", missing)
+    warnings = _check_captured_last_hidden_states(
+        index, SimpleNamespace(dflash_l1_loss_alpha=0.9), DFLASH
+    )
+    assert len(warnings) == 1 and "'train-0' is missing from its shard" in warnings[0]
 
 
 def test_training_warns_about_a_sharded_capture_it_cannot_read(tmp_path):

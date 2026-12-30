@@ -154,10 +154,11 @@ def not_locked_by_others(root: Path, *, is_locked: bool = False) -> Iterator[Non
             os.close(fd)
 
 
-def clear_dataset(root: Path, fd: int | None = None) -> None:
+def clear_dataset(root: Path, fd: int | None = None, last: tuple[str, ...] = ()) -> None:
     """Delete the contents of a dataset unless another process is writing segments to it.
 
-    ``fd`` is the result of an earlier :func:`lock_dataset`, and stays open.
+    ``fd`` is the result of an earlier :func:`lock_dataset`, and stays open. The files named in
+    ``last`` go after all others, so an interrupted delete leaves them if it leaves anything.
 
     The journal is emptied but stays: it carries the writer lock, and with a new file, two
     processes could each hold a lock on the same dataset.
@@ -178,8 +179,10 @@ def clear_dataset(root: Path, fd: int | None = None) -> None:
         for path in root.iterdir():
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
-            elif path.name != JOURNAL_FILE:
+            elif path.name != JOURNAL_FILE and path.name not in last:
                 path.unlink()
+        for name in last:
+            (root / name).unlink(missing_ok=True)
     finally:
         if own_fd is not None:
             os.close(own_fd)
@@ -229,9 +232,10 @@ class OldDataset:
             )
         self._check_disk(new_bytes)
 
-    def clear(self) -> None:
+    def clear(self, last: tuple[str, ...] = ()) -> None:
+        """Delete the old data; ``last`` as for :func:`clear_dataset`."""
         self.deleting = True
-        clear_dataset(self.root, self._fd)
+        clear_dataset(self.root, self._fd, last)
         self.cleared = True
 
     def check_empty(self) -> None:

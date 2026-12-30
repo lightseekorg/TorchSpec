@@ -174,6 +174,11 @@ class OfflineTrainingConfig:
     # selector stands for every node with these Ray labels.
     storage_node_ips: Optional[list[str]] = None
     storage_node_selectors: Optional[list[dict[str, str]]] = None
+    # Absolute directories, the same on every storage node, that each hold one shard of a
+    # sharded capture, for example one per local disk. The index stays at the output path.
+    # Setting it makes the capture sharded; without shard_across_nodes the driver's node
+    # stores the shards. Unset, each storage node has one shard at the output path.
+    shard_dirs: Optional[list[str]] = None
 
 
 @dataclass

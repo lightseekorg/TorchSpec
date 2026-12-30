@@ -1,6 +1,7 @@
 """Tests for a capture that writes one shard to the local disk of every node."""
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -8,16 +9,19 @@ import shutil
 from argparse import Namespace
 from collections import Counter
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 # Skips where Mooncake cannot be imported. CI runs this file with -p tests.mooncake_cpu_stubs.
 pytest.importorskip("mooncake.store", exc_type=ImportError)
 
+from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.controller import inference_manager, training_controller
 from torchspec.inference import factory
 from torchspec.offline import dataset as offline_dataset
@@ -133,6 +137,14 @@ class _Cluster:
         for node, args in calls.items():
             with self.on(node):
                 results[node] = function(*args)
+        return results
+
+    def _run_on_homes(self, function, calls):
+        assert not self.unusable & {node for node, _directory in calls}
+        results = {}
+        for home, args in calls.items():
+            with self.on(home[0]):
+                results[home] = function(*args)
         return results
 
     def _try_on_nodes(self, function, nodes, *args):
@@ -298,7 +310,7 @@ class _Cluster:
                 OfflineSavingActor=saver_class,
                 _ShardLock=lock_class,
                 _on_node=lambda node: {"node": node},
-                _run_on_nodes=self._run_on_nodes,
+                _run_on_homes=self._run_on_homes,
                 try_on_nodes=self._try_on_nodes,
             ),
             patch.object(_local_class(saving_actor.OfflineSavingActor), "_connect") as connect,
@@ -463,7 +475,7 @@ def test_an_overwrite_keeps_every_node_locked_until_the_last_is_cleared(cluster)
     files = cluster.files()
     clear, locked = segment_store.clear_dataset, []
 
-    def lost(root, fd):
+    def lost(root, fd, *last):
         # A cleared shard cannot be opened, so only look at the journal that carries the lock.
         for node in cluster.nodes:
             with pytest.raises(RuntimeError, match="Another process is writing"):
@@ -471,7 +483,7 @@ def test_an_overwrite_keeps_every_node_locked_until_the_last_is_cleared(cluster)
         locked.append(root)
         if len(locked) == 3:
             raise OSError("node lost")
-        clear(root, fd)
+        clear(root, fd, *last)
 
     with patch.object(segment_store, "clear_dataset", lost):
         with pytest.raises(OSError, match="node lost"):
@@ -489,10 +501,10 @@ def test_an_overwrite_also_locks_a_shard_without_a_journal(cluster):
     (cluster.capture_dir("n1") / "journal.log").unlink()
     clear, writer = segment_store.clear_dataset, OfflineDataset(cluster.capture_dir("n1"))
 
-    def clear_as_the_saver_starts(root, fd):
+    def clear_as_the_saver_starts(root, fd, *last):
         with pytest.raises(RuntimeError, match="Another process is writing"):
             writer.open_writer()
-        clear(root, fd)
+        clear(root, fd, *last)
 
     with patch.object(segment_store, "clear_dataset", clear_as_the_saver_starts):
         assert cluster.capture(storage="segment", overwrite=True) == {"train": 6, "eval": 2}
@@ -651,16 +663,18 @@ def test_a_busy_saver_does_not_hold_up_the_others():
     actor.options.side_effect = lambda node, runtime_env: SimpleNamespace(
         remote=lambda *_, **_options: start_saver(node)
     )
+    homes = [("a", "/data"), ("b", "/data")]
     capture = SimpleNamespace(
-        storage_nodes=["a", "b"],
+        storage_homes=homes,
         addresses={"a": "a", "b": "b"},
         owners={},
-        metadata={"a": {}, "b": {}},
+        metadata=dict.fromkeys(homes, {}),
         options={"disk": None, "storage": "pt"},
-        tokens={"a": 0, "b": 0},
+        tokens=dict.fromkeys(homes, 0),
         output_dir="/data",
         overwrite=False,
         check_unchanged=lambda: None,
+        _where=lambda home: home[0],
     )
     queue = Queue()
     for index, node in enumerate("aaabbb"):
@@ -1701,9 +1715,9 @@ def test_an_overwrite_deletes_only_once_the_first_sample_is_in_memory(cluster, s
         assert self.received["tensors"]["hidden_states"].numel()
         return size
 
-    def record_clear(root, fd):
+    def record_clear(root, fd, *last):
         events.append("cleared")
-        clear(root, fd)
+        clear(root, fd, *last)
         assert not (root / "vocab_mapping.pt").exists()
 
     with (
@@ -1763,8 +1777,8 @@ def test_an_overwrite_leaves_a_capture_alone_that_starts_during_the_delete(
     rival = cluster.capture_dir("n3" if sharded else cluster.driver)
     clear, lock = segment_store.clear_dataset, segment_store.lock_dataset
 
-    def clear_while_another_starts(root, fd):
-        clear(root, fd)
+    def clear_while_another_starts(root, fd, *last):
+        clear(root, fd, *last)
         if root == rival.resolve():
             (root / wrote).write_text("rival")
 
@@ -1795,8 +1809,8 @@ def test_an_overwrite_goes_on_if_its_lock_stops_another_capture(cluster, sharded
     _old_capture(cluster, "segment", sharded)
     clear, refused = segment_store.clear_dataset, []
 
-    def clear_while_another_tries(root, fd):
-        clear(root, fd)
+    def clear_while_another_tries(root, fd, *last):
+        clear(root, fd, *last)
         options = {"storage": other, "last_hidden_states_prenorm": False}
         with pytest.raises(RuntimeError, match="Another process is writing"):
             OfflineDataset(root, create=True, **options)
@@ -1980,11 +1994,11 @@ def test_a_crash_during_the_delete_asks_for_another_overwrite(cluster, storage, 
     _old_capture(cluster, storage, sharded)
     clear, cleared = segment_store.clear_dataset, []
 
-    def crash(root, fd):
+    def crash(root, fd, *last):
         if len(cleared) == (1 if sharded else 0):
             raise OSError("crash")
         cleared.append(root)
-        clear(root, fd)
+        clear(root, fd, *last)
 
     with patch.object(segment_store, "clear_dataset", crash):
         error, logged = _overwrite(cluster, storage, sharded)
@@ -2143,3 +2157,536 @@ def test_training_only_accepts_the_vocab_mapping_of_the_capture(cluster, storage
             load_vocab_mapping(open_training_dataset(path.parent))
         cluster.capture(**options)
         load_vocab_mapping(open_training_dataset(path.parent))
+
+
+SHARD_DIRS = ["~/disk0/capture", "~/disk1/capture"]  # One per local disk of every node.
+
+
+def _shard_dir(cluster, node, number):
+    return cluster.disk(node) / f"disk{number}" / "capture"
+
+
+def _homes_with_shards(cluster):
+    return {
+        (node, number)
+        for node in cluster.nodes
+        for number in range(len(SHARD_DIRS))
+        if (_shard_dir(cluster, node, number) / "shard.json").exists()
+    }
+
+
+def _ids_in(directory):
+    dataset = OfflineDataset(directory)
+    return dataset.ids("train") | dataset.ids("eval")
+
+
+@STORAGES
+def test_every_node_gets_a_shard_in_each_shard_directory(cluster, storage):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    assert cluster.capture(storage=storage, args=args) == {"train": 6, "eval": 2}
+    homes = {(node, number) for node in cluster.nodes for number in range(2)}
+    assert _homes_with_shards(cluster) == homes
+    saved = Counter(
+        data_id for node, number in homes for data_id in _ids_in(_shard_dir(cluster, node, number))
+    )
+    assert saved == Counter(ALL_IDS)
+    # Each node's samples go to both of its disks.
+    assert all(_ids_in(_shard_dir(cluster, node, number)) for node, number in homes)
+    # The output path on the driver holds only the index.
+    output = cluster.capture_dir(cluster.driver)
+    assert not (output / "dataset.json").exists()
+    assert json.loads((output / "shards.json").read_text())["version"] == 2
+    index = load_shard_index(output)
+    assert sorted(shard["path"] for shard in index.shards) == sorted(SHARD_DIRS * 3)
+    plan = json.loads((_shard_dir(cluster, "n1", 1) / "shard_plan.json").read_text())
+    assert sorted(entry[2] for entry in plan["shards"]) == sorted(SHARD_DIRS * 3)
+    # Training finds every shard in its own directory.
+    located = _locate(cluster, cluster.driver)
+    by_shard = {shard["shard_id"]: shard for shard in index.shards_with_samples()}
+    for node, shard in zip(located, by_shard.values(), strict=True):
+        number = SHARD_DIRS.index(shard["path"])
+        assert read_shard(_shard_dir(cluster, node, number))["shard_id"] == shard["shard_id"]
+
+
+def test_without_shard_directories_the_files_are_as_before(cluster):
+    cluster.capture()
+    output = cluster.capture_dir(cluster.driver)
+    index = json.loads((output / "shards.json").read_text())
+    assert index["version"] == 1
+    assert all("path" not in shard for shard in index["shards"])
+    plan = json.loads((output / "shard_plan.json").read_text())
+    assert all(len(entry) == 2 for entry in plan["shards"])
+
+
+def test_shard_directories_alone_put_every_shard_on_the_driver_node(cluster):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    assert cluster.capture(sharded=False, args=args) == {"train": 6, "eval": 2}
+    assert _homes_with_shards(cluster) == {(cluster.driver, 0), (cluster.driver, 1)}
+    first, second = (_ids_in(_shard_dir(cluster, cluster.driver, n)) for n in range(2))
+    assert first and second and not first & second
+    assert first | second == ALL_IDS
+
+
+def test_a_capture_in_shard_directories_resumes(cluster):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    cluster.stop_after = 3
+    with pytest.raises(RuntimeError, match="capture stopped"):
+        cluster.capture(args=args)
+    assert not list(cluster.root.rglob("shards.json"))
+    cluster.stop_after = None
+    assert cluster.capture(args=args) == {"train": 6, "eval": 2}
+    assert len(cluster.inferred) == 5
+
+
+def test_a_resume_lists_every_directory_of_its_shards_and_may_add_others(cluster):
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[:1]})
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    message = r"also has shard-00-\w+ on node 10\.0\.0\.2 \(~/disk0/capture\), .*List every"
+    with pytest.raises(ValueError, match=message):
+        cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[1:]})
+    assert cluster.files() == before
+    # In another order, and with a new directory.
+    args = {"offline_shard_dirs": SHARD_DIRS[::-1]}
+    assert cluster.capture(args=args) == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["t6"]
+    assert len(load_shard_index(cluster.capture_dir(cluster.driver)).shards) == 6
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_capture_does_not_take_the_shard_directories_of_another(cluster, overwrite):
+    """Without an owner, the second capture took over the first, or with --overwrite deleted it."""
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    cluster.capture(storage="segment", args=args)
+    before = cluster.files()
+    with pytest.raises(
+        ValueError,
+        match=r"~/disk0/capture on node 10\.0\.0\.2 holds a shard of the capture at ~/capture\.",
+    ):
+        cluster.capture(storage="segment", args=args, output="~/other", overwrite=overwrite)
+    assert cluster.files() == before
+
+
+def test_a_capture_that_was_moved_resumes_only_where_it_was_made(cluster):
+    """Its plans name the old output path, which may also be a shard directory of another."""
+    cluster.capture()
+    for node in cluster.nodes:
+        cluster.capture_dir(node).rename(cluster.disk(node) / "moved")
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    with pytest.raises(ValueError, match=r"capture at ~/capture\. .*was moved here, move it back"):
+        cluster.capture(output="~/moved")
+    assert cluster.files() == before
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize(
+    "name",
+    ["models/weights", ".probe-backups/weights", "shard_plan.json.tmp/weights", ".probe-notes"],
+)
+def test_a_shard_directory_with_other_files_is_refused(cluster, overwrite, name):
+    """An overwrite would delete them, also if it is the first capture there.
+
+    Also a directory with the name of a file that a stopped run leaves, or a file whose name
+    only looks like one.
+    """
+    for node in cluster.nodes:
+        path = _shard_dir(cluster, node, 0) / name
+        path.parent.mkdir(parents=True)
+        path.write_text("keep")
+    before = cluster.files()
+    with pytest.raises(ValueError, match=r"~/disk0/capture on node 10\.0\.0\.2 is not empty"):
+        cluster.capture(args={"offline_shard_dirs": SHARD_DIRS}, overwrite=overwrite)
+    assert cluster.files() == before
+
+
+def test_an_overwrite_that_leaves_out_a_directory_is_refused_until_it_is_deleted(cluster):
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
+    before, args = cluster.files(), {"offline_shard_dirs": SHARD_DIRS[1:]}
+    message = r"also has shard-[\w-]+ on node 10\.0\.0\.2 \(~/disk0/capture\), .*delete it on"
+    with pytest.raises(ValueError, match=message):
+        cluster.capture(storage="segment", args=args, overwrite=True)
+    assert cluster.files() == before
+    for node in cluster.nodes:
+        shutil.rmtree(_shard_dir(cluster, node, 0))
+    with patch.object(sharded_capture.logger, "warning") as warning:
+        assert cluster.capture(storage="segment", args=args, overwrite=True) == {
+            "train": 6,
+            "eval": 2,
+        }
+    messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert not [text for text in messages if "Cannot delete" in text]  # No node is gone.
+
+
+def _link_on_every_node(cluster, name, target):
+    for node in cluster.nodes:
+        (cluster.disk(node) / name).symlink_to(target(node), target_is_directory=True)
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_shard_directory_named_through_a_link_is_refused(cluster, overwrite):
+    """Directories are compared by name: a link can point elsewhere later."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
+    _link_on_every_node(cluster, "link0", lambda node: _shard_dir(cluster, node, 0))
+    cluster.train.append(_sample("t6"))
+    before, args = cluster.files(), {"offline_shard_dirs": ["~/link0", SHARD_DIRS[1]]}
+    with pytest.raises(ValueError, match=r"as the run that made them named it \(~/disk0/capture\)"):
+        cluster.capture(storage="segment", args=args, overwrite=overwrite)
+    assert cluster.files() == before
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_link_that_points_elsewhere_later_does_not_change_the_owner(cluster, overwrite):
+    for node in cluster.nodes:
+        (cluster.disk(node) / "run1").mkdir(parents=True)
+    _link_on_every_node(cluster, "latest", lambda node: cluster.disk(node) / "run1")
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS}, output="~/latest")
+    for node in cluster.nodes:
+        (cluster.disk(node) / "latest").unlink()
+        (cluster.disk(node) / "run2").mkdir()
+    _link_on_every_node(cluster, "latest", lambda node: cluster.disk(node) / "run2")
+    before = cluster.files()
+    with pytest.raises(ValueError, match=r"holds a shard of the capture at ~/latest"):
+        cluster.capture(
+            args={"offline_shard_dirs": SHARD_DIRS}, output="~/run2", overwrite=overwrite
+        )
+    assert cluster.files() == before
+
+
+@pytest.mark.parametrize(
+    "damage", ["unreadable", "damaged plan", "plan naming another output", "empty output"]
+)
+def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(cluster, damage):
+    """Nothing shows that it no longer holds a shard of the capture, or where it is."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
+    denied, inspect = _shard_dir(cluster, "n3", 0).resolve(), sharded_capture._inspect
+    if damage == "damaged plan":
+        (denied / "shard_plan.json").write_text("{")
+    if damage == "plan naming another output":  # Damaged otherwise, so it shows nothing.
+        (denied / "shard_plan.json").write_text(json.dumps({"output": "~/elsewhere"}))
+    if damage == "empty output":  # Intact otherwise, but it names no capture.
+        plan = json.loads((denied / "shard_plan.json").read_text())
+        (denied / "shard_plan.json").write_text(json.dumps({**plan, "output": ""}))
+
+    def inspect_(output_dir):
+        if damage == "unreadable" and sharded_capture._root(output_dir) == denied:
+            raise PermissionError(errno.EACCES, "Permission denied", output_dir)
+        return inspect(output_dir)
+
+    before, args = cluster.files(), {"offline_shard_dirs": SHARD_DIRS[1:]}
+    with (
+        patch.object(sharded_capture, "_inspect", inspect_),
+        pytest.raises(ValueError, match=r"node 10\.0\.0\.3 \(~/disk0/capture\)") as error,
+    ):
+        cluster.capture(storage="segment", args=args, overwrite=True)
+    assert cluster.files() == before
+    # The other nodes' copies of that directory are this capture's; n3's shows nothing.
+    unsure = str(error.value).split("Its plans also name ")[1]
+    assert "10.0.0.3" in unsure and "delete" not in unsure
+
+
+@pytest.mark.parametrize("output", [None, ""])
+def test_a_listed_directory_whose_plan_lost_its_output_path_is_damaged(cluster, output):
+    """Not a capture from before shard directories at that directory: its shards name places."""
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
+    path = _shard_dir(cluster, "n3", 0) / "shard_plan.json"
+    plan = json.loads(path.read_text())
+    del plan["output"]
+    path.write_text(json.dumps(plan if output is None else {**plan, "output": output}))
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    message = r"10\.0\.0\.3 holds a shard that cannot be used: .*Restore the file"
+    with pytest.raises(ValueError, match=message) as error:
+        cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
+    assert cluster.files() == before
+    assert "delete" not in str(error.value).lower()  # It may hold the only copy of its samples.
+
+
+@pytest.mark.parametrize("old", [True, False])
+def test_a_left_out_directory_is_passed_over_only_for_a_plan_from_before_shard_dirs(cluster, old):
+    """Such a plan belongs to the capture at its own directory; one that lost the field does not."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
+    for node in cluster.nodes:
+        path = _shard_dir(cluster, node, 0) / "shard_plan.json"
+        plan = json.loads(path.read_text())
+        del plan["output"]
+        if old:  # Another capture, whose shards were at its output path: id and address only.
+            plan["capture_id"] = "older"
+            plan["shards"] = [entry[:2] for entry in plan["shards"] if entry[0] == plan["shard_id"]]
+        path.write_text(json.dumps(plan))
+    kept = {path: data for path, data in cluster.files().items() if "disk0" in path.parts}
+    args = {"offline_shard_dirs": SHARD_DIRS[1:]}
+    if old:
+        result = cluster.capture(storage="segment", args=args, overwrite=True)
+        assert result == {"train": 6, "eval": 2}
+        assert {path: cluster.files().get(path) for path in kept} == kept
+        return
+    before = cluster.files()
+    with pytest.raises(ValueError, match="nothing shows whose shard it holds") as error:
+        cluster.capture(storage="segment", args=args, overwrite=True)
+    assert "delete" not in str(error.value)  # It may be another capture's.
+    assert cluster.files() == before
+
+
+def test_a_copy_of_a_shard_does_not_hide_the_directory_it_was_copied_from(cluster):
+    """The original may have more samples than the copy."""
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[:1]})
+    for node in cluster.nodes:
+        shutil.copytree(_shard_dir(cluster, node, 0), _shard_dir(cluster, node, 1))
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    with pytest.raises(ValueError, match=r"named it \(~/disk0/capture\)"):
+        cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[1:]})
+    assert cluster.files() == before
+
+
+def test_an_output_path_named_through_a_link_is_refused(cluster):
+    cluster.capture()
+    _link_on_every_node(cluster, "alias", cluster.capture_dir)
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    with pytest.raises(ValueError, match=r"holds a shard of the capture at ~/capture") as error:
+        cluster.capture(output="~/alias")
+    assert cluster.files() == before
+    assert "link" in str(error.value) and "delete" not in str(error.value)  # The only copy.
+
+
+def test_an_unknown_home_in_a_plan_does_not_hide_the_other_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(sharded_capture, "get_current_node_ip", lambda: "10.0.0.9")
+    odd, plain = tmp_path / "odd", tmp_path / "plain"
+    odd.mkdir()
+    plan = {"capture_id": "c", "output": "~no-such-user-here/x", "revision": "1", "shard_id": None}
+    (odd / "shard_plan.json").write_text(json.dumps({**plan, "shards": []}))
+    found = sharded_capture._inspect_all([str(odd), str(plain)], str(plain))
+    assert "error" in found[str(odd)] and "error" not in found[str(plain)]
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_new_shard_directory_inside_an_unlisted_old_one_is_refused(cluster, overwrite):
+    """Deleting the old one, as the warning says, would delete the new one."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS[:1]})
+    before = cluster.files()
+    args = {"offline_shard_dirs": ["~/disk0/capture/new"]}
+    with pytest.raises(ValueError, match=r"10\.0\.0\.2 \(~/disk0/capture\), ") as error:
+        cluster.capture(storage="segment", args=args, overwrite=overwrite)
+    # A resume needs every shard, so only an overwrite may tell to delete one.
+    assert ("delete it on" in str(error.value)) == overwrite
+    assert cluster.files() == before
+
+
+def test_a_resume_without_the_plan_beside_the_index_changes_nothing(cluster):
+    """Nothing else says where the shards are, and a new capture would delete the index."""
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
+    (cluster.capture_dir(cluster.driver) / "shard_plan.json").unlink()
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    with pytest.raises(ValueError, match="holds shards.json but no shard_plan.json"):
+        cluster.capture(args={"offline_shard_dirs": ["~/disk2/capture"]})
+    assert cluster.files() == before
+
+
+def test_a_storage_node_may_be_unable_to_read_a_directory_it_does_not_use(cluster):
+    """Here the driver's output path, on a storage node that is not the driver."""
+    _add_storage(cluster)
+    denied, inspect = cluster.capture_dir("s0"), sharded_capture._inspect
+
+    def inspect_(output_dir):
+        if sharded_capture._root(output_dir) == denied.resolve():
+            raise PermissionError(errno.EACCES, "Permission denied", output_dir)
+        return inspect(output_dir)
+
+    args = {"offline_shard_dirs": SHARD_DIRS, "offline_storage_node_ips": ["10.0.1.0"]}
+    with patch.object(sharded_capture, "_inspect", inspect_):
+        assert cluster.capture(args=args) == {"train": 6, "eval": 2}
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_damaged_plan_on_a_node_that_stores_no_more_is_named(cluster, overwrite):
+    _add_storage(cluster)
+    args = {
+        "offline_shard_dirs": SHARD_DIRS[:1],
+        "offline_storage_node_ips": ["10.0.1.0", "10.0.1.1"],
+    }
+    cluster.capture(args=args)
+    (_shard_dir(cluster, "s0", 0) / "shard_plan.json").write_text("{")
+    cluster.train.append(_sample("t6"))
+    message = r"shard-[\w-]+ on node 10\.0\.1\.0 .*10\.0\.1\.0 holds damaged files: "
+    args = {**args, "offline_storage_node_ips": ["10.0.1.1"]}
+    if not overwrite:
+        with pytest.raises(ValueError, match=message):
+            cluster.capture(args=args)
+        return
+    with patch.object(sharded_capture.logger, "warning") as warning:
+        cluster.capture(args=args, overwrite=True)
+    messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert [text for text in messages if re.search(message, text)]
+
+
+def test_a_directory_that_an_old_storage_node_can_not_read_does_not_hide_its_shard(cluster):
+    _add_storage(cluster)
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS[:1]})
+    cluster.train.append(_sample("t6"))
+    denied, inspect = cluster.disk("n3") / "disk1", sharded_capture._inspect
+
+    def inspect_(output_dir):
+        if sharded_capture._root(output_dir).is_relative_to(denied.resolve()):
+            raise PermissionError(errno.EACCES, "Permission denied", output_dir)
+        return inspect(output_dir)
+
+    # n3 stores nothing new, so it may be unable to read the new directory.
+    args = {"offline_shard_dirs": SHARD_DIRS, "offline_storage_node_ips": ["10.0.1.0", "10.0.1.1"]}
+    denied.mkdir(parents=True)
+    with patch.object(sharded_capture, "_inspect", inspect_):
+        assert cluster.capture(args=args) == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["t6"]
+
+
+def test_a_capture_whose_plans_name_no_output_path_resumes(cluster):
+    """Plans from before shard directories: every shard is at the output path."""
+    cluster.capture()
+    for path in cluster.root.rglob("shard_plan.json"):
+        plan = json.loads(path.read_text())
+        del plan["output"]
+        path.write_text(json.dumps(plan))
+    cluster.train.append(_sample("t6"))
+    assert cluster.capture() == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["t6"]
+
+
+def test_an_overwrite_stopped_in_a_shard_directory_can_run_again(cluster):
+    """The plan goes last, so the directory still says that it belongs to this capture."""
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    cluster.capture(storage="segment", args=args)
+    stopped, unlink = cluster.disk("n2") / "disk0" / "capture" / "dataset.json", Path.unlink
+
+    def unlink_(path, *args, **kwargs):
+        if path == stopped:
+            raise OSError("crash")
+        return unlink(path, *args, **kwargs)
+
+    with patch.object(Path, "unlink", unlink_), pytest.raises(OSError, match="crash"):
+        cluster.capture(storage="segment", args=args, overwrite=True)
+    assert (stopped.parent / "shard_plan.json").exists()
+    assert cluster.capture(storage="segment", args=args, overwrite=True) == {"train": 6, "eval": 2}
+
+
+@pytest.mark.parametrize(
+    ("sharded", "advice"),
+    [(True, "unset inference.offline.shard_across_nodes"), (False, "this node's own disks")],
+)
+def test_two_shard_directories_that_are_the_same_place_are_refused(cluster, sharded, advice):
+    for node in cluster.nodes:
+        (cluster.disk(node) / "disk0").mkdir(parents=True)
+        (cluster.disk(node) / "disk1").symlink_to(cluster.disk(node) / "disk0")
+    with pytest.raises(ValueError, match="two shard directories are the same") as error:
+        cluster.capture(sharded=sharded, args={"offline_shard_dirs": SHARD_DIRS})
+    assert advice in str(error.value)
+    assert cluster.files() == {}
+
+
+@pytest.mark.parametrize(
+    "directories", [["~/capture/disk0", "~/disk1/capture"], ["~/disk0", "~/disk0/capture"]]
+)
+def test_a_shard_directory_inside_another_is_refused(cluster, directories):
+    with pytest.raises(ValueError, match="is inside"):
+        cluster.capture(args={"offline_shard_dirs": directories})
+    assert cluster.files() == {}
+
+
+@pytest.mark.parametrize("linked_on", ["every node", "one node"])
+def test_a_shard_directory_inside_another_through_a_link_is_refused(cluster, linked_on):
+    """An overwrite would delete the shard under the alias while it clears the output path."""
+    # The driver's node is checked first.
+    linked, where = (
+        (list(cluster.nodes), "10.0.0.2") if linked_on == "every node" else (["n3"], "10.0.0.3")
+    )
+    for node in cluster.nodes:
+        (cluster.disk(node) / "capture").mkdir(parents=True)
+        if node in linked:
+            (cluster.disk(node) / "alias").symlink_to(cluster.disk(node) / "capture")
+    with pytest.raises(ValueError, match=f"~/alias/disk0 is inside ~/capture on node {where}"):
+        cluster.capture(args={"offline_shard_dirs": ["~/alias/disk0", SHARD_DIRS[1]]})
+    assert cluster.files() == {}
+
+
+@pytest.mark.parametrize(
+    ("overwrite", "message"),
+    [
+        (False, r"also has shard-[\w-]+ on node 10\.0\.0\.2 \(~/disk0/capture\)"),
+        (True, r"~/disk0 on node 10\.0\.0\.2 is not empty"),
+    ],
+)
+def test_a_shard_directory_around_one_of_an_earlier_run_is_refused(cluster, overwrite, message):
+    """An overwrite would clear it, and with it the inner shard."""
+    cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS[:1]})
+    before = cluster.files()
+    cluster.train.append(_sample("t6"))
+    with pytest.raises(ValueError, match=message):
+        cluster.capture(
+            storage="segment", args={"offline_shard_dirs": ["~/disk0"]}, overwrite=overwrite
+        )
+    assert cluster.files() == before
+
+
+def test_a_trailing_slash_names_the_same_directory(cluster):
+    args = {"offline_shard_dirs": [OUTPUT + "/", SHARD_DIRS[1]]}
+    assert cluster.capture(args=args, output=OUTPUT + "/") == {"train": 6, "eval": 2}
+    cluster.train.append(_sample("t6"))
+    args = {"offline_shard_dirs": [OUTPUT, SHARD_DIRS[1] + "/"]}
+    assert cluster.capture(args=args) == {"train": 7, "eval": 2}
+    assert cluster.inferred == ["t6"]  # It found every shard of the first run.
+
+
+def test_the_shard_directories_expand_a_tilde_like_the_output_path(monkeypatch):
+    cli = Namespace(output="~/capture", overwrite=False, allow_changed_input=False)
+    args = Namespace(offline_shard_dirs=["~/capture/", "/mnt/disk1/capture"])
+    monkeypatch.setattr(generate, "_parse_args", lambda: (cli, args))
+    monkeypatch.setattr(generate, "materialize", MagicMock())
+    generate.main()
+    (call,) = generate.materialize.call_args_list
+    home = str(Path("~").expanduser())
+    assert call.args[1] == f"{home}/capture"
+    assert args.offline_shard_dirs == [f"{home}/capture", "/mnt/disk1/capture"]
+
+
+def test_the_output_path_can_also_hold_a_shard(cluster):
+    args = {"offline_shard_dirs": [OUTPUT, SHARD_DIRS[1]]}
+    assert cluster.capture(args=args) == {"train": 6, "eval": 2}
+    index = load_shard_index(cluster.capture_dir(cluster.driver))
+    assert sorted(shard.get("path", "") for shard in index.shards) == sorted(
+        ["", SHARD_DIRS[1]] * 3
+    )
+    assert len(_locate(cluster, cluster.driver)) == len(index.shards_with_samples())
+
+
+def test_an_overwrite_replaces_the_shards_in_every_directory(cluster):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    cluster.capture(storage="segment", args=args)
+    old = {
+        read_shard(_shard_dir(cluster, *home))["shard_id"] for home in _homes_with_shards(cluster)
+    }
+    cluster.train, cluster.eval = [_sample("new")], []
+    assert cluster.capture(storage="segment", args=args, overwrite=True) == {"train": 1, "eval": 0}
+    homes = _homes_with_shards(cluster)
+    assert len(homes) == 6
+    assert set().union(*(_ids_in(_shard_dir(cluster, *home)) for home in homes)) == {"new"}
+    assert not old & {read_shard(_shard_dir(cluster, *home))["shard_id"] for home in homes}
+
+
+@pytest.mark.parametrize(
+    ("directories", "message"),
+    [
+        ([], "at least one directory"),
+        (["/disk0/capture", "capture"], "absolute paths"),
+        (["/disk0/capture", "/disk0/capture"], "more than once"),
+        (["/disk0/capture", "/disk0/capture/"], "more than once"),
+        (["~/disk0", str(Path("~/disk0").expanduser())], "more than once"),
+    ],
+)
+def test_shard_directories_are_checked_with_the_config(directories, message):
+    config = OmegaConf.structured(Config)
+    config.inference.offline.shard_dirs = directories
+    with pytest.raises(ValueError, match=message):
+        _validate_offline_config(config)
+    config.inference.offline.shard_dirs = ["/disk0/capture", "~/disk1/capture"]
+    _validate_offline_config(config)

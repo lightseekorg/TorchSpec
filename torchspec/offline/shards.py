@@ -1,20 +1,25 @@
 """Files that split one capture over the local disks of several nodes.
 
-Every node keeps its samples at the same path. Its directory is a complete offline dataset
-plus ``shard.json``, which names the shard. The node that starts training has ``shards.json``,
-which lists every shard and every sample, and may hold no samples itself::
+Every shard is in one directory of one node: a complete offline dataset plus ``shard.json``,
+which names the shard. That is the capture's path unless the shard has a ``path`` of its own,
+the same directory on every node, for example to put shards on several local disks. The node
+that starts training has ``shards.json``, which lists every shard and every sample, and may hold
+no samples itself::
 
     shard.json   {"version": 1, "shard_id": "shard-00", "digest": "<sha256>"}
-    shards.json  {"version": 1, "revision": "...", "last_hidden_states_prenorm": bool,
+    shards.json  {"version": 1 or 2, "revision": "...", "last_hidden_states_prenorm": bool,
                   "capture": {...},
                   "shards": [{"shard_id": "shard-00", "train": n, "eval": n, "digest": "...",
-                              "max_sample_size": n, "checksum": "crc32" or "none"}],
+                              "max_sample_size": n, "checksum": "crc32" or "none",
+                              "path": "/disk1/capture"}],
                   "rows": [{"split": "train", "data_id": "...", "seq_len": n,
                             "shard_id": "shard-00"}]}
 
-``revision`` is new for every run that changes the capture. ``max_sample_size`` is the stored
-size of the shard's largest sample in bytes. Rows are in dataset order, before any shuffling.
-They also have ``input_digest`` when the dataset records it.
+Version 2 is for an index in which a shard has a ``path``, so older code refuses it instead of
+looking for that shard in the wrong place. ``revision`` is new for every run that changes the
+capture. ``max_sample_size`` is the stored size of the shard's largest sample in bytes. Rows are
+in dataset order, before any shuffling. They also have ``input_digest`` when the dataset records
+it.
 """
 
 from __future__ import annotations
@@ -31,11 +36,14 @@ from typing import Any
 from torchspec.offline.dataset import OfflineDataset
 
 SHARD_VERSION = 1
+# shards.json: 1 if every shard is at the capture's path, else 2.
+SHARD_INDEX_VERSIONS = (1, 2)
 SHARD_FILE = "shard.json"
 SHARD_INDEX_FILE = "shards.json"
 # On every node from the start of a sharded capture, so an unfinished one can be told apart. It
 # lists all shards, and has the revision that shards.json must have:
-# {"revision": "...", "shards": [[shard_id, node_address], ...], ...}.
+# {"revision": "...", "shards": [[shard_id, node_address], ...], ...}. A shard that is not at the
+# capture's path is listed as [shard_id, node_address, directory].
 SHARD_PLAN_FILE = "shard_plan.json"
 _SPLITS = ("train", "eval")
 # The part of dataset.json that all shards of a capture share.
@@ -135,7 +143,7 @@ def write_shard_index(
         raise ValueError(f"No shard holds {len(unsaved)} samples, for example {min(unsaved)!r}")
     rows.sort(key=lambda row: position.get(row["data_id"], len(position)))
     payload = {
-        "version": SHARD_VERSION,
+        "version": 2 if any("path" in shard for shard in shards) else 1,
         "revision": revision,
         **settings,
         "shards": [
@@ -145,6 +153,7 @@ def write_shard_index(
                 "digest": shard["digest"],
                 "max_sample_size": shard["max_sample_size"],
                 "checksum": shard["checksum"],
+                **({"path": shard["path"]} if "path" in shard else {}),
             }
             for shard in shards
         ],
@@ -231,6 +240,23 @@ def inspect_shard(
     return shard, plan, problem
 
 
+def inspect_shards(
+    roots: list[str], empty_shards: dict[str, str] | None = None
+) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str | None]]:
+    """What :func:`inspect_shard` finds in each of ``roots`` on this node.
+
+    The last value says why this node cannot read a root, or is None. One root that it cannot
+    read, such as a directory of another node, does not hide the shards in the others.
+    """
+    found = {}
+    for root in roots:
+        try:
+            found[root] = (*inspect_shard(root, empty_shards), None)
+        except OSError as exc:
+            found[root] = (None, None, None, str(exc))
+    return found
+
+
 def check_local_shard(dataset: OfflineDataset, expected: dict[str, Any]) -> None:
     """Refuse a local dataset that is not the shard ``expected`` from the index."""
     shard = read_shard(dataset.root)
@@ -251,8 +277,16 @@ def _samples_changed(dataset: OfflineDataset, shard: dict[str, Any]) -> bool:
 
 
 def _parse_index(path: Path, payload: dict[str, Any]) -> ShardIndex:
-    if payload.get("version") != SHARD_VERSION:
-        raise ValueError(f"Unsupported shard index version {payload.get('version')!r}: {path}")
+    version = payload.get("version")
+    if version not in SHARD_INDEX_VERSIONS:
+        raise ValueError(f"Unsupported shard index version {version!r}: {path}")
+    for shard in payload["shards"]:
+        if "path" not in shard:
+            continue
+        if version < 2 or not isinstance(shard["path"], str):
+            raise ValueError(f"Invalid path of {shard['shard_id']} in {path}")
+        if not Path(shard["path"]).expanduser().is_absolute():
+            raise ValueError(f"{shard['shard_id']} has a relative path in {path}")
     metadata = {name: payload[name] for name in _SETTINGS}
     by_shard: dict[str, list[dict[str, Any]]] = {s["shard_id"]: [] for s in payload["shards"]}
     if len(by_shard) != len(payload["shards"]):

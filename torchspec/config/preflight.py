@@ -66,6 +66,7 @@ from torchspec.offline.shards import (
     SHARD_INDEX_FILE,
     ShardIndex,
     open_training_dataset,
+    read_shard,
 )
 from torchspec.offline.vocab_mapping import load_vocab_mapping
 from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
@@ -910,25 +911,71 @@ def _check_captured_last_hidden_states(
             ", or train without distillation: "
             "training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0"
         )
-    if isinstance(dataset, ShardIndex):
-        return [
-            f"Offline dataset {dataset.root} may lack the last hidden states that the training "
-            f"objective needs. Its samples are on other nodes, so this is not checked. {help_text}."
-        ]
     # The recorded setting is not enough: older versions captured the layer with vLLM whatever it
     # was, and did not always record it. A capture that a newer version resumed has the layer in
     # the first samples only.
     evaluated = dataset.rows("eval")
     dp_size = max(int(getattr(args, "dp_size", None) or 1), 1)
     evaluated = evaluated[: len(evaluated) // dp_size * dp_size]  # Replay leaves out the rest.
-    for rows in (dataset.rows("train"), evaluated):
-        for row in (*rows[:1], *rows[-1:]):
-            if dataset.load(row).get("last_hidden_states") is None:
-                raise ValueError(
-                    f"Offline dataset {dataset.root} has samples without the last hidden states, "
-                    f"which the training objective needs. {help_text}."
-                )
+    checked = [
+        row for rows in (dataset.rows("train"), evaluated) for row in (*rows[:1], *rows[-1:])
+    ]
+    unchecked = [
+        f"Offline dataset {dataset.root} may lack the last hidden states that the training "
+        f"objective needs. Some of its samples are on other nodes, so this is not checked. "
+        f"{help_text}."
+    ]
+    if isinstance(dataset, ShardIndex):
+        shards = _local_shards(dataset, {row.get("shard_id") for row in checked})
+        if shards is None:
+            return unchecked
+    # One at a time: a sample can be large.
+    for row in checked:
+        if isinstance(dataset, ShardIndex):
+            try:
+                sample = shards[row["shard_id"]].load(row["data_id"])
+            except KeyError:
+                # Replay explains a sample that is missing from its shard.
+                return [
+                    f"Offline dataset {dataset.root} may lack the last hidden states that the "
+                    f"training objective needs. Sample {row['data_id']!r} is missing from its "
+                    f"shard, so this is not checked. {help_text}."
+                ]
+        else:
+            sample = dataset.load(row)
+        # Only the flag: a loaded tensor keeps the whole record in memory during the next load.
+        has_layer = sample.get("last_hidden_states") is not None
+        del sample
+        if not has_layer:
+            raise ValueError(
+                f"Offline dataset {dataset.root} has samples without the last hidden states, "
+                f"which the training objective needs. {help_text}."
+            )
     return []
+
+
+def _local_shards(
+    index: ShardIndex, shard_ids: set[str | None]
+) -> dict[str, OfflineDataset] | None:
+    """Open the shards ``shard_ids`` of ``index`` on this node, or return None if one is elsewhere.
+
+    With ``inference.offline.shard_dirs`` alone, all of them are on the node that starts training.
+    """
+    described = {shard["shard_id"]: shard for shard in index.shards}
+    shards = {}
+    for shard_id in shard_ids:
+        shard = described.get(shard_id)
+        if shard is None:
+            return None
+        root = Path(shard.get("path", index.root)).expanduser()
+        try:
+            found = read_shard(root)
+        except (OSError, ValueError):
+            return None
+        if found is None or (found["shard_id"], found["digest"]) != (shard_id, shard["digest"]):
+            return None
+        shards[shard_id] = OfflineDataset(root)
+    return shards
 
 
 def _validate_dflash_family_objective(

@@ -33,6 +33,7 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
         self._mooncake_config = None
         self._mooncake_store: EagleMooncakeStore | None = None
         self._dataset: OfflineDataset | None = None
+        self._data_path: str | None = None
         self._rows_by_id: dict[str, dict[str, Any]] = {}
         setup_file_logging("offline_replay", rank, group=engine_group)
 
@@ -51,8 +52,10 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
             mooncake_config.metadata_server,
         )
         self._mooncake_config = mooncake_config
+        # A shard with a directory of its own is not at the capture's path.
+        self._data_path = (shard or {}).get("path", self.args.offline_data_path)
         self._dataset = OfflineDataset(
-            self.args.offline_data_path, checksum=getattr(self.args, "offline_checksum", False)
+            self._data_path, checksum=getattr(self.args, "offline_checksum", False)
         )
         if shard is not None:
             check_local_shard(self._dataset, shard)
@@ -68,7 +71,7 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
             "OfflineReplayEngine rank %d initialized with %d records from %s",
             self.rank,
             len(rows),
-            self.args.offline_data_path,
+            self._data_path,
         )
 
     def _replay_one(self, data_id: str) -> dict[str, Any]:
@@ -142,5 +145,5 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
             "rank": self.rank,
             "initialized": self._dataset is not None,
             "records": len(self._rows_by_id),
-            "data_path": getattr(self.args, "offline_data_path", None),
+            "data_path": self._data_path or getattr(self.args, "offline_data_path", None),
         }

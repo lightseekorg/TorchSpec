@@ -918,7 +918,9 @@ def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_
     assert config.global_segment_size == 8 * 1024**3
 
 
-def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path, monkeypatch):
+# Two shards on one node, as with two shard directories, are counted as one node.
+@pytest.mark.parametrize("nodes", [["a", "b"], ["a", "a"]])
+def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path, monkeypatch, nodes):
     args, writer = _write_dataset(tmp_path)
     _args_obj, other = _write_dataset(tmp_path / "other", eval_id="eval-2", train_id="train-2")
     shards = [write_shard(writer, "shard-00"), write_shard(other, "shard-01")]
@@ -930,7 +932,7 @@ def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path, monk
     args.max_concurrent_batches = 1
     args.global_batch_size = 1
     args.offline_max_sample_size = 256 * 1024**2
-    node_ids = ["a" * 56, "b" * 56]
+    node_ids = [name * 56 for name in nodes]
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock() for _ in range(4)]
 
@@ -938,11 +940,13 @@ def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path, monk
         patch("torchspec.inference.factory.ray.remote", return_value=actor_class),
         patch("torchspec.inference.factory._locate_shards", return_value=node_ids) as locate,
         patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
+        patch("torchspec.inference.factory.logger.info") as info,
     ):
         config = MooncakeConfig(global_segment_size="8GB")
         engines, refs = _prepare_offline_replay_engines(args, config)
 
     assert len(engines) == len(refs) == 4
+    assert info.call_args.args[1:] == (4, len(set(nodes)))
     # Other nodes have another working directory, and may have another home directory.
     assert locate.call_args.args[0] == args.offline_data_path == str(tmp_path)
     used_nodes = [
@@ -980,6 +984,26 @@ def test_replay_engine_refuses_a_shard_of_another_capture(tmp_path):
         store.assert_not_called()
         engine.init(MooncakeConfig(), shard=shard)
     assert engine.health_check()
+
+
+def test_replay_engine_opens_a_shard_in_its_own_directory(tmp_path):
+    # Imported here like the tests above: the engine needs Mooncake, which may be stubbed.
+    from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
+
+    args, writer = _write_dataset(tmp_path / "disk1")
+    shard = {**write_shard(writer, "shard-00"), "path": str(tmp_path / "disk1")}
+    args.offline_data_path = str(tmp_path / "capture")  # Holds only the index.
+    module = "torchspec.inference.engine.offline_replay_engine"
+    with (
+        patch(f"{module}.setup_file_logging"),
+        patch(f"{module}.EagleMooncakeStore"),
+        patch(f"{module}.check_mooncake_master_available"),
+        patch.object(OfflineReplayEngine, "get_node_ip", return_value="127.0.0.1"),
+    ):
+        engine = OfflineReplayEngine(args, rank=0)
+        engine.init(MooncakeConfig(), shard=shard)
+    assert engine.get_status()["data_path"] == str(tmp_path / "disk1")
+    assert engine.get_status()["records"] == 2
 
 
 @pytest.mark.parametrize("engines", [1, 2, 3, 8])

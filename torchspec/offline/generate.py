@@ -131,8 +131,8 @@ def _open_dataset(output_dir: str, options: dict) -> OfflineDataset:
     if any((root / name).exists() for name in sharded_files):
         raise ValueError(
             f"{output_dir} holds part of a sharded capture. Set "
-            "inference.offline.shard_across_nodes=true to continue it, or replace this node's "
-            "part with --overwrite."
+            "inference.offline.shard_across_nodes=true or inference.offline.shard_dirs as the run "
+            "that made it did to continue it, or replace this node's part with --overwrite."
         )
     return OfflineDataset(output_dir, create=True, **options)
 
@@ -187,22 +187,33 @@ def _give_up_overwrite(old: OldDataset | ShardedCapture | None, output_dir: str)
         old.close()
 
 
+def _shard_dirs(args) -> list[str] | None:
+    """The directories of ``inference.offline.shard_dirs``, or None if it is not set."""
+    directories = getattr(args, "offline_shard_dirs", None)
+    return None if directories is None else [str(Path(str(d))) for d in directories]
+
+
+def _is_sharded(args) -> bool:
+    return bool(getattr(args, "offline_shard_across_nodes", False)) or _shard_dirs(args) is not None
+
+
 def _open_shards(
     args, output_dir: str, options: dict, input_digests, listed: list, *, overwrite: bool
 ):
     """Open a sharded capture; return it with the placement group, or None if all is saved.
 
     ``listed`` are the storage nodes from the config. Without any, the nodes that run inference
-    store the samples.
+    store the samples, or only the driver's node without ``shard_across_nodes``.
 
     Nodes can join until the placement group is ready. So unless there is nothing left to
     infer, get it first: every node that runs an engine is then part of what is checked, cleared
     and written. The shards are read again after that wait, because another run may have added
     samples in the meantime.
     """
+    shard_dirs = _shard_dirs(args)
     if not overwrite:
         try:
-            capture = ShardedCapture(output_dir, **options)
+            capture = ShardedCapture(output_dir, shard_dirs=shard_dirs, **options)
             if capture.shard_ids and capture.holds_all(input_digests):
                 _find_storage_nodes(listed)  # Not needed now, but a wrong list is still refused.
                 return capture, None
@@ -211,10 +222,16 @@ def _open_shards(
     inference_pg = create_placement_groups(args, roles={"inference"})["inference"]
     if listed:
         storage_nodes = _find_storage_nodes(listed)
-    else:
+    elif getattr(args, "offline_shard_across_nodes", False):
         storage_nodes = set(_bundle_nodes(inference_pg))
+    else:
+        storage_nodes = {ray.get_runtime_context().get_node_id()}
     capture = ShardedCapture(
-        output_dir, storage_nodes=storage_nodes, overwrite=overwrite, **options
+        output_dir,
+        storage_nodes=storage_nodes,
+        shard_dirs=shard_dirs,
+        overwrite=overwrite,
+        **options,
     )
     return capture, inference_pg
 
@@ -300,7 +317,7 @@ def materialize(
     options = _dataset_options(args)
     # Before the whole capture, or an overwrite.
     check_draft_layers(options["capture"], draft_config)
-    sharded = getattr(args, "offline_shard_across_nodes", False)
+    sharded = _is_sharded(args)
     root = Path(output_dir).expanduser()
     inference_pg = dataset = None
     # What an overwrite has not deleted yet. It stays until the first new sample is in memory.
@@ -524,7 +541,11 @@ def materialize(
         if old is not None:  # Its samples are not from this run.
             raise disk_full
         # Reopened after the savers closed it, so this counts what is really on disk.
-        dataset = ShardedCapture(output_dir, **options) if sharded else OfflineDataset(output_dir)
+        dataset = (
+            ShardedCapture(output_dir, shard_dirs=_shard_dirs(args), **options)
+            if sharded
+            else OfflineDataset(output_dir)
+        )
         raise _disk_full_report(dataset, input_digests, disk_full)
     logger.info("Offline dataset ready at %s: %s", output_dir, counts)
     return counts
@@ -532,6 +553,9 @@ def materialize(
 
 def main() -> None:
     cli, args = _parse_args()
+    if getattr(args, "offline_shard_dirs", None) is not None:
+        # Like the output path, so that "~" there and in the shard directories is the same place.
+        args.offline_shard_dirs = [str(Path(str(d)).expanduser()) for d in args.offline_shard_dirs]
     try:
         materialize(
             args,

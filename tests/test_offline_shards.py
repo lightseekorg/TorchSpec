@@ -19,6 +19,7 @@ from torchspec.inference import factory
 from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.offline.shards import (
+    SHARD_PLAN_FILE,
     ShardIndex,
     check_local_shard,
     inspect_shard,
@@ -202,7 +203,13 @@ def test_index_is_not_written_for_shards_that_do_not_fit(tmp_path):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda index: index.update(version=2), "Unsupported shard index version"),
+        (lambda index: index.update(version=3), "Unsupported shard index version"),
+        # Older code would look for this shard at the capture's path.
+        (lambda index: index["shards"][0].update(path="/disk1/capture"), "Invalid path"),
+        (
+            lambda index: index.update(version=2) or index["shards"][0].update(path="disk1"),
+            "relative path",
+        ),
         (lambda index: index["rows"].pop(), "counts"),
         (lambda index: index["rows"][0].update(shard_id="shard-09"), "unknown shard"),
         (lambda index: index["rows"][0].update(seq_len=9), "Digest"),
@@ -413,9 +420,10 @@ def test_a_damaged_sample_in_any_shard_stops_training(tmp_path, monkeypatch):
 
 
 def _locate(monkeypatch, index, directories):
-    """Find the shards on fake Ray nodes that each see their own directory.
+    """Find the shards on fake Ray nodes that each see their own directory at the data path.
 
-    An exception in place of a directory is what that node raises.
+    An exception in place of a directory is what that node raises. ``directories`` may also map
+    a node to a dict from the paths it is asked about to its directories.
     """
 
     class Probe:
@@ -426,15 +434,22 @@ def _locate(monkeypatch, index, directories):
             assert "runtime_env" not in kwargs  # it has HF_TOKEN, and this runs on every node
             assert kwargs["num_cpus"] == 0  # the trainers may have reserved every CPU
             directory = directories[scheduling_strategy.node_id]
-            return SimpleNamespace(remote=lambda _path, *args: (self.function, directory, args))
+            return SimpleNamespace(
+                remote=lambda paths, *args: (self.function, directory, paths, args)
+            )
 
     def get(refs, timeout):
         if isinstance(refs, list):
             return [get(ref, timeout) for ref in refs]
-        function, directory, args = refs
+        function, directory, paths, args = refs
         if isinstance(directory, Exception):
             raise directory
-        return function(directory, *args)
+        if not isinstance(directory, dict):
+            directory = {"/data/capture": directory}
+        # Each path the node is asked about, as it sees it; a path it lacks is an empty directory.
+        local = {path: directory.get(path, Path("/nonexistent/torchspec")) for path in paths}
+        found = function(list(local.values()), *args)
+        return {path: found[local[path]] for path in paths}
 
     nodes = [
         {"NodeID": name, "NodeManagerAddress": f"ip-{name}", "Alive": True} for name in directories
@@ -632,6 +647,63 @@ def test_a_shard_path_that_this_user_cannot_open_only_gives_a_warning(tmp_path, 
         assert _locate(monkeypatch, index, {"x": denied, "y": full}) == ["y"]
     (message,) = [call.args[0] % call.args[1:] for call in warning.call_args_list]
     assert "ip-x" in message and "Permission denied" in message
+
+
+@pytest.mark.parametrize("output", ["/other", None])
+def test_a_shard_of_another_capture_in_a_directory_of_the_same_name_is_ignored(
+    tmp_path, monkeypatch, output
+):
+    """Two captures may use the same shard directories on different nodes."""
+    ours, theirs = tmp_path / "ours", tmp_path / "theirs"
+    shards = [{**write_shard(_dataset(ours, ["a"]), "shard-00"), "path": "/disk0"}]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    write_shard(_dataset(theirs, ["z"]), "shard-00")
+    plan = {"capture_id": "c", "revision": "r", "shard_id": "shard-00", "shards": []}
+    if output:
+        plan["output"] = output  # Without one, a plan belongs to the capture at its directory.
+    (theirs / SHARD_PLAN_FILE).write_text(json.dumps(plan))
+    directories = {"x": {"/disk0": ours}, "y": {"/disk0": theirs}}
+    assert _locate(monkeypatch, index, directories) == ["x"]
+
+
+def test_a_capture_that_was_moved_is_found_although_its_plans_name_the_old_path(
+    tmp_path, monkeypatch
+):
+    full = tmp_path / "full"
+    shards = [write_shard(_dataset(full, ["a"]), "shard-00")]
+    index = write_shard_index(tmp_path / "driver", shards, ["a"], revision="1")
+    plan = {"capture_id": "c", "output": "/old/capture", "revision": "1", "shard_id": "shard-00"}
+    (full / SHARD_PLAN_FILE).write_text(json.dumps({**plan, "shards": [["shard-00", "ip-x"]]}))
+    assert _locate(monkeypatch, index, {"x": full}) == ["x"]
+
+
+def test_a_directory_that_a_node_can_not_read_does_not_hide_its_other_shards(tmp_path, monkeypatch):
+    """After the directories change, a node may hold a shard and be kept out of another path."""
+    disk0, disk1, denied = tmp_path / "disk0", tmp_path / "disk1", tmp_path / "denied"
+    shards = [
+        {**write_shard(_dataset(disk0, ["a"]), "shard-00"), "path": "/disk0"},
+        {**write_shard(_dataset(disk1, ["b"]), "shard-01"), "path": "/disk1"},
+    ]
+    index = write_shard_index(tmp_path / "driver", shards, ["a", "b"], revision="1")
+    read_text = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if denied in path.parents:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    directories = {"x": {"/disk0": disk0, "/disk1": denied}, "y": {"/disk1": disk1}}
+    with patch.object(factory.logger, "warning") as warning:
+        assert _locate(monkeypatch, index, directories) == ["x", "y"]
+    (message,) = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert "ip-x (/disk1) (" in message and "Permission denied" in message
+
+    # If no node can read the shard's directory, the error says where it may be.
+    with pytest.raises(
+        ValueError, match=r"No live node holds shard-01 at /disk1, .*ip-x \(/disk1\) \("
+    ):
+        _locate(monkeypatch, index, {"x": {"/disk0": disk0, "/disk1": denied}})
 
 
 def test_a_shard_of_another_capture_is_refused_without_reading_its_samples(tmp_path, monkeypatch):

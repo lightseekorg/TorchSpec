@@ -312,6 +312,18 @@ def _validate_offline_config(config: DictConfig) -> None:
         raise ValueError(
             "inference.offline.disk_limit_gb requires inference.offline.storage_backend=segment"
         )
+    shard_dirs = config.inference.offline.shard_dirs
+    if shard_dirs is not None:
+        if not shard_dirs:
+            raise ValueError("inference.offline.shard_dirs must name at least one directory")
+        for directory in shard_dirs:
+            if not Path(str(directory)).expanduser().is_absolute():
+                raise ValueError(
+                    f"inference.offline.shard_dirs must hold absolute paths, got {directory!r}"
+                )
+        # Expanded like torchspec.offline.generate does, so "~/disk" and its full path are one.
+        if len({Path(str(directory)).expanduser() for directory in shard_dirs}) != len(shard_dirs):
+            raise ValueError("inference.offline.shard_dirs lists a directory more than once")
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:
             raise ValueError(

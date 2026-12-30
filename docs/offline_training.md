@@ -60,8 +60,10 @@ Mooncake. Set `inference.offline.num_engines` to change the number.
   RDMA, the device in `mooncake.device_name`. If a CPU-only head node lacks these, start
   training from another node.
 - **A capture that is [split across nodes](#train-from-a-capture-split-across-nodes) has this
-  many workers on each node with data.** Each of these nodes then needs the memory and the
-  RDMA device, and the starting node does not unless it has data too.
+  many workers for each shard with samples,** on the node that holds it. A node with two
+  [shard directories](#use-several-disks-on-each-node) has twice as many. Each of these nodes
+  then needs the memory and the RDMA device, and the starting node does not unless it has data
+  too.
 - **They share `mooncake.global_segment_size`.** Each worker after the first adds
   `inference.inference_batch_size` × `training.max_concurrent_batches` × 2.25 times the
   largest saved sample to the total, for the samples it has in progress. With many workers or
@@ -154,8 +156,9 @@ also deletes nothing when the disk has no free space at all.
 
 ### Replace a capture
 
-`--overwrite` deletes everything in the output directory, but only once the first new sample is in
-the memory of the process that saves it. Until then the old capture stays complete and locked. The
+`--overwrite` deletes everything in the output directory, and in the listed
+[shard directories](#use-several-disks-on-each-node) of a sharded capture, but only once the first
+new sample is in the memory of the process that saves it. Until then the old capture stays complete and locked. The
 old and the new samples never need disk space at the same time.
 
 | The run stops | What is left | What to run next |
@@ -267,6 +270,39 @@ listed nodes must be in the Ray cluster when the inference GPUs are ready, and o
 needs a Mooncake build that loads without CUDA, such as `mooncake-transfer-engine-non-cuda`. The capture stops before
 it writes or deletes anything if an entry matches no node, or if two entries match the same one.
 
+### Use several disks on each node
+
+A node often has several local disks or volumes, for example one per NUMA node. One shard per
+node writes only to the disk under the output path, so it reads and writes at the speed of that
+disk alone. List one directory on each disk in `inference.offline.shard_dirs`, and every storage
+node gets a shard in each of them, with a saver of its own:
+
+```bash
+  'inference.offline.shard_dirs=[/mnt/disk0/qwen3-8b-offline,/mnt/disk1/qwen3-8b-offline]'
+```
+
+- **The directories are the same on every storage node**, absolute, and each on its own disk.
+  The capture stops if two of them are the same place, or if two nodes see the same files.
+- **The output path holds only `shards.json`**, unless it is also one of the directories. Train
+  from the output path as usual. Every shard is read where it is, with
+  `inference.offline.num_engines` workers each, so a node with two directories gets twice the
+  workers.
+- **Setting `shard_dirs` alone makes the capture sharded.** Without `shard_across_nodes`, the node
+  that runs the command stores all shards.
+- **A shard directory belongs to one capture,** whose output path its `shard_plan.json` names.
+  The capture stops if a directory it lists holds a shard of another capture, or holds other
+  files: `--overwrite` deletes everything in the capture's directories, so one must be empty the
+  first time. A capture that was moved still trains from its new path, but resumes only at the
+  one it was made at.
+- **Every run lists every directory that already holds a shard,** also with `--overwrite`, in
+  any order, and may add new ones. Directories and the output path are compared as written, with
+  `~` expanded, and links are not followed: name them as the first run did. A run stops and names
+  a directory that it leaves out, or that its node cannot read. A resume needs every shard, so
+  keep them all; to drop a directory when you replace the capture with `--overwrite`, delete it
+  on its nodes first.
+- A machine whose disks are already striped into one volume, such as a RAID 0 array, needs
+  none of this.
+
 ### Resume a sharded capture
 
 Run the same command again. Only the missing samples go through the target model, with either
@@ -278,8 +314,9 @@ storage backend, and the checks described above cover the samples on all nodes.
   storage nodes get new samples. The capture still writes its plan and `shard.json` on every node
   with a shard. If one of those disks has no free space at all, which `pt` storage does not
   prevent, first free a few megabytes there outside the capture directory.
-- **The [disk limits](#disk-space) apply to each storage node on its own.** If a `segment` capture
-  has no room on one of them, it stops and names that node. Free space there, or continue with
+- **The [disk limits](#disk-space) apply to each shard directory on its own.** With two
+  directories on one disk or quota, `disk_limit_gb` allows twice as much there. If a `segment`
+  capture has no room in one of them, it stops and names it. Free space there, or continue with
   other storage nodes.
 - **`--overwrite` also deletes the shards on nodes that no longer store samples.** It gives a
   warning for a shard that it cannot reach. It [deletes nothing](#replace-a-capture) before every
@@ -296,9 +333,12 @@ on the local disk of one node, at the same path on every node:
 |---|---|---|
 | `dataset.json` and samples | Every node with a shard | A complete offline dataset with that node's samples |
 | `shard.json` | Every node with a shard | The shard's name and digest |
-| `shard_plan.json` | Every node with a shard, and the node that ran the capture | The names and nodes of all shards, and the revision of the capture |
+| `shard_plan.json` | Every node with a shard, and the node that ran the capture | The names, nodes and directories of all shards, and the revision of the capture |
 | `shards.json` | The node that starts training | All shards, and all samples in dataset order |
 | `vocab_mapping.pt` | The node that starts training, if the draft has a reduced vocabulary | The vocabulary mapping of the whole capture |
+
+With [several disks per node](#use-several-disks-on-each-node), the first three files are in
+each shard directory instead, and `shards.json` gives every shard's directory.
 
 Start training on the node that has `shards.json`, and set `inference.offline.data_path` to
 the shared path, as for any other capture. That node does not need a shard of its own. Every
