@@ -937,6 +937,23 @@ def test_an_unhealthy_last_step_does_not_hide_why_training_stops(
     assert unhealthy.called == stopped
 
 
+@pytest.mark.parametrize("grad_norm", [1.0, float("nan")], ids=["saved", "skipped"])
+def test_each_due_step_is_evaluated_once_even_if_its_save_is_skipped(tmp_path, grad_norm):
+    inference = _Inference([8])
+    events = _train_with(
+        inference,
+        start_step=3,
+        num_steps=2,
+        checkpoint_dir=str(tmp_path),
+        save_interval=1,
+        eval_scores=[3.0] * 5,
+        step_metrics=[_step(4, grad_norm), _step(5, grad_norm)],
+    )
+    assert inference.saved_steps == ([4, 5] if grad_norm == 1.0 else [])
+    after_training = events[events.index("train:3") :]
+    assert after_training == ["train:3", "eval", "train:4", "eval"]
+
+
 def test_a_failed_eval_does_not_lose_the_final_checkpoint(tmp_path):
     inference = _Inference([4, 0, 0])
     with mock.patch("torchspec.controller.loop.run_eval", side_effect=RuntimeError("eval failed")):

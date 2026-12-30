@@ -550,7 +550,8 @@ def training_loop(
             # ── Eval at explicit interval (if configured) ─────────
             # Skip if a checkpoint save is about to run (it will eval anyway)
             save_due = _is_save_interval_step(completed_steps, args.save_interval)
-            if eval_interval > 0 and completed_steps % eval_interval == 0 and not save_due:
+            eval_due = eval_interval > 0 and completed_steps % eval_interval == 0
+            if eval_due and not save_due:
                 evaluate(completed_steps)
 
             steps_in_current_epoch += 1
@@ -588,6 +589,8 @@ def training_loop(
                 best_eval_score = _cleanup_old_checkpoints(
                     args.checkpoint_dir, max_checkpoints(), best_eval_score
                 )
+            elif save_due and eval_due:
+                evaluate(completed_steps)  # The skipped save would have done it.
 
             _maybe_sync_draft_weights(args, completed_steps, train_group, inference_engines)
 
