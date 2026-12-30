@@ -305,7 +305,9 @@ node gets a shard in each of them, with a saver of its own:
   one it was made at.
 - **Every run lists every directory that already holds a shard,** also with `--overwrite`, in
   any order, and may add new ones. Directories and the output path are compared as written, with
-  `~` expanded, and links are not followed: name them as the first run did. A run stops and names
+  `~` expanded, and links are not followed: name them as the first run did. So the output path
+  names the capture: a run with the same `-o` is the same capture even if a link there now points
+  elsewhere, and replaces its shards with `--overwrite`. A run stops and names
   a directory that it leaves out, or that its node cannot read. A resume needs every shard, so
   keep them all; to drop a directory when you replace the capture with `--overwrite`, delete it
   on its nodes first.
