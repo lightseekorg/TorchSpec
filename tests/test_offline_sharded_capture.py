@@ -2353,7 +2353,9 @@ def test_a_link_that_points_elsewhere_later_does_not_change_the_owner(cluster, o
     assert cluster.files() == before
 
 
-@pytest.mark.parametrize("damage", ["unreadable", "damaged plan", "plan naming another output"])
+@pytest.mark.parametrize(
+    "damage", ["unreadable", "damaged plan", "plan naming another output", "empty output"]
+)
 def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(cluster, damage):
     """Nothing shows that it no longer holds a shard of the capture, or where it is."""
     cluster.capture(storage="segment", args={"offline_shard_dirs": SHARD_DIRS})
@@ -2362,6 +2364,9 @@ def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(c
         (denied / "shard_plan.json").write_text("{")
     if damage == "plan naming another output":  # Damaged otherwise, so it shows nothing.
         (denied / "shard_plan.json").write_text(json.dumps({"output": "~/elsewhere"}))
+    if damage == "empty output":  # Intact otherwise, but it names no capture.
+        plan = json.loads((denied / "shard_plan.json").read_text())
+        (denied / "shard_plan.json").write_text(json.dumps({**plan, "output": ""}))
 
     def inspect_(output_dir):
         if damage == "unreadable" and sharded_capture._root(output_dir) == denied:
@@ -2378,6 +2383,20 @@ def test_an_overwrite_does_not_pass_over_a_left_out_directory_it_can_not_check(c
     # The other nodes' copies of that directory are this capture's; n3's shows nothing.
     unsure = str(error.value).split("Its plans also name ")[1]
     assert "10.0.0.3" in unsure and "delete" not in unsure
+
+
+def test_a_listed_directory_whose_plan_lost_its_output_path_is_damaged(cluster):
+    """Not a capture from before shard directories at that directory: its shards name places."""
+    cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
+    path = _shard_dir(cluster, "n3", 0) / "shard_plan.json"
+    plan = json.loads(path.read_text())
+    del plan["output"]
+    path.write_text(json.dumps(plan))
+    cluster.train.append(_sample("t6"))
+    before = cluster.files()
+    with pytest.raises(ValueError, match=r"10\.0\.0\.3 holds a shard that cannot be used: "):
+        cluster.capture(args={"offline_shard_dirs": SHARD_DIRS})
+    assert cluster.files() == before
 
 
 @pytest.mark.parametrize("old", [True, False])

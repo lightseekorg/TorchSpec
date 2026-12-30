@@ -99,11 +99,16 @@ def _is_plan(value: Any) -> bool:
         and isinstance(value.get("capture_id"), str)
         and isinstance(value.get("revision"), str)
         and isinstance(value.get("shard_id", 0), str | None)  # A driver may have no shard.
-        # The output path of the capture. Plans from before shard directories have none: their
-        # shards were all at the output path, the directory of the plan.
-        and isinstance(value.get("output", ""), str)
         and isinstance(value.get("shards"), list)
         and all(_is_shard_entry(entry) for entry in value["shards"])
+        # The output path of the capture. Plans from before shard directories have none: their
+        # shards were all at the output path, the directory of the plan, so they name only an
+        # id and an address. Any other plan without it is damaged.
+        and (
+            isinstance(value["output"], str) and value["output"] != ""
+            if "output" in value
+            else all(len(entry) == 2 for entry in value["shards"])
+        )
     )
 
 
@@ -168,17 +173,6 @@ def _inspect_all(directories: list[str], output_dir: str) -> dict[str, dict[str,
         except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop, or an unknown ~user.
             found[directory] = {"error": str(exc), "address": get_current_node_ip()}
     return found
-
-
-def _names_another(state: dict[str, Any]) -> bool:
-    """Whether an intact plan shows that a directory holds the shard of another capture.
-
-    A plan without an output path is from before shard directories only if its shards are pairs
-    of id and address; one that lost the field otherwise shows nothing.
-    """
-    if not state["plan"] or state["is_ours"]:
-        return False
-    return state["owner"] is not None or all(len(entry) == 2 for entry in state["listed"])
 
 
 def _is_leftover(path: Path) -> bool:
@@ -648,7 +642,7 @@ class ShardedCapture:
             if state is not None and state["holds_shard"] and state["plan"] and state["is_ours"]:
                 kept[shard] = unlisted[shard]
             # Only an intact plan of another capture shows that a directory is not ours.
-            elif state is None or (state["holds_shard"] and not _names_another(state)):
+            elif state is None or (state["holds_shard"] and not state["plan"]):
                 self.unsure[shard] = unlisted[shard]
         return kept
 
