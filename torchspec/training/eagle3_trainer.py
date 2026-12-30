@@ -32,6 +32,7 @@ from torchspec.models.eagle3 import compute_lazy_target_padded, compute_target_p
 from torchspec.models.target.target_utils import load_synced_target_lm_head
 from torchspec.training import checkpoint
 from torchspec.training.fsdp import apply_fsdp2, fsdp2_load_full_state_dict
+from torchspec.training.lr_scheduler import resolve_wsd_decay_params
 from torchspec.training.optimizer import BF16Optimizer
 from torchspec.training.trainer import DeferredTrainMetrics, Trainer
 from torchspec.transfer.mooncake.utils import check_mooncake_master_available
@@ -186,12 +187,9 @@ class Eagle3Trainer(Trainer):
         self.t2d = self.draft_model.t2d if self.eagle3.vocab_pruning else None
 
         decay_style = getattr(self.args, "lr_decay_style", "cosine")
-        wsd_decay_steps = None
-        wsd_decay_style = None
-        if decay_style == "WSD":
-            wsd_ratio = getattr(self.args, "lr_wsd_decay_ratio", 0.2)
-            wsd_decay_steps = int(wsd_ratio * self.args.lr_total_steps)
-            wsd_decay_style = getattr(self.args, "lr_wsd_decay_style", "cosine")
+        wsd_decay_steps, wsd_decay_style = resolve_wsd_decay_params(
+            self.args, self.args.lr_total_steps, prefer_dflash_keys=False
+        )
         self.optimizer = BF16Optimizer(
             self.draft_model,
             lr=self.args.learning_rate,

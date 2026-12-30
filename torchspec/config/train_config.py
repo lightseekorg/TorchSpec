@@ -162,8 +162,8 @@ class TrainingConfig:
     max_accept_len_drop: float = 0.0  # Below eval/accept_len of the initial weights.
     max_expert_share: float = 0.0  # Of one expert in the choices of a layer (DeepSeek V4.1 only).
 
-    # WSD LR schedule parameters (used by DFlash trainer only)
-    wsd_decay_ratio: float = 0.2
+    # WSD LR schedule parameters (DFlash overrides; fall back to lr_wsd_decay_* when None)
+    wsd_decay_ratio: Optional[float] = None
     wsd_decay_style: Optional[str] = None
 
     # DFlash-specific parameters (ignored for Eagle3 training)
