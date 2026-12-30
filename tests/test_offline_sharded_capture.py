@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import io
 import json
 import os
 import re
@@ -25,7 +26,13 @@ from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.controller import inference_manager, training_controller
 from torchspec.inference import factory
 from torchspec.offline import dataset as offline_dataset
-from torchspec.offline import generate, saving_actor, segment_store, sharded_capture
+from torchspec.offline import (
+    generate,
+    saving_actor,
+    segment_store,
+    sharded_capture,
+    vocab_mapping,
+)
 from torchspec.offline.dataset import OfflineDataset, create_new_dataset
 from torchspec.offline.disk_budget import DiskFullError, NoRoomError
 from torchspec.offline.shards import (
@@ -1467,18 +1474,36 @@ def test_a_resume_without_room_for_the_vocab_mapping_says_how_many_samples_are_s
     cluster.capture()
     cluster.train.append(_sample("t6"))
 
-    def no_room(*args, **kwargs):
-        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-
     with (
-        patch.object(generate, "save_vocab_mapping", no_room),
+        _no_room_for_the_vocab_mapping(),
         pytest.raises(
             DiskFullError,
             match=r"8 of 9 samples are saved .*vocab_mapping\.pt: .*without --overwrite",
         ),
     ):
         cluster.capture()
+    assert not [path for path in cluster.files() if path.name.endswith(".tmp")]  # None partial.
     assert cluster.capture() == {"train": 7, "eval": 2}
+
+
+@contextmanager
+def _no_room_for_the_vocab_mapping():
+    """A full disk under the file that save_vocab_mapping writes, after part of it is written."""
+
+    class Full(io.FileIO):
+        def write(self, data):
+            super().write(bytes(data[:10]))
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def opened(path, mode="r", *args, **kwargs):
+        return (
+            io.BufferedWriter(Full(path, mode))
+            if "w" in mode
+            else open(path, mode, *args, **kwargs)
+        )
+
+    with patch.object(vocab_mapping, "open", opened, create=True):
+        yield
 
 
 def test_a_driver_without_a_shard_gets_the_vocab_mapping(cluster):
