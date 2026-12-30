@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import contextlib
+import functools
 import hashlib
 import json
 import logging as _logging
@@ -41,7 +42,12 @@ from torchspec.data.parse import (
 )
 from torchspec.data.preprocessing import _normalize_conversation, preprocess_conversations
 from torchspec.data.renderers import RENDERER_REGISTRY
-from torchspec.data.renderers.smg import SmgRenderer, effective_renderer, prepare_checkpoint
+from torchspec.data.renderers.smg import (
+    SmgRenderer,
+    check_render_clock,
+    effective_renderer,
+    prepare_checkpoint,
+)
 from torchspec.data.renderers.smg_k3 import SmgK3Renderer
 from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.data.utils import (
@@ -78,11 +84,17 @@ _PRETOKENIZED_CONTRACT_COLUMNS = frozenset(
 )
 
 
-def _is_pretokenized_dataset(dataset) -> bool:
+def _is_pretokenized_dataset(dataset, prompt_key: str = "conversations") -> bool:
     """Return whether an HF dataset exposes the offline token/mask contract."""
-    columns = set(getattr(dataset, "column_names", None) or ())
+    columns = getattr(dataset, "column_names", None)
+    typed = columns is not None
+    if not typed:  # A stream of a JSON file does not know its columns, so the first row decides.
+        columns = first = next(iter(dataset), {})
+    columns = set(columns)
     has_ids = "input_ids" in columns
     has_mask = bool(columns & {"packed_loss_mask", "loss_mask"})
+    if not typed:  # Rows with a conversation are rendered, whatever else they have.
+        return has_ids and has_mask and not first.get(prompt_key)
     if has_ids != has_mask:
         raise ValueError(
             "Pretokenized datasets must provide input_ids together with "
@@ -306,7 +318,26 @@ def _init_pool_worker(worker_init, *initargs):
     """
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-    worker_init(*initargs)
+    # A Pool replaces a worker whose initializer raises and never tells the
+    # parent, which then waits forever. Keep the error for the first task, so
+    # the load stops on the first failed start, even one a retry might survive.
+    # BaseException too: a PyO3 panic in a native tokenizer is one.
+    try:
+        worker_init(*initargs)
+    except BaseException as exc:
+        _worker_state["init_error"] = exc
+
+
+def _run_pool_task(worker_fn, item):
+    """Run ``worker_fn``, or raise the error that stopped this worker's initializer."""
+    error = _worker_state.get("init_error")
+    if isinstance(error, Exception):
+        raise error
+    if error is not None:
+        # Not re-raised as is: the parent may be unable to unpickle it (a PyO3
+        # panic's class), and SystemExit or KeyboardInterrupt would end the worker.
+        raise RuntimeError(f"Dataset worker failed to start: {type(error).__name__}: {error}")
+    return worker_fn(item)
 
 
 def _init_format_worker(
@@ -391,9 +422,8 @@ def load_conversation_dataset(args):
     construction and loss-mask derivation.
 
     A dataset that already carries ``input_ids`` plus a loss mask is loaded
-    directly and is never rendered or truncated again. Detection needs a typed
-    schema, so this covers Parquet/Arrow paths and Hub repos; a JSONL file is
-    always treated as raw conversations.
+    directly and is never rendered or truncated again. Detection reads the schema,
+    or the first row of a local JSON file, which has none.
 
     Returns list of dicts. Fields depend on mode:
         defer_tokenization=True:  data_id, formatted_prompt, multimodal_inputs, metadata
@@ -427,7 +457,7 @@ def load_conversation_dataset(args):
     # pretokenized corpus is never rendered, so a config that sets neither is
     # complete rather than under-specified. The checks above are decidable from
     # the config alone and stay there.
-    if _is_pretokenized_dataset(hf_dataset):
+    if _is_pretokenized_dataset(hf_dataset, prompt_key):
         if defer_tokenization:
             raise ValueError("Pretokenized datasets require defer_tokenization=False")
         logger.info("Detected offline pretokenized input_ids/loss-mask dataset")
@@ -465,6 +495,9 @@ def load_conversation_dataset(args):
             "include_end_token": getattr(args, "smg_include_end_token", True),
             "render_instant": getattr(args, "smg_render_instant", None),
         }
+        if renderer_name == "smg":
+            # Pool workers that fail to start are restarted, not reported.
+            check_render_clock(tokenizer_path, smg_options["render_instant"])
 
     custom_template = TEMPLATE_REGISTRY.get(chat_template_name) if not renderer_name else None
 
@@ -625,7 +658,9 @@ def load_conversation_dataset(args):
         else:
             results = list(
                 tqdm(
-                    pool.imap(worker_fn, work_items, chunksize=64),
+                    pool.imap(
+                        functools.partial(_run_pool_task, worker_fn), work_items, chunksize=64
+                    ),
                     total=len(work_items),
                     desc=desc,
                 )

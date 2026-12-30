@@ -12,7 +12,7 @@ from omegaconf import OmegaConf
 from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.offline import disk_budget, segment_store
 from torchspec.offline.dataset import OfflineDataset
-from torchspec.offline.disk_budget import GIB, DiskBudget, DiskFullError
+from torchspec.offline.disk_budget import GIB, DiskBudget, DiskFullError, NoRoomError
 
 SEGMENT = 8192  # holds two of the records below
 COUNT = 7
@@ -239,13 +239,14 @@ def test_an_overwrite_needs_room_for_samples_as_large_as_the_old_ones(tmp_path, 
     assert OfflineDataset(tmp_path).count("train") == 1
     # A large file that is no sample does not matter.
     (tmp_path / "checkpoints").mkdir()
-    (tmp_path / "checkpoints" / "model.pt").write_bytes(bytes(2 * size))
+    for name in ("checkpoints/model.pt", "segments/copy.dat"):
+        (tmp_path / name).write_bytes(bytes(2 * size))
     _open(tmp_path, DiskBudget(limit_gb=size / GIB), overwrite=True).close()
     assert OfflineDataset(tmp_path).count("train") == 0
 
 
 def test_an_overwrite_of_pt_samples_allows_for_the_padding_of_a_segment(tmp_path):
-    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False, storage="pt")
     _append(dataset, 0, seq_len=2000)
     size = next((tmp_path / "samples").iterdir()).stat().st_size
     with pytest.raises(DiskFullError, match="Not overwriting"):
@@ -259,6 +260,29 @@ def test_an_overwrite_on_a_disk_without_free_space_is_refused(tmp_path, monkeypa
     with pytest.raises(DiskFullError, match="Not overwriting.*Free some space first"):
         _open(tmp_path, DiskBudget(), overwrite=True)
     assert _saved(tmp_path) == COUNT
+
+
+@pytest.mark.parametrize("budget", ["reserve", "limit"])
+def test_a_refused_file_leaves_the_dataset_usable(tmp_path, monkeypatch, budget):
+    """A sharded capture keeps a refused sample for another disk, and saves later ones here."""
+    disk = _Disk(tmp_path, size=6 * SEGMENT)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", disk.free)
+    if budget == "reserve":
+        budget = DiskBudget(reserve_gb=4 * SEGMENT / GIB)
+    else:
+        budget = DiskBudget(limit_gb=2 * SEGMENT / GIB)
+    dataset = _open(tmp_path, budget)
+    for index in range(4):
+        _append(dataset, index)
+    for _ in range(2):  # Asked again, it refuses again, and writes nothing.
+        with pytest.raises(NoRoomError):
+            _append(dataset, 4)
+    assert _used(tmp_path) == 2 * SEGMENT
+    assert dataset.ids("train") == {"0", "1", "2", "3"}
+
+    dataset.flush()
+    dataset.close()
+    assert _saved(tmp_path) == 4
 
 
 @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
@@ -297,9 +321,11 @@ def test_a_disk_that_fills_during_a_write_keeps_the_commits(
         return real(fd, *args)
 
     monkeypatch.setattr(segment_store.os, function, full)
-    with pytest.raises(DiskFullError, match=os.strerror(code)):
+    with pytest.raises(DiskFullError, match=os.strerror(code)) as error:
         _append(dataset, 2)
         dataset.flush()
+    # Part of the sample may be on the disk, so no other disk may take it in its place.
+    assert not isinstance(error.value, NoRoomError)
     dataset.close()
     monkeypatch.setattr(segment_store.os, function, real)
 
@@ -340,6 +366,7 @@ def test_invalid_settings_are_rejected(values):
 def test_a_limit_needs_segment_storage():
     config = OmegaConf.structured(Config)
     config.inference.offline.disk_limit_gb = 100.0
+    config.inference.offline.storage_backend = "pt"
     with pytest.raises(ValueError, match="requires inference.offline.storage_backend=segment"):
         _validate_offline_config(config)
     config.inference.offline.storage_backend = "segment"

@@ -1,6 +1,26 @@
 # TorchSpec
 
-TorchSpec is a torch-native speculative decoding training framework. We introduce a disaggregated way of training speculative decoding draft models where inference and training are fully decoupled and stream hidden states directly from inference engine groups to distributed training workers via [Mooncake](https://github.com/kvcache-ai/Mooncake) store, allowing each side to scale independently.
+<p align="center">
+  <img src="docs/torchspec_logo.svg" alt="TorchSpec: a cycle of Collect Data, Training Experiments and Update Deployment" width="260">
+</p>
+
+<p align="center">
+  <a href="https://arxiv.org/abs/2612.40677"><b>Paper</b></a> |
+  <a href="https://lightseek.org/blog/"><b>Blog</b></a> |
+  <a href="https://www.youtube.com/watch?v=M7fbxwBSIeI"><b>Talk</b></a> |
+  <a href="docs/"><b>All docs</b></a> |
+  <a href="https://huggingface.co/lightseekorg"><b>Models</b></a>
+</p>
+
+<p align="center">
+  <a href="https://hub.docker.com/r/lightseekorg/torchspec"><img src="https://img.shields.io/docker/pulls/lightseekorg/torchspec?logo=docker&label=docker" alt="Docker pulls"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/lightseekorg/TorchSpec" alt="License"></a>
+  <a href="https://github.com/lightseekorg/TorchSpec/commits/main"><img src="https://img.shields.io/github/commit-activity/w/lightseekorg/TorchSpec" alt="Commit activity"></a>
+</p>
+
+TorchSpec is a torch-native speculative decoding training framework. Our mission is to make draft model training fast and reliable for production workloads.
+
+We introduce a disaggregated way of training speculative decoding draft models where inference and training are fully decoupled and stream hidden states directly from inference engine groups to distributed training workers via [Mooncake](https://github.com/kvcache-ai/Mooncake) store, allowing each side to scale independently.
 
 ## Adoption
 
@@ -32,6 +52,8 @@ Draft models trained with TorchSpec, available from other organizations:
 
 ## 🚀 Blogs and Announcements
 
+- 🔥 [TorchSpec v2: Toward Self-Accelerating Inference](https://lightseek.org/blog/torchspec-v2.html) (Dec 2026)
+- 📄 [TorchSpec: A Framework for Disaggregated Speculative Decode Training](https://arxiv.org/abs/2612.40677) (arXiv, Dec 2026)
 - TorchSpec now integrates [SMG](https://github.com/smg-project/smg) for chat templating and tokenization in supported text training paths. (Oct 2026)
 - 🔥 [TorchSpec: Speculative Decoding Training at Scale](https://www.youtube.com/watch?v=M7fbxwBSIeI) (Youtube Video, Ray Summit 2026)
 - [Releasing Kimi K3 Draft Collection: Efficient Draft Training in TorchSpec](https://lightseek.org/blog/kimi-k3-draft-collection.html) (Sep 2026)
@@ -48,8 +70,10 @@ Draft models trained with TorchSpec, available from other organizations:
 - [Examples](#examples)
 - [Training Modes](#training-modes)
 - [Checkpoint Conversion](#checkpoint-conversion)
+- [Acceptance Benchmark](#acceptance-benchmark)
 - [Metrics Reporting](#metrics-reporting)
 - [Troubleshooting](#troubleshooting)
+- [Citation](#citation)
 
 ## Architecture Overview
 
@@ -95,14 +119,6 @@ Override config values directly from the CLI:
 
 ### Quick Setup
 
-Source installs build the bundled Rust tokenizer. Install [Rust/rustup](https://rustup.rs/)
-and select the pinned toolchain first (prebuilt wheels and Docker runtime images
-do not need a compiler):
-
-```bash
-rustup toolchain install 1.98.0 --profile minimal
-```
-
 ```bash
 # Install with vLLM
 ./tools/build_conda.sh 1 vllm
@@ -135,17 +151,16 @@ pip install -e ".[fa]"
 ### Training tokenizer
 
 Supported text profiles (`llama3`, `qwen`, `qwen3-thinking`) and
-Kimi-K3 use SMG's Rust tokenizer in-process by default. Its native extension ships
-in the TorchSpec wheel, and `pip install -e .` builds it automatically. Source
-builds need Rust 1.98.0; prebuilt wheels and our Docker runtime images do not.
+Kimi-K3 use SMG's tokenizer in-process by default, through its Python package
+(`smg` on PyPI), which TorchSpec installs as a dependency. No compiler is needed.
 See [installation details](docs/smg-tokenization.md#installation).
 
 To explicitly use the old tokenizer, set `dataset.rendering_backend: huggingface`
 or pass `dataset.rendering_backend=huggingface` on the CLI. Non-K3 deferred/decode training,
 other templates, and custom renderers retain their existing auto routing. Both built-in
 K3 backends require complete, unformatted conversations; the HF fallback does not
-enable deferred/decode or preformatted/generation-prefix modes. Missing
-SMG bindings and rendering errors never silently change the selected backend.
+enable deferred/decode or preformatted/generation-prefix modes. A missing
+SMG package and rendering errors never silently change the selected backend.
 See [SMG setup, supported paths, and correctness gates](docs/smg-tokenization.md).
 
 ### Backend-Specific Usage
@@ -193,7 +208,7 @@ See [examples/README.md](examples/README.md) for more details about each example
 
 ### Offline Replay Training
 
-Offline replay ([Docs](docs/offline_training.md)) is a training mode that separates target-output generation from draft-model training by reading hidden states from disk. Recommended for testing and development on 1 GPU.
+Offline replay ([Docs](docs/offline_training.md)) is a training mode that separates target-output generation from draft-model training by reading hidden states from disk. The target model and the draft model then do not need GPUs at the same time, so development works on 1 GPU, and one capture can serve many training runs. The capture can also be split across the disks of several nodes. See the [offline training example](examples/offline-training/) for the steps.
 
 
 ### Resume vs. Continual Training
@@ -256,7 +271,7 @@ python tools/convert_to_hf.py --input-dir ./outputs/my_experiment/iter_0010000/
 
 Vocabulary pruning, which reduces the draft model `lm_head` to a smaller token set and emits `d2t` and `t2d` mappings, can be applied either during training or at conversion time.
 
-DFlash2 requires the full target vocabulary. Do not set `draft_vocab_size` or pass `--prune-vocab` for a DFlash2 model.
+DFlash2 requires the full target vocabulary. Do not set `draft_vocab_size` or pass `--prune-vocab` for a DFlash2 model. `--prune-vocab` also refuses DFlash and DSpark drafts, which have no `lm_head` of their own.
 
 - **Pre-pruning**: set `draft_vocab_size` in your training config. The checkpoint already contains the pruned `lm_head` and `d2t`/`t2d` buffers, so the basic conversion command is enough.
 - **Post-pruning**: train with the full vocabulary, then pass `--prune-vocab` at conversion time together with a representative dataset to compute token frequencies.
@@ -273,6 +288,17 @@ python tools/convert_to_hf.py \
 ```
 
 Pass `--cache-dir ./cache` to reuse the tokenized dataset cache from training.
+
+## Acceptance Benchmark
+
+`tools/benchmark_acceptance.py` converts a draft checkpoint, serves it with vLLM and reports its acceptance length on a fixed prompt set. It can also compare two checkpoints with a paired confidence interval. See [docs/acceptance_benchmark.md](docs/acceptance_benchmark.md).
+
+```bash
+python tools/benchmark_acceptance.py run \
+    --checkpoint ./outputs/my_experiment/iter_0010000/ \
+    --convert-args "--config path/to/draft_config.json" \
+    --target Qwen/Qwen3-8B --output-dir ./results/iter_0010000
+```
 
 ## Metrics Reporting
 
@@ -326,3 +352,19 @@ The path must be absolute and writable from all nodes. If `TORCHSPEC_LOG_DIR` is
 | Stuck or failing distributed runs, Ray actor errors | [docs/debugging_ray_jobs.md](docs/debugging_ray_jobs.md) |
 | Ray cluster setup, actor hierarchy, placement groups | [docs/ray.md](docs/ray.md) |
 | Pipeline bottlenecks, slow steps, throughput analysis | [docs/performance_metrics.md](docs/performance_metrics.md) |
+
+## Citation
+
+If you use TorchSpec in your research, please cite:
+
+```bibtex
+@misc{wang2026torchspecframeworkdisaggregatedspeculative,
+      title={TorchSpec: A Framework for Disaggregated Speculative Decode Training},
+      author={Yubo Wang and Yinghui Liu and Qingyang Wu and Doğaç Eldenk and Yineng Zhang},
+      year={2026},
+      eprint={2612.40677},
+      archivePrefix={arXiv},
+      primaryClass={cs.DC},
+      url={https://arxiv.org/abs/2612.40677},
+}
+```

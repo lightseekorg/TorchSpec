@@ -125,7 +125,7 @@ def test_k3_passes_nested_and_float_tool_values_to_native_render(value, as_json)
         {
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"function": {"name": "lookup", "arguments": arguments}}],
+            "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": arguments}}],
         }
     ]
 
@@ -147,6 +147,98 @@ def test_k3_passes_nested_and_float_tool_values_to_native_render(value, as_json)
         return_tensors=None,
         return_dict=False,
     ) == [99]
+
+
+@pytest.mark.parametrize(
+    "fields, sent",
+    [
+        # Whitespace-only reasoning: the checkpoint writes an empty think block.
+        ({"reasoning_content": "\n\n\n", "thinking": "\n\n\n"}, {}),
+        ({"reasoning": " \t"}, {}),
+        # The checkpoint reads reasoning_content first, so a blank one wins.
+        ({"reasoning_content": "\n", "reasoning": "real"}, {}),
+        # Text with surrounding whitespace is written unchanged.
+        ({"reasoning_content": "\nthink\n"}, {"reasoning_content": "\nthink\n"}),
+        (
+            {"reasoning_content": "", "reasoning": "real"},
+            {"reasoning_content": "", "reasoning": "real"},
+        ),
+    ],
+)
+def test_k3_leaves_out_blank_reasoning_as_the_checkpoint_does(fields, sent):
+    messages = [
+        {"role": "user", "content": "q", "reasoning_content": "\n"},
+        {"role": "assistant", "content": "a", **fields},
+    ]
+    original = json.loads(json.dumps(messages))
+
+    class Native:
+        def render(self, actual, **kwargs):
+            # Only assistant reasoning is touched; the caller's rows are not.
+            assert actual == [messages[0], {"role": "assistant", "content": "a", **sent}]
+            return {"segmentwise": True, "input_ids": [99]}
+
+    tokenizer = object.__new__(_K3Tokenizer)
+    tokenizer.native = Native()
+    tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=False,
+        preserve_thinking=True,
+        padding=False,
+        truncation=False,
+        return_tensors=None,
+        return_dict=False,
+    )
+    assert messages == original
+
+
+def test_k3_id_less_tool_results_keep_positional_pairing():
+    messages = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"function": {"name": "lookup", "arguments": "{}"}},
+                {"id": None, "function": {"name": "fetch", "arguments": "{}"}},
+                {"id": "c3", "function": {"name": "find", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "content": "a"},
+        {"role": "tool", "tool_call_id": None, "content": "b"},
+        {"role": "tool", "tool_call_id": "c3", "content": "c"},
+        {"role": "assistant", "content": "done"},
+    ]
+    original = json.loads(json.dumps(messages))
+    sent = []
+
+    class Native:
+        def render(self, actual, **kwargs):
+            sent.append(actual)
+            return {"segmentwise": True, "input_ids": [99]}
+
+    tokenizer = object.__new__(_K3Tokenizer)
+    tokenizer.native = Native()
+    tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=False,
+        preserve_thinking=True,
+        padding=False,
+        truncation=False,
+        return_tensors=None,
+        return_dict=False,
+    )
+    assert messages == original
+    calls = [call["id"] for call in sent[0][1]["tool_calls"]]
+    results = [message["tool_call_id"] for message in sent[0][2:5]]
+    # Every id is a string, as SMG requires; real ids are kept; the placeholders
+    # are distinct and pair nothing, so the run keeps its positions.
+    assert all(isinstance(i, str) and i for i in calls + results)
+    assert calls[2] == results[2] == "c3"
+    assert len(set(calls)) == 3
+    assert not set(results[:2]) & set(calls)
 
 
 def test_k3_refuses_flat_encoding_and_nontext_inputs():

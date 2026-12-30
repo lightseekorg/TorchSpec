@@ -17,7 +17,7 @@ from torchspec.training.optimizer import BF16Optimizer
 from torchspec.utils.distributed import init_gloo_group
 
 
-def _make_trainer(root, device, strategy=None, continual=False):
+def _make_trainer(root, device, strategy=None, continual=False, expert_lr=1.0):
     model = torch.nn.Linear(8, 8, dtype=torch.bfloat16, device=device)
     if device.type == "cpu":
         # A trainable parameter with no gradient must keep its lazy Adam state.
@@ -34,7 +34,13 @@ def _make_trainer(root, device, strategy=None, continual=False):
     if strategy:
         mesh = dist.device_mesh.init_device_mesh("cuda", (dist.get_world_size(),))
         model = apply_fsdp2(model, mesh=mesh, args=args)
-    optimizer = BF16Optimizer(model, lr=0.01 if not continual else 0.025, total_steps=16)
+    optimizer = BF16Optimizer(
+        model,
+        lr=0.01 if not continual else 0.025,
+        total_steps=16,
+        expert_params=[model.weight],
+        expert_lr_multiplier=expert_lr,
+    )
     return SimpleNamespace(
         model=model,
         optimizer=optimizer,
@@ -84,9 +90,9 @@ def _check_resume(trainer, reference):
     assert trainer.global_step == reference.global_step
 
 
-def _round_trip(root, device, strategy=None):
+def _round_trip(root, device, strategy=None, expert_lr=1.0):
     torch.manual_seed(42)
-    reference = _make_trainer(root, device, strategy)
+    reference = _make_trainer(root, device, strategy, expert_lr=expert_lr)
     _update(reference, device)
     _update(reference, device)
     torch.manual_seed(700 + dist.get_rank())
@@ -96,7 +102,7 @@ def _round_trip(root, device, strategy=None):
 
     # Continual training takes the checkpoint weights and fp32 masters but
     # retains its own schedule, random stream and empty optimizer state.
-    continual = _make_trainer(root, device, strategy, continual=True)
+    continual = _make_trainer(root, device, strategy, continual=True, expert_lr=expert_lr)
     schedule = continual.lr_scheduler.state_dict()
     groups = continual.optimizer.state_dict()["param_groups"]
     fresh_rng = torch.get_rng_state()
@@ -113,7 +119,7 @@ def _round_trip(root, device, strategy=None):
     _check_weights(continual, reference)
 
     torch.manual_seed(1234)
-    resumed = _make_trainer(root, device, strategy)
+    resumed = _make_trainer(root, device, strategy, expert_lr=expert_lr)
     assert not resumed.optimizer.state
     payload = checkpoint.load(resumed)
     checkpoint.finalize_load(resumed, payload)
@@ -171,8 +177,61 @@ def cpu_checkpoint_dir(tmp_path, monkeypatch):
         dist.destroy_process_group()
 
 
-def test_cpu_checkpoint_resume(cpu_checkpoint_dir):
-    _round_trip(cpu_checkpoint_dir, torch.device("cpu"))
+# The first weight in a second group changes the order of the weights in the optimizer.
+@pytest.mark.parametrize("expert_lr", [1.0, 10.0])
+def test_cpu_checkpoint_resume(cpu_checkpoint_dir, expert_lr):
+    _round_trip(cpu_checkpoint_dir, torch.device("cpu"), expert_lr=expert_lr)
+
+
+@pytest.mark.parametrize("expert_lr", [10.0, 2.0])
+def test_a_resume_warns_that_it_keeps_the_saved_rates(cpu_checkpoint_dir, expert_lr):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device, expert_lr=10.0)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    other = _make_trainer(cpu_checkpoint_dir, device, expert_lr=expert_lr)
+    with patch.object(checkpoint.logger, "warning") as warning:
+        checkpoint.load(other)
+    kept = "keeps the (peak, minimum) learning rates"
+    assert any(kept in c.args[0] for c in warning.call_args_list) == (expert_lr != 10.0)
+
+
+def test_a_resume_warns_that_it_keeps_the_saved_minimum_rate(cpu_checkpoint_dir):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    other = _make_trainer(cpu_checkpoint_dir, device)
+    other.lr_scheduler.min_lr = 0.001
+    with patch.object(checkpoint.logger, "warning") as warning:
+        checkpoint.load(other)
+    assert any("minimum) learning rates" in call.args[0] for call in warning.call_args_list)
+
+
+def test_a_damaged_scheduler_checkpoint_stops_the_resume(cpu_checkpoint_dir):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    files = list(cpu_checkpoint_dir.glob("iter_*/lr_scheduler/*.distcp"))
+    assert files
+    for file in files:
+        file.write_bytes(b"")
+    # With the schedule at step 0, the trained weights would go through the warmup again.
+    with pytest.raises(RuntimeError, match="(?s)LR scheduler .* training.continual_training=true"):
+        checkpoint.load(_make_trainer(cpu_checkpoint_dir, device))
+    continual = _make_trainer(cpu_checkpoint_dir, device, continual=True)
+    assert checkpoint.load(continual) is not None
+
+
+def test_another_expert_multiplier_is_refused_with_advice(cpu_checkpoint_dir):
+    device = torch.device("cpu")
+    trained = _make_trainer(cpu_checkpoint_dir, device)
+    _update(trained, device)
+    checkpoint.save(trained, step=0)
+    other = _make_trainer(cpu_checkpoint_dir, device, expert_lr=10.0)
+    with pytest.raises(RuntimeError, match="training.continual_training=true"):
+        checkpoint.load(other)
 
 
 def test_model_only_checkpoint_requires_continual_training(cpu_checkpoint_dir):

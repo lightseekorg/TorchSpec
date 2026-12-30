@@ -61,10 +61,19 @@ def cases():
     )
     yield "reasoning", pair("Think", "Answer", reasoning_content="Reason 中文"), None
     yield "reasoning_alias", pair("Think", "Answer", reasoning="Alternate reason"), None
+    # The checkpoint leaves whitespace-only reasoning out; SMG 1.18 alone would not.
+    yield "blank_reasoning", pair("Think", "Answer", reasoning_content="\n\n\n"), None
+    yield "blank_reasoning_alias", pair("Think", "Answer", reasoning=" \t "), None
     yield "multi_turn", pair("first", "first answer") + pair("second", "second answer"), None
     yield "named_assistant", pair("Hi", "Answer", name="named café"), None
     yield "system", [{"role": "system", "content": "Follow the user."}] + pair("Hi", "Answer"), None
-    for arguments in [{"query": "中文 <|open|>"}, '{"query": "中文 <|open|>"}']:
+    nested = {"query": "x", "filters": {"tags": ["a", "b"], "limit": 2.5}}
+    for arguments in [
+        {"query": "中文 <|open|>"},
+        '{"query": "中文 <|open|>"}',
+        nested,
+        json.dumps(nested, separators=(",", ":")),
+    ]:
         call = {
             "id": "call_a",
             "type": "function",
@@ -74,7 +83,37 @@ def cases():
             {"role": "tool", "tool_call_id": "call_a", "content": "Found"},
             {"role": "assistant", "content": "Here it is"},
         ]
-        yield "tools_" + type(arguments).__name__, messages, tools
+        nesting = "_nested" if "filters" in str(arguments) else ""
+        yield "tools_" + type(arguments).__name__ + nesting, messages, tools
+    # Calls and results without ids, missing or null (as Arrow rows store them).
+    # Different names catch results paired with the wrong call.
+    first, second = '{"query": "a"}', '{"query": "b"}'
+    messages = pair(
+        "Find two",
+        "",
+        tool_calls=[
+            {"function": {"name": "lookup", "arguments": first}},
+            {"name": "fetch", "arguments": second},
+        ],
+    ) + [
+        {"role": "tool", "content": "Found a"},
+        {"role": "tool", "content": "Found b"},
+        {"role": "assistant", "content": "Here they are"},
+    ]
+    yield "tools_two_calls_without_ids", messages, tools
+    messages = pair(
+        "Find two",
+        "",
+        tool_calls=[
+            {"id": None, "type": None, "function": {"name": "lookup", "arguments": first}},
+            {"id": None, "type": None, "function": {"name": "fetch", "arguments": second}},
+        ],
+    ) + [
+        {"role": "tool", "tool_call_id": None, "content": "Found a"},
+        {"role": "tool", "tool_call_id": None, "content": "Found b"},
+        {"role": "assistant", "content": "Here they are"},
+    ]
+    yield "tools_null_ids", messages, tools
     yield "unused_tools", pair("Hi", "Hello"), tools
 
 

@@ -29,7 +29,7 @@ from torchspec.training.dflash_trainer import DFlashTrainer
 
 class DFlash2Trainer(DFlashTrainer):
     _draft_config_class = DFlash2Config
-    _extra_loss_component_keys = ["selector_loss"]
+    _extra_loss_component_keys = ["l1_loss", "selector_loss"]
 
     def __init__(self, args: Namespace):
         super().__init__(args)
@@ -60,4 +60,5 @@ class DFlash2Trainer(DFlashTrainer):
             ce_loss_alpha=self.ce_loss_alpha,
             l1_loss_alpha=self.l1_loss_alpha,
             selector_loss_alpha=self.selector_loss_alpha,
+            anchor_trim=self.anchor_trim,
         )

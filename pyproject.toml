@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel", "setuptools-rust==1.13.0"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -29,13 +29,13 @@ dependencies = [
     "omegaconf",
     "ray",
     "numba",
+    # SMG's Python tokenizer for training rendering. Token IDs can change between
+    # releases: qualify a new release with tools/qualification before bumping.
+    "smg==1.18.0",
 ]
 
-[tool.setuptools.package-dir]
-torchspec_smg = "bindings/smg-tokenizer/python/torchspec_smg"
-
 [tool.setuptools.packages.find]
-where = [".", "bindings/smg-tokenizer/python"]
+where = ["."]
 include = ["torchspec*"]
 namespaces = false
 
@@ -74,6 +74,8 @@ version = {file = "version.txt"}
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# The unmodified reference model of the DeepSeek V4.1 tests.
+extend-exclude = ["tests/deepseek_v41/official_1214"]
 
 [tool.ruff.lint]
 # PLC0415: imports go at the top of a module. Mark an exception with the reason, such as an

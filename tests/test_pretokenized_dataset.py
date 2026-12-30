@@ -1,7 +1,9 @@
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
+from datasets import IterableDataset
 
 from torchspec.data.dataset import (
     _is_pretokenized_dataset,
@@ -163,6 +165,30 @@ def test_parquet_dataset_bypasses_rendering_end_to_end(tmp_path):
     assert [prompt["data_id"] for prompt in prompts] == ["row-1", "row-2"]
     assert prompts[0]["metadata"] == {"corpus": "example-corpus"}
     assert not (tmp_path / "cache").exists()
+
+
+def test_json_lines_bypass_rendering_end_to_end(tmp_path):
+    """A stream of a local JSON file has no column names."""
+    path = tmp_path / "pretokenized.jsonl"
+    path.write_text("".join(json.dumps(_row(data_id=name)) + "\n" for name in ("a", "b")))
+
+    loaded = load_conversation_dataset(_pretokenized_args(path, tmp_path))
+
+    assert [row["data_id"] for row in loaded] == ["a", "b"]
+    assert loaded[0]["packed_loss_mask"] == "2,2,1"
+
+
+@pytest.mark.parametrize("extra", [{}, {"loss_mask": [0, 1]}])
+def test_json_conversations_that_also_have_ids_are_still_rendered(extra):
+    message = {"role": "user", "content": "Hi"}
+    rows = [{"conversations": [message], "input_ids": [1, 2], **extra}]
+    assert not _is_pretokenized_dataset(IterableDataset.from_generator(lambda: iter(rows)))
+
+
+@pytest.mark.parametrize("conversations", [None, []])
+def test_json_tokens_with_an_empty_conversation_are_not_rendered(conversations):
+    rows = [{"conversations": conversations, "input_ids": [1, 2], "loss_mask": [0, 1]}]
+    assert _is_pretokenized_dataset(IterableDataset.from_generator(lambda: iter(rows)))
 
 
 def test_pretokenized_dataset_rejects_deferred_tokenization(tmp_path):

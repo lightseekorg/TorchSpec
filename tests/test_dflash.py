@@ -9,11 +9,14 @@ Covers:
 """
 
 import math
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from transformers import LlamaConfig
 
 from torchspec.models.dflash import (
     DFlashModel,
@@ -25,6 +28,7 @@ from torchspec.models.draft.dflash import (
     DFlashDraftModel,
     build_target_layer_ids,
 )
+from torchspec.models.draft.moe import DraftMoE
 
 
 def _make_config(
@@ -921,6 +925,56 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
         torch.testing.assert_close(parameter.grad, torch.tensor([16.0]))
 
 
+class TestMoELoadBalancing(unittest.TestCase):
+    def test_a_step_of_any_trainer_moves_the_router_bias_once(self):
+        """The base training loop owns the update, so a DFlash trainer gets it too."""
+        # Importing the trainer needs Mooncake, which this module must load without.
+        from torchspec.training.dflash_trainer import DFlashTrainer
+
+        moe = DraftMoE(
+            LlamaConfig(
+                hidden_size=32,
+                enable_moe=True,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                moe_intermediate_size=16,
+                expert_bias_update_rate=0.5,
+            )
+        )
+        trainer = object.__new__(DFlashTrainer)
+        trainer.model = trainer.draft_model = moe
+        trainer.optimizer = mock.Mock()
+        trainer.prof = mock.Mock(iterate_train_actor=lambda batches: batches)
+        trainer.global_step = 0
+        trainer._enable_perf_metrics = False
+        trainer.save_debug_train_data = None
+        trainer._iter_batches_from_queue = lambda n: iter(torch.randn(n, 20, 32))
+        trainer._train_step = lambda batch, **_: {"loss": moe(batch)}
+        loads = []
+        trainer._aggregate_metrics = lambda *_, **__: loads.append(moe.gate.load.clone()) or {}
+
+        with mock.patch("torch.cuda.Event"):
+            trainer._train_core_from_queue(step=1, num_batches=2)
+
+        bias = moe.gate.e_score_correction_bias
+        self.assertGreater(int((bias != 0).sum()), 0)
+        self.assertTrue(torch.equal(bias.abs(), 0.5 * (bias != 0).float()))
+        self.assertEqual(int(loads[0].sum()), 0)
+
+    def test_a_moe_draft_is_not_written_for_an_engine(self):
+        # Importing the trainer needs Mooncake, which this module must load without.
+        from torchspec.training.dflash_trainer import DFlashTrainer
+
+        trainer = object.__new__(DFlashTrainer)
+        trainer.draft_model = mock.Mock(spec=["config"])
+        trainer.draft_model.config = DFlashConfig(enable_moe=True)
+        with tempfile.TemporaryDirectory() as root:
+            output_dir = os.path.join(root, "draft")
+            with self.assertRaisesRegex(ValueError, "No inference engine loads"):
+                trainer.save_draft_model_for_serving(output_dir)
+            self.assertFalse(os.path.exists(output_dir))
+
+
 class TestDFlashVerifierNorm(unittest.TestCase):
     """``last_hidden_states_prenorm`` support on the DFlash path."""
 
@@ -1762,14 +1816,19 @@ class TestExtraLossComponentAggregation(unittest.TestCase):
             ["ce_loss", "l1_loss", "confidence_loss"],
         )
 
-    def test_dflash_declares_no_components(self):
+    def test_dflash_reports_l1_only_when_distilling(self):
+        from torchspec.training.dflash2_trainer import DFlash2Trainer
         from torchspec.training.dflash_trainer import DFlashTrainer
 
-        self.assertEqual(DFlashTrainer._extra_loss_component_keys, [])
+        self.assertEqual(DFlashTrainer._extra_loss_component_keys, ["l1_loss"])
+        self.assertEqual(DFlash2Trainer._extra_loss_component_keys, ["l1_loss", "selector_loss"])
         trainer = object.__new__(DFlashTrainer)
-        # No keys to reduce → no-op even if components are present in the steps.
-        out = trainer._reduce_loss_components([{"ce_loss": torch.tensor(1.0)}], "train/")
-        self.assertEqual(out, {})
+        self.assertEqual(trainer._reduce_loss_components([{}], "train/"), {})
+        steps = [
+            {"l1_loss": (torch.tensor(n), torch.tensor(d))} for n, d in [(4.0, 10.0), (18.0, 30.0)]
+        ]
+        out = trainer._reduce_loss_components(steps, "train/")
+        self.assertAlmostEqual(out["train/l1_loss"], 22 / 40, places=6)
 
     @mock.patch("torchspec.training.dflash_trainer.dist.get_rank", return_value=0)
     @mock.patch(
@@ -1920,6 +1979,23 @@ class TestDFlashL1Loss(unittest.TestCase):
                 return self._model(ce_alpha=ce_alpha, l1_alpha=l1_alpha)(**kwargs)[0].item()
 
         self.assertNotAlmostEqual(run(1.0, 0.0), run(1.0, 0.9), places=4)
+
+    def test_l1_is_reported_as_its_share_of_the_objective(self):
+        kwargs = self._data()
+
+        def run(ce_alpha, l1_alpha):
+            torch.manual_seed(7)  # fix anchor sampling so losses are comparable
+            with torch.no_grad():
+                *_, components, terms = self._model(ce_alpha=ce_alpha, l1_alpha=l1_alpha)(**kwargs)
+            return components, terms
+
+        ce_components, (ce_numerator, denominator) = run(1.0, 0.0)
+        self.assertNotIn("l1_loss", ce_components)
+        components, (numerator, _) = run(0.1, 0.9)
+        l1_numerator, l1_denominator = components["l1_loss"]
+        self.assertGreater(l1_numerator.item(), 0.0)
+        self.assertEqual(l1_denominator.item(), denominator.item())
+        torch.testing.assert_close(numerator, 0.1 * ce_numerator + 0.9 * l1_numerator)
 
 
 if __name__ == "__main__":

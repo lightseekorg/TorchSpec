@@ -35,10 +35,11 @@ from tqdm import tqdm
 
 from torchspec.data.parse import THINKING_POLICY_CACHE_VERSION, KimiK25Parser
 from torchspec.data.renderers import RENDERER_REGISTRY
-from torchspec.data.renderers.smg import SMG_MIN_BINDING_VERSION, SmgRenderer, effective_renderer
+from torchspec.data.renderers.smg import INSTALLED_SMG_VERSION, SmgRenderer, effective_renderer
 from torchspec.data.renderers.smg_k3 import SmgK3Renderer
 from torchspec.data.template import TEMPLATE_REGISTRY
 from torchspec.models.ops.loss_mask import DYNAMIC_LOSS_MASK_CACHE_VERSION
+from torchspec.offline.shards import SHARD_INDEX_FILE
 from torchspec.training.checkpoint import _read_checkpoint_metadata, _write_checkpoint_metadata
 from torchspec.utils.logging import logger
 
@@ -48,6 +49,7 @@ EVAL_CACHE_IDLE_TIMEOUT = 300.0
 _BEST_SCORE_KEYS = ("eval/accept_len", "eval/simulated_acc_len")
 _BEST_TRACKER = "best_checkpointed_iteration.txt"
 _BEST_METADATA = "best_meta.json"
+_EVAL_BASELINE = "eval_baseline.json"
 _LOCAL_DATASET_SUFFIXES = (".json", ".jsonl", ".parquet", ".arrow")
 
 
@@ -241,6 +243,89 @@ def run_eval(step: int, train_group, eval_enabled: bool) -> dict:
     return eval_metrics
 
 
+class TrainingCollapsed(RuntimeError):
+    """An evaluation crossed a limit, so the run stopped.
+
+    Its earlier checkpoints are still there. Only the checkpoint of the last step is saved before its
+    evaluation, so that one can have the collapsed weights, and then it has no score.
+    """
+
+
+class CollapseGuard:
+    """Stops a run by the limits ``training.max_accept_len_drop`` and ``training.max_expert_share``.
+
+    Too high a learning rate can make the draft much worse, or make a MoE router send almost every
+    token to the same experts. More training does not undo either one.
+    """
+
+    def __init__(self, args, eval_enabled: bool):
+        self.max_drop = getattr(args, "max_accept_len_drop", 0.0)
+        self.max_share = getattr(args, "max_expert_share", 0.0)
+        if (self.max_drop or self.max_share) and not eval_enabled:
+            raise ValueError(
+                "training.max_accept_len_drop and training.max_expert_share need an eval dataset"
+            )
+        self._path = None
+        if args.checkpoint_dir:
+            self._path = Path(args.checkpoint_dir).expanduser() / _EVAL_BASELINE
+        self._load_path = self._path
+        if getattr(args, "load_path", None):
+            self._load_path = Path(args.load_path).expanduser() / _EVAL_BASELINE
+        self.baseline: float | None = None
+
+    def start(self, start_step: int, evaluate) -> None:
+        """Score the initial weights, or read their score if this run resumes."""
+        if not self.max_drop:
+            return
+        if start_step == 0:
+            evaluate(0)
+            return
+        saved = _read_checkpoint_metadata(self._load_path) if self._load_path else {}
+        self.baseline = saved.get("eval/accept_len")
+        if self.baseline is not None and self._path not in (None, self._load_path):
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            _write_checkpoint_metadata(self._path, saved)  # For the next resume from there.
+        if self.baseline is None:
+            logger.warning(
+                "No accept length of the initial weights at %s, so training.max_accept_len_drop "
+                "compares with the next evaluation instead",
+                self._load_path,
+            )
+
+    def check(self, step: int, metrics: dict) -> None:
+        if self.max_drop:
+            score = self._metric(metrics, "eval/accept_len", "max_accept_len_drop")
+            if self.baseline is None:
+                self.baseline = score
+                if self._path is not None:
+                    self._path.parent.mkdir(parents=True, exist_ok=True)
+                    _write_checkpoint_metadata(self._path, {"eval/accept_len": score, "step": step})
+            # Written so that NaN also stops the run.
+            if not score >= self.baseline - self.max_drop:
+                raise TrainingCollapsed(
+                    f"Stopped at step {step}: eval/accept_len is {score:.3f}, more than "
+                    f"training.max_accept_len_drop={self.max_drop} below {self.baseline:.3f}, "
+                    "where it started"
+                )
+        if self.max_share:
+            shares = {k: v for k, v in metrics.items() if k.startswith("eval/max_expert_share")}
+            name = max(shares, key=shares.get, default="eval/max_expert_share")
+            share = self._metric(shares, name, "max_expert_share")
+            if share > self.max_share:
+                raise TrainingCollapsed(
+                    f"Stopped at step {step}: {name} is {share:.3f}, above "
+                    f"training.max_expert_share={self.max_share}"
+                )
+
+    @staticmethod
+    def _metric(metrics: dict, name: str, setting: str) -> float:
+        if name not in metrics:
+            raise ValueError(
+                f"training.{setting} needs {name}, which this evaluation does not have"
+            )
+        return metrics[name]
+
+
 def _eval_source_fingerprint(data_source: str, *, offline: bool) -> list | None:
     if not data_source:
         return None
@@ -252,7 +337,7 @@ def _eval_source_fingerprint(data_source: str, *, offline: bool) -> list | None:
         root = Path(expanded)
         if offline:
             entries = []
-            for name in ("dataset.json", "manifest.jsonl", "journal.log"):
+            for name in ("dataset.json", "manifest.jsonl", "journal.log", SHARD_INDEX_FILE):
                 file_path = root / name
                 if file_path.is_file():
                     st = file_path.stat()
@@ -320,7 +405,8 @@ def _legacy_eval_cache_key(args) -> str:
         renderer = effective_renderer(args)
         template_name = getattr(args, "chat_template", None)
         if renderer in ("smg", "smg-kimi-k3"):
-            cache_policy += f"|{renderer}-binding={SMG_MIN_BINDING_VERSION}"
+            version = (SmgK3Renderer if renderer == "smg-kimi-k3" else SmgRenderer).CACHE_VERSION
+            cache_policy += f"|{renderer}={version};smg={INSTALLED_SMG_VERSION}"
         elif renderer is None and template_name:
             template = TEMPLATE_REGISTRY.get(template_name)
             if template.parser_type == "kimi-k25":
@@ -397,12 +483,12 @@ def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
         if renderer == "smg-kimi-k3":
             payload["renderer_version"] = {
                 "version": SmgK3Renderer.CACHE_VERSION,
-                "binding": SMG_MIN_BINDING_VERSION,
+                "smg": INSTALLED_SMG_VERSION,
             }
         elif renderer == "smg":
             payload["renderer_version"] = {
                 "version": SmgRenderer.CACHE_VERSION,
-                "binding": SMG_MIN_BINDING_VERSION,
+                "smg": INSTALLED_SMG_VERSION,
             }
         elif renderer and renderer in RENDERER_REGISTRY.get_all_renderer_names():
             payload["renderer_version"] = RENDERER_REGISTRY.cache_version(renderer)
@@ -427,6 +513,10 @@ def _build_eval_cache_key(args, eval_dataset_size: int) -> str:
             args, "prompt_key", "text"
         )
         payload["defer_tokenization"] = bool(getattr(args, "defer_tokenization", False))
+        if inference_engine_type == "vllm":
+            # Older caches can hold samples longer than max_seq_length: text that vLLM tokenized,
+            # or images that it expanded. Nothing here tells whether the data has images.
+            payload["prompts_cut_to_max_seq_length"] = True
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.md5(serialized.encode()).hexdigest()[:12]
 

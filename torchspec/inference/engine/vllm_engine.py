@@ -72,6 +72,8 @@ class VllmEngine(InferenceEngine, RayActor):
     model layers and write them directly to Mooncake.
     """
 
+    _is_deepseek_v41 = False  # init() reads it from the target config.
+
     def __init__(
         self,
         args,
@@ -92,6 +94,7 @@ class VllmEngine(InferenceEngine, RayActor):
         self._mooncake_config = None
         self._hidden_size = None
         self._context_limit = None
+        self._prompt_limit = None
         self.local_gpu_id = None
 
         setup_file_logging("inference", self.rank, group=engine_group)
@@ -129,6 +132,23 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"pipeline stage (pp_size={pp_size}, stages end after layers "
                 f"{[end - 1 for end in stage_ends]}). Move the stage boundary with "
                 "VLLM_PP_LAYER_PARTITION or change aux_hidden_states_layers."
+            )
+
+    @staticmethod
+    def _check_deepseek_v41_patch() -> None:
+        """Reject a vLLM that captures a wrong last hidden state for DeepSeek V4.1.
+
+        Without the patch it saves the mean of the residual streams, which is not
+        what the final norm takes. Nothing else shows that the targets are wrong.
+        """
+        # Optional package.
+        from vllm.models.deepseek_v41 import DeepseekV41ForCausalLM  # noqa: PLC0415
+
+        if not getattr(DeepseekV41ForCausalLM, "captures_final_norm_input", False):
+            raise RuntimeError(
+                "This vLLM captures a wrong last hidden state for DeepSeek V4.1. Use the TorchSpec "
+                "vLLM image, or apply patches/vllm/v0.35.0/deepseek_v41_final_hidden_state.patch. "
+                "The patch supports NVIDIA GPUs only."
             )
 
     def init(
@@ -182,11 +202,14 @@ class VllmEngine(InferenceEngine, RayActor):
                     f"Using default aux hidden state layer ids: {self.aux_hidden_state_layer_ids}"
                 )
 
-        _outer_cfg = AutoConfig.from_pretrained(
-            self.args.target_model_path,
-            trust_remote_code=getattr(self.args, "trust_remote_code", True),
-        )
+        _outer_cfg = self._load_target_config()
         _cfg = getattr(_outer_cfg, "text_config", _outer_cfg)
+
+        self._is_deepseek_v41 = "DeepseekV41ForCausalLM" in (
+            getattr(_outer_cfg, "architectures", None) or ()
+        )
+        if self._is_deepseek_v41:
+            self._check_deepseek_v41_patch()
 
         # Layer IDs use post-layer semantics: "capture the residual stream
         # after layer N runs".  vllm's capture hook fires at the INPUT of each
@@ -212,7 +235,12 @@ class VllmEngine(InferenceEngine, RayActor):
         # is vllm's reserved post-last-layer / pre-`norm` slot, so training
         # can apply the model's final norm itself on top of this.
         final_layer_id = num_layers
-        if final_layer_id not in self.aux_hidden_state_layer_ids:
+        if not getattr(self.args, "store_last_hidden_states", True):
+            # Never a training layer: the slot is reserved for last_hidden_states.
+            self.aux_hidden_state_layer_ids = [
+                lid for lid in self.aux_hidden_state_layer_ids if lid != final_layer_id
+            ]
+        elif final_layer_id not in self.aux_hidden_state_layer_ids:
             self.aux_hidden_state_layer_ids.append(final_layer_id)
             if self.rank == 0:
                 logger.info(
@@ -298,6 +326,9 @@ class VllmEngine(InferenceEngine, RayActor):
                     "torchspec.inference.engine.mooncake_hidden_states_connector"
                 ),
                 "kv_role": "kv_producer",
+                "kv_connector_extra_config": {
+                    "store_last_hidden_states": getattr(self.args, "store_last_hidden_states", True)
+                },
             },
         }
 
@@ -326,6 +357,10 @@ class VllmEngine(InferenceEngine, RayActor):
                 )
 
         engine_kwargs["enable_prefix_caching"] = False
+        if self._is_deepseek_v41:
+            # By default the last layers run on the end of each prompt only, and
+            # the captures of all other tokens would be empty.
+            engine_kwargs["swa_bounded_replay"] = False
 
         # Prefill-only: no decode graphs needed and piecewise adds launch
         # overhead not worthwhile for variable-length prefills.
@@ -349,6 +384,7 @@ class VllmEngine(InferenceEngine, RayActor):
         max_seq_length = getattr(self.args, "max_seq_length", None)
         if max_seq_length:
             engine_kwargs["max_model_len"] = self._max_model_len(max_seq_length)
+            self._fit_token_budget(engine_kwargs, max_seq_length)
 
         if dist_init_addr:
             host, port_str = dist_init_addr.rsplit(":", 1)
@@ -380,6 +416,10 @@ class VllmEngine(InferenceEngine, RayActor):
             from vllm import LLM  # noqa: PLC0415
 
             self._engine = LLM(**engine_kwargs)
+            if max_seq_length:
+                self._prompt_limit = self._fit_prompt_limit(
+                    max_seq_length, engine_kwargs["max_model_len"]
+                )
             logger.info(
                 f"VllmEngine rank {self.rank}: initialized extract_hidden_states mode "
                 f"with layers={self.aux_hidden_state_layer_ids}"
@@ -398,13 +438,47 @@ class VllmEngine(InferenceEngine, RayActor):
         """
         limit = getattr(self, "_context_limit", None)
         if isinstance(limit, int) and max_seq_length >= limit:
-            logger.warning(
-                f"max_seq_length={max_seq_length} reaches the target's context limit "
-                f"({limit}); stock vLLM will reject prompts of {max_seq_length} tokens or more"
-            )
+            if max_seq_length > limit:
+                logger.warning(
+                    f"max_seq_length={max_seq_length} is above the target's context limit "
+                    f"({limit}), so vLLM may refuse to start"
+                )
             return max_seq_length
         rounded = (max_seq_length // 1024 + 1) * 1024
         return min(rounded, limit) if isinstance(limit, int) else rounded
+
+    def _fit_token_budget(self, engine_kwargs: dict, max_seq_length: int) -> None:
+        """Raise a token budget that fits ``max_seq_length`` but not its padding.
+
+        Without chunked prefill, vLLM refuses to start when the budget is below
+        ``max_model_len``. A budget below ``max_seq_length`` keeps that error.
+        """
+        budget = engine_kwargs.get("max_num_batched_tokens")
+        max_model_len = engine_kwargs["max_model_len"]
+        if engine_kwargs.get("enable_chunked_prefill") is not False or budget is None:
+            return
+        if max_seq_length <= budget < max_model_len:
+            engine_kwargs["max_num_batched_tokens"] = max_model_len
+            logger.info(
+                f"VllmEngine rank {self.rank}: raised max_num_batched_tokens from {budget} to "
+                f"{max_model_len}, the padded max_model_len, because chunked prefill is off"
+            )
+
+    def _fit_prompt_limit(self, max_seq_length: int, max_model_len: int) -> int:
+        """Return the longest prompt to send, which vLLM must accept.
+
+        Stock vLLM rejects a prompt that fills ``max_model_len``. With the prefill-only
+        patch it does not, because no token is generated.
+        """
+        if max_seq_length < max_model_len:
+            return max_seq_length
+        if getattr(self._engine.llm_engine.vllm_config, "is_prefill_only", False):
+            return max_model_len
+        logger.warning(
+            f"max_seq_length={max_seq_length} leaves no room for the token that stock vLLM "
+            f"generates; prompts are cut to {max_model_len - 1} tokens"
+        )
+        return max_model_len - 1
 
     def _init_headless_executor(self, engine_kwargs: dict) -> None:
         """Start the vLLM MP follower protocol without creating an LLM front end.
@@ -465,10 +539,7 @@ class VllmEngine(InferenceEngine, RayActor):
         if max_len is None:
             return base
 
-        hf_cfg = AutoConfig.from_pretrained(
-            self.args.target_model_path,
-            trust_remote_code=getattr(self.args, "trust_remote_code", True),
-        )
+        hf_cfg = self._load_target_config()
         hf_cfg = getattr(hf_cfg, "text_config", hf_cfg)
         hidden_size = hf_cfg.hidden_size
         num_aux_layers = len(self.aux_hidden_state_layer_ids)
@@ -491,6 +562,62 @@ class VllmEngine(InferenceEngine, RayActor):
         )
         return adjusted
 
+    def _run_vllm(self, prompts: list, sampling_params, data_ids: list[str]) -> list:
+        """Run a batch and return one output per prompt, ``None`` where vLLM rejects it.
+
+        ``max_model_len`` is padded, so vLLM alone would accept prompts longer than
+        ``max_seq_length``. They are cut at the end, as the dataset does when it
+        tokenizes, to the length from ``_fit_prompt_limit``. vLLM rejects a prompt
+        whose cut would split or remove an image or video.
+
+        Prompts are added one at a time because ``LLM.generate`` drops the whole call
+        for one bad prompt, when earlier ones may already have written to Mooncake.
+        """
+        # Optional package.
+        from vllm.exceptions import VLLMValidationError  # noqa: PLC0415
+
+        options: dict[str, Any] = {"use_tqdm": False}
+        prompt_limit = getattr(self, "_prompt_limit", None)
+        if prompt_limit:
+            options["tokenization_kwargs"] = {
+                "truncate_prompt_tokens": prompt_limit,
+                "truncation_side": "right",
+            }
+
+        outputs: list = [None] * len(prompts)
+        accepted: list[int] = []
+        request_ids: list[str] = []
+
+        def finish_accepted() -> None:
+            finished = self._engine.wait_for_completion(use_tqdm=False)
+            for i, output in zip(accepted, finished, strict=True):
+                outputs[i] = output
+            accepted.clear()
+            request_ids.clear()
+
+        try:
+            for i, prompt in enumerate(prompts):
+                try:
+                    request_ids += self._engine.enqueue([prompt], sampling_params, **options)
+                except VLLMValidationError as exc:
+                    logger.error(
+                        f"VllmEngine rank {self.rank}: dropping data_id={data_ids[i]}, "
+                        f"rejected by vLLM: {exc}"
+                    )
+                    if "multi_modal_data" in prompt:
+                        # vLLM 0.35 has already marked the media as sent to its engine core, so a
+                        # later prompt with the same image would fail. A reset needs an idle engine.
+                        finish_accepted()
+                        self._engine.reset_mm_cache()
+                else:
+                    accepted.append(i)
+            finish_accepted()
+        except Exception:
+            # Otherwise the next batch would get the outputs of these requests as well.
+            self._engine.llm_engine.abort_request(request_ids, internal=True)
+            raise
+        return outputs
+
     def generate(
         self,
         data_id: str | list[str],
@@ -500,13 +627,16 @@ class VllmEngine(InferenceEngine, RayActor):
         return_last_hidden_states: bool = False,
         return_logits: bool = True,
         multimodal_inputs: list[dict] | None = None,
-    ) -> list[dict]:
+    ) -> list[dict | None]:
         """Generate hidden states for training data.
 
         Hidden states are captured by vLLM's ``extract_hidden_states``
         speculative method and stored to Mooncake by the
         ``MooncakeHiddenStatesConnector``.  Metadata comes back in
         ``output.kv_transfer_params``.
+
+        Returns one entry per input, in order. A sample without hidden states is
+        ``None``, because the inference manager matches results by position.
         """
         if self._engine is None:
             raise RuntimeError("VllmEngine not initialized. Call init() first.")
@@ -556,10 +686,13 @@ class VllmEngine(InferenceEngine, RayActor):
                 if i < len(packed_loss_mask_list):
                     packed_loss_mask_map[did] = packed_loss_mask_list[i]
 
-        outputs = self._engine.generate(prompts, sampling_params, use_tqdm=False)
+        outputs = self._run_vllm(prompts, sampling_params, data_ids)
 
-        results = []
+        results: list[dict | None] = []
         for i, output in enumerate(outputs):
+            if output is None:
+                results.append(None)
+                continue
             seq_len = len(output.prompt_token_ids)
             did = data_ids[i]
 
@@ -569,6 +702,7 @@ class VllmEngine(InferenceEngine, RayActor):
                     f"VllmEngine rank {self.rank}: No kv_transfer_params for data_id={did}. "
                     f"The MooncakeHiddenStatesConnector may not have stored this request."
                 )
+                results.append(None)
                 continue
 
             mooncake_key = kv_params.get("mooncake_key", did)
@@ -602,7 +736,8 @@ class VllmEngine(InferenceEngine, RayActor):
             results.append(result)
 
         logger.debug(
-            f"VllmEngine rank {self.rank}: generated {len(results)} mooncake results "
+            f"VllmEngine rank {self.rank}: generated "
+            f"{sum(result is not None for result in results)} mooncake results "
             f"for data_ids={data_ids}"
         )
         return results
@@ -760,11 +895,20 @@ class VllmEngine(InferenceEngine, RayActor):
             "hidden_size": self._hidden_size,
         }
 
+    def _load_target_config(self):
+        """The target's config, from vLLM if this Transformers version does not know the model."""
+        path = self.args.target_model_path
+        trust_remote_code = getattr(self.args, "trust_remote_code", True)
+        try:
+            return AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code)
+        except ValueError:
+            # Optional package.
+            from vllm.transformers_utils.config import get_config  # noqa: PLC0415
+
+            return get_config(path, trust_remote_code=trust_remote_code)
+
     def _get_hidden_size_from_engine(self) -> int:
-        config = AutoConfig.from_pretrained(
-            self.args.target_model_path,
-            trust_remote_code=getattr(self.args, "trust_remote_code", True),
-        )
+        config = self._load_target_config()
         hidden_size = getattr(config, "hidden_size", None)
         if hidden_size is None:
             text_config = getattr(config, "text_config", None)

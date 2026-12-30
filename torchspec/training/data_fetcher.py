@@ -118,14 +118,16 @@ def load_vllm_layer_fragments(
         raise RuntimeError(f"Incomplete vLLM PP sample: mooncake_key={sample.mooncake_key}")
 
     seq_len = sample.tensor_shapes["input_ids"][0]
-    hidden_size = sample.tensor_shapes["last_hidden_states"][-1]
     # A missing layer would otherwise only show up as narrower hidden states.
+    last_shape = sample.tensor_shapes.get("last_hidden_states")
     num_last = sum(entry["role"] == "last_hidden_states" for entry in manifest)
     num_hidden = len(manifest) - num_last
+    hidden_size, rest = divmod(sample.tensor_shapes["hidden_states"][-1], max(num_hidden, 1))
     if (
-        num_last != 1
+        num_last != (last_shape is not None)
         or num_hidden == 0
-        or num_hidden * hidden_size != sample.tensor_shapes["hidden_states"][-1]
+        or rest
+        or (last_shape is not None and last_shape[-1] != hidden_size)
     ):
         raise RuntimeError(f"Invalid vLLM PP layer manifest for {sample.mooncake_key}")
 

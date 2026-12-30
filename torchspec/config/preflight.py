@@ -50,15 +50,25 @@ from torchspec.config.train_config import (
 )
 from torchspec.config.utils import generate_draft_model_config
 from torchspec.models.draft.auto import AutoDraftModelConfig
+from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
 from torchspec.models.draft.dflash2 import DFlash2Config
 from torchspec.models.draft.dspark import DSparkConfig
+from torchspec.models.draft.moe import refuse_moe_serving
+from torchspec.models.ops.anchors import validate_anchor_trim
 from torchspec.models.ops.loss import validate_dflash_loss_weights, validate_dspark_loss_weights
 from torchspec.offline.dataset import (
     OfflineDataset,
     check_training_capture,
     configure_offline_args,
 )
+from torchspec.offline.shards import (
+    SHARD_INDEX_FILE,
+    ShardIndex,
+    open_training_dataset,
+    read_shard,
+)
+from torchspec.offline.vocab_mapping import load_vocab_mapping
 from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
 from torchspec.training.lr_scheduler import validate_wsd_decay_config
 from torchspec.utils.logging import logger
@@ -871,6 +881,104 @@ def _configure_dflash_capture(
     return derived_sources
 
 
+def _reads_last_hidden_states(args: argparse.Namespace, draft_model_config: Any) -> bool:
+    """Whether the training objective needs the target's last hidden states."""
+    if isinstance(draft_model_config, DSparkConfig):
+        return float(getattr(args, "dspark_l1_loss_alpha", 0.9)) > 0.0 or (
+            bool(getattr(draft_model_config, "enable_confidence_head", False))
+            and float(getattr(args, "dspark_confidence_head_alpha", 1.0)) > 0.0
+        )
+    if isinstance(draft_model_config, DFlashConfig):
+        return float(getattr(args, "dflash_l1_loss_alpha", 0.0)) > 0.0
+    return True  # EAGLE3, also without a config: the launch then generates one.
+
+
+def _check_captured_last_hidden_states(
+    dataset: OfflineDataset | ShardIndex, args: argparse.Namespace, draft_model_config: Any
+) -> list[str]:
+    """Reject a capture without the last hidden states that training needs; return warnings."""
+    recorded = (dataset.metadata.get("capture") or {}).get("store_last_hidden_states")
+    # The V4.1 trainer reads them whatever the loss weights are.
+    needed = isinstance(draft_model_config, DeepseekV41DraftConfig) or _reads_last_hidden_states(
+        args, draft_model_config
+    )
+    if recorded or not needed:
+        return []
+    help_text = "Capture again with inference.store_last_hidden_states=true"
+    if isinstance(draft_model_config, DFlashConfig) and not isinstance(
+        draft_model_config, DSparkConfig
+    ):
+        help_text += (
+            ", or train without distillation: "
+            "training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0"
+        )
+    # The recorded setting is not enough: older versions captured the layer with vLLM whatever it
+    # was, and did not always record it. A capture that a newer version resumed has the layer in
+    # the first samples only.
+    evaluated = dataset.rows("eval")
+    dp_size = max(int(getattr(args, "dp_size", None) or 1), 1)
+    evaluated = evaluated[: len(evaluated) // dp_size * dp_size]  # Replay leaves out the rest.
+    checked = [
+        row for rows in (dataset.rows("train"), evaluated) for row in (*rows[:1], *rows[-1:])
+    ]
+    unchecked = [
+        f"Offline dataset {dataset.root} may lack the last hidden states that the training "
+        f"objective needs. Some of its samples are on other nodes, so this is not checked. "
+        f"{help_text}."
+    ]
+    if isinstance(dataset, ShardIndex):
+        shards = _local_shards(dataset, {row.get("shard_id") for row in checked})
+        if shards is None:
+            return unchecked
+    # One at a time: a sample can be large.
+    for row in checked:
+        if isinstance(dataset, ShardIndex):
+            try:
+                sample = shards[row["shard_id"]].load(row["data_id"])
+            except KeyError:
+                # Replay explains a sample that is missing from its shard.
+                return [
+                    f"Offline dataset {dataset.root} may lack the last hidden states that the "
+                    f"training objective needs. Sample {row['data_id']!r} is missing from its "
+                    f"shard, so this is not checked. {help_text}."
+                ]
+        else:
+            sample = dataset.load(row)
+        # Only the flag: a loaded tensor keeps the whole record in memory during the next load.
+        has_layer = sample.get("last_hidden_states") is not None
+        del sample
+        if not has_layer:
+            raise ValueError(
+                f"Offline dataset {dataset.root} has samples without the last hidden states, "
+                f"which the training objective needs. {help_text}."
+            )
+    return []
+
+
+def _local_shards(
+    index: ShardIndex, shard_ids: set[str | None]
+) -> dict[str, OfflineDataset] | None:
+    """Open the shards ``shard_ids`` of ``index`` on this node, or return None if one is elsewhere.
+
+    With ``inference.offline.shard_dirs`` alone, all of them are on the node that starts training.
+    """
+    described = {shard["shard_id"]: shard for shard in index.shards}
+    shards = {}
+    for shard_id in shard_ids:
+        shard = described.get(shard_id)
+        if shard is None:
+            return None
+        root = Path(shard.get("path", index.root)).expanduser()
+        try:
+            found = read_shard(root)
+        except (OSError, ValueError):
+            return None
+        if found is None or (found["shard_id"], found["digest"]) != (shard_id, shard["digest"]):
+            return None
+        shards[shard_id] = OfflineDataset(root)
+    return shards
+
+
 def _validate_dflash_family_objective(
     args: argparse.Namespace, draft_model_config: Any, *, algo: str
 ) -> None:
@@ -898,8 +1006,7 @@ def _validate_dflash_family_objective(
             conf_alpha,
             has_confidence_head=enable_confidence_head,
         )
-        needs_last_hidden = l1_alpha > 0.0 or (enable_confidence_head and conf_alpha > 0.0)
-        if needs_last_hidden and not store_last_hidden_states:
+        if _reads_last_hidden_states(args, draft_model_config) and not store_last_hidden_states:
             raise ValueError(
                 "DSpark L1/confidence losses require target last_hidden_states; set "
                 "inference.store_last_hidden_states=true in the run config."
@@ -967,6 +1074,13 @@ def validate_and_configure_dflash(
 
     if is_dflash2 and getattr(args, "attention_backend", None) == "usp":
         raise ValueError("DFlash2 does not support training.attention_backend=usp.")
+    if getattr(args, "train_with_decode", False):
+        refuse_moe_serving(draft_model_config)
+    if warnings is not None and getattr(draft_model_config, "enable_moe", False):
+        warnings.append(
+            f"No inference engine loads a {algo} draft with enable_moe yet: this run can train and "
+            "evaluate it, but tools/convert_to_hf.py will refuse to export it."
+        )
 
     engine_type = getattr(args, "inference_engine_type", "hf")
     if engine_type not in ("vllm", "sgl", "trtllm", "offline"):
@@ -993,6 +1107,7 @@ def validate_and_configure_dflash(
     num_anchors = int(getattr(args, num_anchors_key, 512))
     if num_anchors <= 0:
         raise ValueError(f"training.{num_anchors_key} must be positive, got {num_anchors}.")
+    validate_anchor_trim(getattr(args, "anchor_trim", "none"))
 
     min_loss = getattr(args, "min_loss_tokens", 0)
     if min_loss < 2 * block_size:
@@ -1014,6 +1129,97 @@ def validate_and_configure_dflash(
     return sources
 
 
+def validate_deepseek_v41_capture(args: argparse.Namespace, config: DeepseekV41DraftConfig) -> None:
+    """Reject settings that capture other hidden states than the draft takes."""
+    if args.inference_engine_type != "vllm":
+        raise ValueError(
+            "Only inference.inference_engine_type=vllm captures the hidden states that the DeepSeek "
+            f"V4.1 draft needs, not {args.inference_engine_type}"
+        )
+    required = {
+        "inference.store_last_hidden_states": (args.store_last_hidden_states, True),
+        # The objective applies the final norm of the target itself.
+        "inference.last_hidden_states_prenorm": (args.last_hidden_states_prenorm, True),
+        "inference.vllm.pp_size": (args.vllm_pp_size, 1),  # Others are not tested.
+    }
+    _require("The DeepSeek V4.1 draft", required)
+    config.shape.check_snapshot(args.target_model_path)
+
+
+def _require(what: str, settings: dict[str, tuple[Any, Any]]) -> None:
+    wrong = [
+        f"{name}={needed!r} (got {found!r})"
+        for name, (found, needed) in settings.items()
+        if found != needed
+    ]
+    if wrong:
+        raise ValueError(f"{what} needs {', '.join(wrong)}")
+
+
+def validate_deepseek_v41_training(
+    args: argparse.Namespace, config: DeepseekV41DraftConfig
+) -> None:
+    """Reject settings that ``DeepseekV41DSparkTrainer`` does not support."""
+    required = {
+        # The draft has 14 billion weights, too many for a full copy on each GPU.
+        "training.fsdp_strategy": (str(args.fsdp_strategy).upper(), "FULL_SHARD"),
+        "training.micro_batch_size": (args.micro_batch_size, 1),
+        "dataset.eval_micro_batch_size": (args.eval_micro_batch_size or 1, 1),
+        "training.dflash_block_size": (args.dflash_block_size, config.block_size),
+        "training.anchor_trim": (args.anchor_trim, "none"),
+        "training.compile_model": (args.compile_model, False),
+        "training.train_with_decode": (args.train_with_decode, False),
+        "training.continual_training": (args.continual_training, False),
+        # The initial weights are in the checkpoint of the target.
+        "model.initial_draft_model_path": (args.initial_draft_model_path, None),
+        # FSDP gathers most weights in it.
+        "compute_dtype of the draft config": (config.compute_dtype, "bfloat16"),
+        # The objective applies the final norm of the target itself.
+        "inference.store_last_hidden_states": (args.store_last_hidden_states, True),
+        "inference.last_hidden_states_prenorm": (args.last_hidden_states_prenorm, True),
+    }
+    if args.attention_backend == "usp":
+        raise ValueError("The DeepSeek V4.1 draft does not support training.attention_backend=usp")
+    _require("The DeepSeek V4.1 draft", required)
+    if args.inference_engine_type != "offline":
+        validate_deepseek_v41_capture(args, config)
+    config.shape.check_snapshot(args.target_model_path)
+
+
+def validate_expert_learning_rate(args: argparse.Namespace, draft_config: Any) -> None:
+    multiplier = args.moe_expert_lr_multiplier
+    if not 0 < multiplier < math.inf:
+        raise ValueError(
+            f"training.moe_expert_lr_multiplier must be positive and finite, got {multiplier}"
+        )
+    has_experts = getattr(draft_config, "enable_moe", False) or isinstance(
+        draft_config, DeepseekV41DraftConfig
+    )
+    if multiplier != 1 and not has_experts:
+        raise ValueError("training.moe_expert_lr_multiplier needs a draft with routed experts")
+
+
+def validate_collapse_limits(args: argparse.Namespace, draft_config: Any) -> None:
+    """Reject limits on an evaluation that does not exist or does not report the metric."""
+    limits = {
+        "training.max_accept_len_drop": args.max_accept_len_drop,
+        "training.max_expert_share": args.max_expert_share,
+    }
+    for name, limit in limits.items():
+        if not limit >= 0:
+            raise ValueError(f"{name} must be 0 (off) or positive, got {limit}")
+        # A replay evaluates on its capture instead. validate_offline_dataset_config checks that.
+        if limit and args.inference_engine_type != "offline" and not args.eval_data_path:
+            raise ValueError(f"{name} needs dataset.eval_data_path")
+    if args.max_accept_len_drop and not isinstance(draft_config, (DFlashConfig, DSparkConfig)):
+        raise ValueError(
+            "training.max_accept_len_drop is only for DFlash, DFlash2 and DSpark drafts, whose "
+            "evaluation reports eval/accept_len"
+        )
+    if args.max_expert_share and not isinstance(draft_config, DeepseekV41DraftConfig):
+        raise ValueError("training.max_expert_share is only for the DeepSeek V4.1 draft")
+
+
 def validate_eagle3_config(args: argparse.Namespace) -> None:
     """Validate Eagle3-specific training arguments."""
     ttt_length = int(getattr(args, "ttt_length", 7))
@@ -1028,6 +1234,11 @@ def validate_eagle3_config(args: argparse.Namespace) -> None:
     num_anchors = int(getattr(args, "eagle3_num_anchors", 0))
     if num_anchors < 0:
         raise ValueError(f"training.eagle3_num_anchors must be >= 0, got {num_anchors}.")
+
+    if validate_anchor_trim(getattr(args, "anchor_trim", "none")) != "none":
+        raise ValueError(
+            "training.anchor_trim is only supported for DFlash, DFlash2 and DSpark drafts."
+        )
 
     ploss_weights = getattr(args, "ploss_weights", None)
     if ploss_weights is not None:
@@ -1309,16 +1520,28 @@ def validate_offline_dataset_config(
     if getattr(args, "inference_engine_type", None) != "offline":
         return {}
 
-    offline_dataset = OfflineDataset(
+    offline_dataset = open_training_dataset(
         args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
     )
     configure_offline_args(offline_dataset, args)
     capture_warnings = check_training_capture(
         offline_dataset, args, local_files_only=not allow_remote_target_config
     )
+    capture_warnings += _check_captured_last_hidden_states(
+        offline_dataset, args, draft_model_config or getattr(args, "draft_model_config_obj", None)
+    )
     if warnings is not None:
         warnings.extend(capture_warnings)
-    metadata_path = offline_dataset.root / "dataset.json"
+    if getattr(args, "max_accept_len_drop", 0) or getattr(args, "max_expert_share", 0):
+        found = len(offline_dataset.rows("eval"))
+        if found < args.dp_size:
+            raise ValueError(
+                "training.max_accept_len_drop and training.max_expert_share need an eval sample "
+                f"for each of the {args.dp_size} data-parallel ranks, but the capture has {found}"
+            )
+    metadata_path = offline_dataset.root / (
+        SHARD_INDEX_FILE if isinstance(offline_dataset, ShardIndex) else "dataset.json"
+    )
     derived_sources = {
         "inference.last_hidden_states_prenorm": f"offline_dataset:{metadata_path}",
     }
@@ -1332,12 +1555,7 @@ def validate_offline_dataset_config(
             and draft_vocab_size != vocab_size
             and not getattr(args, "keep_initial_vocab_mapping", False)
         ):
-            mapping_path = Path(args.offline_data_path).expanduser() / "vocab_mapping.pt"
-            if not mapping_path.is_file():
-                raise FileNotFoundError(
-                    "Offline replay requires the vocabulary mapping produced during "
-                    f"materialization: {mapping_path}"
-                )
+            load_vocab_mapping(offline_dataset)
 
     return derived_sources
 
@@ -1519,6 +1737,7 @@ def _build_preflight_report(
     if isinstance(draft_model_config, DSparkConfig):
         add("Objective", "training.dflash_block_size", flat_args.dflash_block_size)
         add("Objective", "training.dspark_num_anchors", flat_args.dspark_num_anchors)
+        add("Objective", "training.anchor_trim", flat_args.anchor_trim)
         add("Objective", "training.dspark_num_target_layers", flat_args.dspark_num_target_layers)
         add("Objective", "training.dspark_loss_decay_gamma", flat_args.dspark_loss_decay_gamma)
         add("Objective", "training.dspark_ce_loss_alpha", flat_args.dspark_ce_loss_alpha)
@@ -1536,6 +1755,7 @@ def _build_preflight_report(
     elif isinstance(draft_model_config, DFlashConfig):
         add("Objective", "training.dflash_block_size", flat_args.dflash_block_size)
         add("Objective", "training.dflash_num_anchors", flat_args.dflash_num_anchors)
+        add("Objective", "training.anchor_trim", flat_args.anchor_trim)
         add("Objective", "training.dflash_num_target_layers", flat_args.dflash_num_target_layers)
         add("Objective", "training.dflash_loss_objective", flat_args.dflash_loss_objective)
         add("Objective", "training.dflash_loss_decay_gamma", flat_args.dflash_loss_decay_gamma)
@@ -1688,9 +1908,8 @@ def resolve_and_validate_config(
     ):
         flat_args.max_sample_pool_size = max(
             flat_args.global_batch_size,
-            getattr(flat_args, "inference_batch_size", 1)
-            * getattr(flat_args, "offline_num_engines", 1)
-            * 2,
+            # Not multiplied by the engines: they share the memory these samples wait in.
+            getattr(flat_args, "inference_batch_size", 1) * 2,
         )
         sources["inference.max_sample_pool_size"] = "derived"
         logger.info(
@@ -1729,6 +1948,7 @@ def resolve_and_validate_config(
     else:
         validate_eagle3_config(flat_args)
 
+    validate_collapse_limits(flat_args, draft_model_config)
     prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
     offline_warnings: list[str] = []
     offline_sources = validate_offline_dataset_config(
@@ -1744,6 +1964,10 @@ def resolve_and_validate_config(
         and flat_args.last_hidden_states_prenorm is not None
     ):
         sources["inference.last_hidden_states_prenorm"] = "derived"
+
+    if isinstance(draft_model_config, DeepseekV41DraftConfig):
+        validate_deepseek_v41_training(flat_args, draft_model_config)
+    validate_expert_learning_rate(flat_args, draft_model_config)
 
     checkpoint_plan, checkpoint_warnings = validate_checkpoint_config(flat_args)
     warnings = [*dflash_warnings, *offline_warnings, *checkpoint_warnings]

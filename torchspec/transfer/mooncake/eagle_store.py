@@ -73,6 +73,11 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
 
     TENSOR_SUFFIXES = ["_hs", "_tgt", "_ids", "_lhs"]
 
+    @property
+    def stages_on_gpu(self) -> bool:
+        """Whether puts go through the GPU send buffer instead of a host buffer."""
+        return self._gpu_direct_available and self._gpu_send_buffer is not None
+
     def put_raw_tensors(self, keys: List[str], tensors: List[torch.Tensor]) -> None:
         """Publish an already-normalized group of tensors in one batch.
 
@@ -89,7 +94,7 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         self._put_raw_tensors(keys, tensors)
 
     def _put_raw_tensors(self, keys: List[str], tensors: List[torch.Tensor]) -> None:
-        if self._gpu_direct_available and self._gpu_send_buffer is not None:
+        if self.stages_on_gpu:
             buf = self._gpu_send_buffer
             buffer_ptrs, sizes = self._stage_tensors_into_buffer(buf, tensors)
             # copy_from_tensor() enqueues device-to-device copies on the

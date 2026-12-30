@@ -1,10 +1,26 @@
 # SMG training tokenization
 
-TorchSpec calls SMG's Rust `llm-tokenizer` library **inside each Python dataset
-worker** through a small PyO3 extension. Loading, rendering, and encoding release
-the GIL. The native `torchspec_smg._native` module and its Python wrapper
-ship inside the **TorchSpec wheel**. There is no separate tokenizer distribution,
-server, or subprocess, and no SMG fork is needed.
+TorchSpec calls SMG's tokenizer **inside each Python dataset worker** through
+SMG's own Python package (`smg` on PyPI, `smg.tokenizer.Tokenizer`), a binding of
+the Rust `llm-tokenizer` library the SMG gateway serves with. Long inputs are
+encoded with the GIL released, `os.fork()` waits for calls in flight, and the
+tokenizer reloads in each worker. There is no tokenizer server or subprocess, and
+no SMG fork is needed. TorchSpec's adapter is `torchspec/data/renderers/smg_tokenizer.py`.
+
+SMG renders each conversation as the gateway renders a `/v1/chat/completions`
+request, under a model id that selects SMG's provider profile: the Hub id of a
+Hugging Face cache snapshot, `moonshotai/Kimi-K3` for K3, and otherwise the fixed
+id `local/checkpoint`, so a directory's name cannot change its tokens. The text
+profiles (`llama3`, `qwen`, `qwen3-thinking`) require SMG's generic profile and
+refuse a checkpoint whose Hub id selects another one. Any rewrite SMG reports
+while rendering (a tool argument that is not JSON, a dropped field) is an error.
+SMG's request schema requires tool calls in `{"id", "type", "function"}` form and
+a string `tool_call_id` on tool results. A flat `{"name", "arguments"}` call is
+wrapped, and a missing or null `type` becomes `"function"`. A missing or null
+`id` or `tool_call_id` becomes `""`, which templates print as HF prints a missing
+one. K3 pairs tool results with calls by id, so there each missing id becomes a
+distinct placeholder that pairs nothing. The results then keep the positional
+tool names the checkpoint gives them.
 
 SMG owns chat formatting and encoding. TorchSpec owns assistant supervision,
 last-turn selection, and truncation. Rendering always consumes a complete
@@ -40,7 +56,7 @@ dataset:
 The same override works on the CLI: `dataset.rendering_backend=huggingface`.
 `smg` forces the SMG route; `auto` selects it only for supported configurations.
 The same backend selector applies to K3; there is no separate K3 exclusion flag.
-Missing bindings, unsupported media, and rendering errors are actionable failures,
+A missing SMG package, unsupported media, and rendering errors are actionable failures,
 never silent backend swaps.
 Both backends retain their existing mode restrictions. Routes are logged and
 backend/tokenizer/policy changes produce distinct dataset cache keys.
@@ -58,7 +74,10 @@ forcing SMG for those modes raises an error.
 For generic SMG text profiles, `smg_template_kwargs` configures rendering and
 per-row `generation_config` overrides it. `smg_include_end_token` defaults to true;
 the formatting newline after the end marker is not supervised. Clock-dependent
-templates require a pinned RFC3339 `smg_render_instant`. Ambiguous assistant
+templates require a pinned RFC3339 `smg_render_instant` in UTC, at whole seconds.
+SMG reads the template clock once per process (as `SOURCE_DATE_EPOCH`, written
+in UTC), so one process can render under only one instant; a second, different
+instant is an error. Ambiguous assistant
 boundaries and discarded supervised reasoning/tool calls are rejected.
 For structured reasoning and tool calls, substring presence alone is insufficient:
 ordinary content can repeat the same text. The adapter renders a copy with a unique
@@ -72,38 +91,34 @@ cached rows from bypassing this validation.
 Install from this checkout with the normal command:
 
 ```bash
-rustup toolchain install 1.98.0 --profile minimal  # source builds only
 python -m pip install -e .
 ```
 
-The declared setuptools-rust build dependency compiles the extension automatically
-in release mode. Both editable installs and normal wheels include it; no second
-`smg-tokenizer` installation is needed. Source builds require Rust 1.98.0 and a
-C/C++ toolchain. Installing a prebuilt TorchSpec wheel needs neither. The existing
-HF runtime fallback remains available; it does not disable native compilation
-when building TorchSpec from source.
-
-The vLLM, SGLang, and TensorRT-LLM Dockerfiles build this same **TorchSpec wheel**
-in a separate stage using the same base image/architecture, then install it and
-resolve Python dependencies in the runtime image. The compiler stays in the build
-stage. The checkout remains in `/root/torchspec` for configs/tools and Python development.
-The native package uses a separate source directory so the checkout does not
-shadow the installed extension.
-
-To produce a wheel and source archive:
+Into an environment that already has an inference engine, hold its `grpcio` and
+`protobuf` (as `tools/build_conda.sh` and the Dockerfiles do). SMG needs
+`grpcio-health-checking`, which has no upper bound, and its newest release would
+upgrade both past what packages such as `grpcio-status` accept:
 
 ```bash
-python -m pip install build
-python -m build --outdir wheelhouse
+python -m pip freeze | grep -iE '^(grpcio|protobuf)==' > engine-pins.txt
+python -m pip install -c engine-pins.txt -e .
 ```
 
-`Cargo.toml` pins SMG at `df17c6c24b7be9e6eae50d23373f5d459e7f722b`, and builds
-use `Cargo.lock` with `--locked`. The source archive includes the Rust sources,
-manifest, lockfile, and toolchain declaration. Set `TORCHSPEC_SMG_FEATURES=tokenizers-v1`
-at build time for accelerated encoders. `Tokenizer.encode_path` and `build_features`
-expose the actual selection; K3 uses tiktoken in either build. Generic offset
-validation performs an extra reference encode, so encoder speedups do not imply
-the same end-to-end training speedup.
+This installs SMG's tokenizer as the pinned `smg` dependency in `pyproject.toml`.
+Its wheels are prebuilt for Linux (x86_64 and aarch64), macOS and Windows, so no
+compiler is needed. The HF runtime fallback (`dataset.rendering_backend=huggingface`)
+does not load SMG.
+
+The vLLM, SGLang, and TensorRT-LLM Dockerfiles install the checkout with its
+dependencies and check that `smg.tokenizer` imports. The checkout remains in
+`/root/torchspec` for configs and tools.
+
+Token IDs can change between SMG releases, so the installed `smg` version is part
+of every dataset and eval cache key. Bump the pin only after both contracts below
+pass on the new release. The `smg` wheel builds without SMG's opt-in `tokenizers-v1`
+encoder, as TorchSpec's earlier bundled build did by default. The generic adapter
+takes token offsets from HF `tokenizers` on the same `tokenizer.json` and accepts
+them only when its IDs equal SMG's, so offset alignment costs one extra encode.
 
 ## K3 policy
 
@@ -126,11 +141,15 @@ prefixes. Assistant bodies/internal XTML are supervised; outer headers and EOM
 are excluded. Last-turn selection happens before truncation.
 
 SMG owns tool argument serialization, including nested objects/arrays and floats.
-Binding >=0.1.4 preserves JSON float values and rejects integer literals below
-`-2^63` or above `2^64 - 1`. Decimal spelling may change while the numeric value
-stays the same.
-Its compact JSON and exponent spellings may differ from HF; formatting equality
-with HF is not an acceptance requirement. TorchSpec preserves SMG's native IDs
+TorchSpec rejects integer literals below `-2^63` or above `2^64 - 1`, which SMG
+would otherwise parse as floats. Decimal spelling may change while the numeric
+value stays the same. Nested argument values are written as the checkpoint's
+encoder writes them (`{"a": 1}`); SMG builds before the Python package wrote
+them compactly (`{"a":1}`), so the K3 cache version changed with the switch.
+Whitespace-only assistant reasoning is left out before SMG renders, as the
+checkpoint encoder leaves it out; SMG 1.18 would write it into the think block.
+Exponent spellings may still differ from HF; formatting equality with HF is not
+an acceptance requirement. TorchSpec preserves SMG's native IDs
 and derives the mask from those same IDs. No prompt/ID rewriting or silent
 backend fallback is performed. The K3 cache version is bumped for this policy.
 
@@ -158,10 +177,35 @@ cache reloads.
 
 ```bash
 PYTHONPATH=. python tools/qualification/tokenizer_contract.py \
-  --backend smg --encode-path default --report tokenizer-contract.json
+  --backend smg --report tokenizer-contract.json
 PYTHONPATH=. python tools/qualification/k3_tokenizer_contract.py \
   --checkpoint /path/to/Kimi-K3 --report k3-contract.json
 ```
+
+Moving from the bundled binding (SMG `df17c6c`) to `smg==1.18.0` was qualified
+with the same gates as the binding:
+
+- **Full real K3 corpus:** all 874,295 rows of the four K3 training lanes (3.29B
+  tokens) match the checkpoint's own segment ownership in IDs and masks, under both
+  mask policies, at 512/2048/8192/46000 and the last mask boundary, and through the
+  packed-mask round trip (12.2M truncation comparisons). The oracle keeps the
+  checkpoint's own tool-value spelling, where the binding's audit had to adapt it to
+  the binding's compact JSON. Against the binding's per-row ledger, 13,505 rows
+  changed; the sampled ones all carry nested tool-call arguments.
+- **Contracts:** the tokenizer contract passes. The K3 contract passes with added
+  cases for whitespace-only reasoning, nested arguments, and tool calls and results
+  without ids, missing or null. Its 126 earlier cases are unchanged.
+- **Convergence inputs:** the 320 K3 samples of the 1,000-step comparison render to
+  the IDs and masks that run trained on, and the 320 Qwen3/UltraChat samples equal
+  the independent HF reference, the gate that run applied. The earlier training
+  results therefore hold for this backend without a rerun.
+- **Packaging:** the sdist and a pure-Python wheel build with no compiler on ARM64,
+  and both the wheel and an editable install render K3 from outside the checkout.
+
+Through the Qwen3 text profile, rows with tool definitions change only in the key
+order of those definitions, which SMG writes in the OpenAI schema's order (`type`,
+then `function` with `name`, `description`, `parameters`). Rebuild pretokenized data
+and caches that contain tool rows to adopt either change.
 
 Additional local qualification used an independent checkpoint segment-ownership
 oracle and CPU probes through dataset loading, cache reload, batching, three

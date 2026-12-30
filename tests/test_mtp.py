@@ -1,5 +1,6 @@
 # Copyright (c) 2026 LightSeek Foundation
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -85,3 +86,77 @@ def test_mtp_objective_normalizer_accumulates_to_global_token_mean():
 
     rows = torch.cat((batches[0][0][0, [0, 1, 3]], batches[1][0][0, [0, 1]]))
     torch.testing.assert_close(loss, F.cross_entropy(rows, torch.tensor([2, 3, 5, 3, 2])))
+
+
+@pytest.mark.parametrize("normalizer", [None, 13])
+def test_chunked_mtp_matches_masked_loss_and_backward(normalizer):
+    head = torch.nn.Linear(4, 17, bias=False).requires_grad_(False)
+    rows = []
+
+    class Model:
+        @staticmethod
+        def compute_logits(states):
+            rows.append(states.size(0))
+            return head(states)
+
+    hidden = torch.randn(2, 6, 4, requires_grad=True)
+    ids = torch.tensor([[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11]])
+    mask = torch.tensor([[1, 1, 0, 1, 0, 1], [1, 0, 1, 1, 1, 0]])
+    selected = torch.cat((hidden[0, [1, 3]], hidden[1, :3]))
+    expected = F.cross_entropy(head(selected), torch.tensor([3, 5, 8, 9, 10]), reduction="sum")
+    expected = expected / (5 if normalizer is None else normalizer)
+
+    saved = []
+
+    def pack(tensor):
+        saved.append(tensor.shape)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        result = compute_mtp_objective(
+            Model(),
+            hidden,
+            input_ids=ids,
+            loss_mask=mask,
+            normalizer=normalizer,
+            logits_chunk_size=3,
+        )
+
+    assert result.num_targets == 5
+    assert result.logits is None and result.targets is None
+    assert rows == [3, 2]
+    # Splitting forward alone would still retain vocabulary-sized activations for backward.
+    assert not any(len(shape) == 2 and shape[0] <= 3 and shape[1] == 17 for shape in saved)
+    torch.testing.assert_close(result.loss, expected)
+    (grad,) = torch.autograd.grad(result.loss, hidden)
+    (expected_grad,) = torch.autograd.grad(expected, hidden)
+    torch.testing.assert_close(grad, expected_grad)
+
+
+def test_chunked_mtp_skips_empty_microbatch():
+    hidden = torch.randn(1, 4, 3, requires_grad=True)
+    ids = torch.zeros(1, 4, dtype=torch.long)
+    result = compute_mtp_objective(
+        None, hidden, input_ids=ids, loss_mask=ids, logits_chunk_size=2, normalizer=7
+    )
+    assert result.num_targets == 0 and result.loss.item() == 0
+    result.loss.backward()
+    assert hidden.grad.count_nonzero() == 0
+
+
+def test_chunked_mtp_validates_options():
+    ids = torch.zeros(1, 4, dtype=torch.long)
+    hidden = torch.randn(1, 4, 3)
+    with pytest.raises(ValueError, match="logits_chunk_size"):
+        compute_mtp_objective(
+            _IdentityHead(), hidden, input_ids=ids, loss_mask=ids, logits_chunk_size=0
+        )
+    with pytest.raises(ValueError, match="keep_logits"):
+        compute_mtp_objective(
+            _IdentityHead(),
+            hidden,
+            input_ids=ids,
+            loss_mask=ids,
+            logits_chunk_size=2,
+            keep_logits=True,
+        )

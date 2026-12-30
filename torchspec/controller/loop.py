@@ -125,8 +125,19 @@ def _cleanup_old_checkpoints(
         key=lambda d: int(d.name.removeprefix("iter_")),
     )
 
+    # An interrupted save can leave a directory newer than the latest finished checkpoint. It must
+    # not take the place of a finished one.
+    newer_dirs = []
+    tracker = base_dir / "latest_checkpointed_iteration.txt"
+    if tracker.is_file():
+        latest = int(tracker.read_text())
+        newer_dirs = [d for d in iter_dirs if int(d.name.removeprefix("iter_")) > latest]
+        iter_dirs = iter_dirs[: len(iter_dirs) - len(newer_dirs)]
+
     # Publish the new best before deleting the checkpoint the old pointer may name.
-    best_score = eval_utils.refresh_best_checkpoint(base_dir, iter_dirs[-max_checkpoints:])
+    best_score = eval_utils.refresh_best_checkpoint(
+        base_dir, iter_dirs[-max_checkpoints:] + newer_dirs
+    )
     for old_dir in iter_dirs[:-max_checkpoints]:
         logger.info(f"Removing old checkpoint: {old_dir}")
         try:
@@ -134,6 +145,19 @@ def _cleanup_old_checkpoints(
         except OSError as e:
             logger.warning(f"Failed to remove old checkpoint {old_dir}: {e}")
     return best_score
+
+
+def _save_final_checkpoint(args, step, train_group, evaluate, best_eval_score) -> None:
+    logger.info(f"Saving final checkpoint at step {step}...")
+    # Save first, so that a failed eval does not lose the checkpoint.
+    train_group.save_model(step, force_sync=True)
+    eval_metrics = evaluate(step)
+    best_eval_score = update_checkpoint_eval_meta(
+        args.checkpoint_dir, step, eval_metrics, best_eval_score
+    )
+    _cleanup_old_checkpoints(
+        args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
+    )
 
 
 def _safe_training_cleanup(
@@ -173,6 +197,18 @@ def _safe_training_cleanup(
             ray.get(mooncake_master_actor.shutdown.remote(), timeout=10)
         except Exception as exc:
             logger.warning(f"Failed to shutdown mooncake master actor: {exc}")
+
+
+def _inference_is_idle(inference_manager, controller_status: dict) -> bool:
+    """Whether every prompt has failed or has its sample in the pool.
+
+    Queue sizes would not show this: a prompt or a sample on its way between the two actors is in
+    no queue, and can take long to arrive.
+    """
+    if controller_status["prompt_buffer_size"] > 0:
+        return False
+    manager_status = ray.get(inference_manager.get_status.remote())
+    return manager_status["prompts_done"] == controller_status["prompts_taken"]
 
 
 def training_loop(
@@ -225,6 +261,12 @@ def training_loop(
     eval_interval = eval_state.eval_interval
     eval_enabled = eval_state.eval_enabled
     best_eval_score = eval_state.best_eval_score
+    guard = eval_utils.CollapseGuard(args, eval_enabled)
+
+    def evaluate(step: int) -> dict:
+        eval_metrics = run_eval(step, train_group, eval_enabled)
+        guard.check(step, eval_metrics)
+        return eval_metrics
 
     dp_size = (
         getattr(args, "dp_size", None) or args.training_num_nodes * args.training_num_gpus_per_node
@@ -244,6 +286,7 @@ def training_loop(
     start_step = ray.get(train_group._actor_handlers[0].get_global_step.remote())
     resume_epoch = start_step // steps_per_epoch if steps_per_epoch > 0 else 0
     resume_skip = (start_step % steps_per_epoch) * args.global_batch_size if start_step > 0 else 0
+    guard.start(start_step, evaluate)
     ray.get(controller.submit_training_dataset.remote(epoch=resume_epoch, skip=resume_skip))
 
     logger.info(
@@ -264,6 +307,11 @@ def training_loop(
     dispatch_attempts = 0
     consecutive_failures = 0
     queued_batches = 0
+    # Until a pass over the dataset has given a batch, inference may be slow or failing.
+    pass_has_batch = False
+    idle_checks = 0
+    pool_size_before_pass = 0
+    is_full_pass = resume_skip == 0
     last_saved_step: int | None = None
     previous_dispatch_wait: float | None = None
     progress = tqdm(total=num_steps, desc="Training", unit="step", initial=start_step)
@@ -286,6 +334,7 @@ def training_loop(
             if dispatched:
                 queued_batches += 1
                 consecutive_failures = 0
+                pass_has_batch = True
             else:
                 consecutive_failures += 1
                 if queued_batches >= accumulation_steps:
@@ -310,9 +359,50 @@ def training_loop(
                 should_reload = False
                 if steps_in_current_epoch >= steps_per_epoch:
                     should_reload = True
+                elif not pass_has_batch:
+                    # The first samples can take long, for example while an engine compiles. The
+                    # last one can also reach the pool just after its size was read, so inference
+                    # must be idle in two checks.
+                    if consecutive_failures >= 500 and consecutive_failures % 100 == 0:
+                        idle = _inference_is_idle(inference_manager, status)
+                        idle_checks = idle_checks + 1 if idle else 0
+                    pool_size = status["sample_pool_size"] if status is not None else 0
+                    if idle_checks >= 2 and pool_size < status["dispatch_batch_size"]:
+                        if is_full_pass and pool_size <= pool_size_before_pass:
+                            # The trainers still work, so keep the steps since the last save.
+                            if args.checkpoint_dir and completed_steps not in (
+                                start_step,
+                                last_saved_step,
+                            ):
+                                try:
+                                    _save_final_checkpoint(
+                                        args,
+                                        completed_steps,
+                                        train_group,
+                                        evaluate,
+                                        best_eval_score,
+                                    )
+                                except eval_utils.TrainingCollapsed:
+                                    raise  # More samples would not help this run.
+                                except Exception:
+                                    logger.exception(
+                                        f"Failed to save or evaluate the final checkpoint at step "
+                                        f"{completed_steps}"
+                                    )
+                            raise RuntimeError(
+                                f"Training cannot continue after step {completed_steps}: inference "
+                                "has processed the whole training dataset and produced no new "
+                                "samples. Look for 'Engine dispatch failed' in the log."
+                            )
+                        logger.warning(
+                            f"Inference is done, but the next batch needs "
+                            f"{status['dispatch_batch_size']} samples and only {pool_size} are "
+                            f"there. Reloading dataset."
+                        )
+                        pool_size_before_pass = pool_size
+                        should_reload = True
                 elif (
                     consecutive_failures >= 500
-                    and (completed_steps > 0 or queued_batches > 0)
                     and status is not None
                     and status["sample_pool_size"] < status["dispatch_batch_size"]
                     and status.get("prompt_buffer_size", 0) == 0
@@ -325,6 +415,7 @@ def training_loop(
                         f"{steps_in_current_epoch}/{steps_per_epoch} steps in epoch). "
                         f"Reloading dataset."
                     )
+                    pool_size_before_pass = status["sample_pool_size"]
                     should_reload = True
 
                 if should_reload:
@@ -332,6 +423,7 @@ def training_loop(
                         current_epoch += 1
                         steps_in_current_epoch = 0
                         consecutive_failures = 0
+                        idle_checks, is_full_pass, pass_has_batch = 0, True, False
                         logger.info(f"Dataset exhausted, reloading (epoch {current_epoch})...")
                         ray.get(controller.reload_dataset.remote())
                     else:
@@ -403,7 +495,7 @@ def training_loop(
             # Skip if a checkpoint save is about to run (it will eval anyway)
             save_due = _is_save_interval_step(completed_steps, args.save_interval)
             if eval_interval > 0 and completed_steps % eval_interval == 0 and not save_due:
-                run_eval(completed_steps, train_group, eval_enabled)
+                evaluate(completed_steps)
 
             steps_in_current_epoch += 1
             dispatch_attempts = 0
@@ -430,7 +522,7 @@ def training_loop(
             progress.update(1)
 
             if _is_save_interval_step(completed_steps, args.save_interval):
-                eval_metrics = run_eval(completed_steps, train_group, eval_enabled)
+                eval_metrics = evaluate(completed_steps)
                 logger.info(f"Saving checkpoint at step {completed_steps}...")
                 train_group.save_model(completed_steps)
                 last_saved_step = completed_steps
@@ -455,7 +547,7 @@ def training_loop(
                     and args.checkpoint_dir
                     and last_saved_step != completed_steps
                 ):
-                    eval_metrics = run_eval(completed_steps, train_group, eval_enabled)
+                    eval_metrics = evaluate(completed_steps)
                     logger.info(
                         f"Saving checkpoint at end of epoch {current_epoch} "
                         f"(step {completed_steps})..."
@@ -472,6 +564,10 @@ def training_loop(
                 if completed_steps < num_steps:
                     current_epoch += 1
                     steps_in_current_epoch = 0
+                    # Samples can arrive during a checkpoint save, so read the pool size again.
+                    status = ray.get(controller.get_full_status.remote())
+                    pool_size_before_pass = status["sample_pool_size"]
+                    idle_checks, is_full_pass, pass_has_batch = 0, True, False
                     logger.info(f"Dataset exhausted, reloading (epoch {current_epoch})...")
                     ray.get(controller.reload_dataset.remote())
                 else:
@@ -501,15 +597,7 @@ def training_loop(
 
     # Always save a final checkpoint unless saved.
     if args.checkpoint_dir and last_saved_step != completed_steps:
-        eval_metrics = run_eval(completed_steps, train_group, eval_enabled)
-        logger.info(f"Saving final checkpoint at step {completed_steps}...")
-        train_group.save_model(completed_steps, force_sync=True)
-        best_eval_score = update_checkpoint_eval_meta(
-            args.checkpoint_dir, completed_steps, eval_metrics, best_eval_score
-        )
-        _cleanup_old_checkpoints(
-            args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
-        )
+        _save_final_checkpoint(args, completed_steps, train_group, evaluate, best_eval_score)
 
     final_status = ray.get(controller.get_full_status.remote())
     logger.info(

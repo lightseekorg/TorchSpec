@@ -109,11 +109,25 @@ def test_load_config_rejects_zero_learning_rate():
         load_config(base_config=base)
 
 
+@pytest.mark.parametrize("rate", [".nan", ".inf", "-.inf"])
+def test_load_config_rejects_nonfinite_learning_rate(rate):
+    """AdamW rejects NaN late but can apply an infinite learning rate."""
+    with pytest.raises(ValueError, match="learning_rate"):
+        load_config(cli_args=[f"training.learning_rate={rate}"])
+
+
 def test_load_config_rejects_negative_learning_rate():
     """Negative learning rates hit a late scheduler assert; reject at load."""
     base = _resolved_training_config(learning_rate=-1e-4)
     with pytest.raises(ValueError, match="learning_rate"):
         load_config(base_config=base)
+
+
+@pytest.mark.parametrize("decay", ["-0.01", ".nan", ".inf", "-.inf"])
+def test_load_config_rejects_invalid_weight_decay(decay):
+    """AdamW can apply infinite weight decay even when the gradient norm is finite."""
+    with pytest.raises(ValueError, match="weight_decay"):
+        load_config(cli_args=[f"training.weight_decay={decay}"])
 
 
 def test_load_config_rejects_zero_max_grad_norm():
@@ -122,6 +136,12 @@ def test_load_config_rejects_zero_max_grad_norm():
     base = _resolved_training_config(max_grad_norm=0)
     with pytest.raises(ValueError, match="max_grad_norm"):
         load_config(base_config=base)
+
+
+def test_load_config_rejects_nan_max_grad_norm():
+    """A NaN clipping bound corrupts finite gradients after their norm is measured."""
+    with pytest.raises(ValueError, match="max_grad_norm"):
+        load_config(cli_args=["training.max_grad_norm=.nan"])
 
 
 def test_load_config_rejects_negative_max_grad_norm():

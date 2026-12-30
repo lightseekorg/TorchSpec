@@ -62,7 +62,8 @@ from ray.util.queue import Queue
 from torchspec.data.dataset import load_conversation_dataset
 from torchspec.data.preprocessing import generate_vocab_mapping
 from torchspec.data.utils import length_grouped_order
-from torchspec.offline.dataset import OfflineDataset, input_digest
+from torchspec.offline.dataset import input_digest
+from torchspec.offline.shards import open_training_dataset
 from torchspec.training.data_fetcher import TrainSample
 from torchspec.utils.logging import logger
 from torchspec.utils.memory import estimate_tensor_bytes
@@ -139,6 +140,7 @@ class AsyncTrainingController:
 
         self.prompt_buffer: deque[InferenceInput] = deque()
         self._prompt_lock = threading.Lock()
+        self._prompts_taken = 0
 
         self.sample_pool: deque[InferenceOutput] = deque()
         self._pool_lock = threading.Lock()
@@ -221,15 +223,19 @@ class AsyncTrainingController:
             raise ValueError(f"Unknown dataset split: {split!r}")
 
         if getattr(args, "inference_engine_type", None) == "offline":
-            dataset = OfflineDataset(args.offline_data_path)
-            return [
-                {
-                    "data_id": str(row["data_id"]),
-                    "metadata": {"offline_replay": True},
-                    "seq_len": row["seq_len"],
-                }
-                for row in dataset.rows(split)
-            ]
+            samples = []
+            for row in open_training_dataset(args.offline_data_path).rows(split):
+                metadata = {"offline_replay": True}
+                if "shard_id" in row:
+                    metadata["offline_shard"] = row["shard_id"]
+                samples.append(
+                    {
+                        "data_id": str(row["data_id"]),
+                        "metadata": metadata,
+                        "seq_len": row["seq_len"],
+                    }
+                )
+            return samples
 
         data_path = (
             args.train_data_path if split == "train" else getattr(args, "eval_data_path", None)
@@ -411,6 +417,7 @@ class AsyncTrainingController:
             entries = []
             for _ in range(min(num_prompts, len(self.prompt_buffer))):
                 entries.append(self.prompt_buffer.popleft())
+            self._prompts_taken += len(entries)
             return entries
 
     def push_inference_results(self, results: list[InferenceOutput]) -> int:
@@ -728,6 +735,7 @@ class AsyncTrainingController:
         """Get current status of controller."""
         return {
             "prompt_buffer_size": len(self.prompt_buffer),
+            "prompts_taken": self._prompts_taken,
             "sample_pool_size": len(self.sample_pool),
             "batches_dispatched": self.batch_id,
             "dispatch_batch_size": self.dispatch_batch_size,

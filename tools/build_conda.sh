@@ -192,6 +192,12 @@ f'TokenSpeed requires Python 3.12, got {sys.version.split()[0]}'"
 fi
 
 # Install torchspec with appropriate extras
+# SMG's tokenizer needs grpcio-health-checking, which has no upper bound; its
+# newest release would upgrade the engine's grpcio and protobuf past what the
+# engine's other packages accept. Hold both at the installed versions.
+ENGINE_PINS="$(mktemp)"
+trap 'rm -f -- "${ENGINE_PINS:?}"' EXIT
+
 if [ "$MODE" = "1" ]; then
     echo "=========================================="
     echo "Installing TorchSpec..."
@@ -204,7 +210,8 @@ if [ "$MODE" = "1" ]; then
         EXTRAS="dev,vllm"
     fi
 
-    "${ENV_RUN_CMD[@]}" uv pip install -e ".[$EXTRAS]"
+    "${ENV_RUN_CMD[@]}" python -m pip freeze | grep -iE '^(grpcio|protobuf)==' > "$ENGINE_PINS" || true
+    "${ENV_RUN_CMD[@]}" uv pip install -c "$ENGINE_PINS" -e ".[$EXTRAS]"
 
     echo ""
     echo "=========================================="
@@ -234,7 +241,8 @@ elif [ "$MODE" = "current" ]; then
         EXTRAS="dev,vllm"
     fi
 
-    pip install -e ".[$EXTRAS]"
+    python -m pip freeze | grep -iE '^(grpcio|protobuf)==' > "$ENGINE_PINS" || true
+    pip install -c "$ENGINE_PINS" -e ".[$EXTRAS]"
 
     echo ""
     echo "=========================================="

@@ -45,6 +45,7 @@ from torchspec.models.draft.llama3_eagle import (
     build_rotary_embedding,
     yarn_get_mscale,
 )
+from torchspec.models.draft.moe import build_mlp
 from torchspec.models.ops.flex_attention import (
     compile_friendly_flex_attention,
     eagle3_block_mask,
@@ -391,7 +392,7 @@ class DeepSeekDecoderLayer(nn.Module):
             )
 
         self.attention_backend = attention_backend
-        self.mlp = LlamaMLP(config)
+        self.mlp = build_mlp(config, LlamaMLP)
         self.hidden_norm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.input_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)

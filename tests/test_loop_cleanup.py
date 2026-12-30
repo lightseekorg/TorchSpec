@@ -255,6 +255,13 @@ def _run_mock_training_loop(
     num_steps: int,
     steps_per_epoch: int,
     dispatch_results=None,
+    start_step: int = 0,
+    inference=None,
+    checkpoint_dir=None,
+    save_interval=0,
+    save_error=None,
+    eval_scores=None,
+    **training,
 ):
     args = SimpleNamespace(
         training_num_nodes=1,
@@ -267,10 +274,11 @@ def _run_mock_training_loop(
         per_dp_rank_batch_size=1,
         prefetch_depth=prefetch_depth,
         enable_perf_metrics=False,
-        save_interval=0,
-        checkpoint_dir=None,
+        save_interval=save_interval,
+        checkpoint_dir=checkpoint_dir,
         save_per_epoch=False,
         train_with_decode=False,
+        **training,
     )
     events = []
     results = iter(dispatch_results) if dispatch_results is not None else None
@@ -293,8 +301,16 @@ def _run_mock_training_loop(
         "avg_training_speed": 0.0,
     }
 
+    inference_manager = mock.MagicMock()
+    if inference is not None:
+        controller.submit_training_dataset.remote.side_effect = inference.submit
+        controller.reload_dataset.remote.side_effect = inference.submit
+        controller.try_dispatch_batch.remote.side_effect = inference.dispatch
+        controller.get_full_status.remote.side_effect = inference.controller_status
+        inference_manager.get_status.remote.side_effect = inference.manager_status
+
     actor = mock.MagicMock()
-    actor.get_global_step.remote.return_value = 0
+    actor.get_global_step.remote.return_value = start_step
 
     def train(*, step, num_batches):
         assert num_batches == 1
@@ -305,10 +321,25 @@ def _run_mock_training_loop(
     train_group = mock.MagicMock()
     train_group._actor_handlers = [actor]
 
+    def save(step, force_sync=False):
+        if inference is not None:
+            inference.saved_steps.append(step)
+        if save_error is not None:
+            raise save_error
+
+    train_group.save_model.side_effect = save
+    scores = iter(eval_scores or ())
+
+    def run_eval():
+        events.append("eval")
+        return [{"eval/accept_len": next(scores)}]
+
+    train_group.run_eval.side_effect = run_eval
+
     eval_state = eval_utils.EvalSetupState(
-        eval_interval=0,
-        eval_enabled=False,
-        eval_cache_loaded=False,
+        eval_interval=0 if eval_scores is None else 1,
+        eval_enabled=eval_scores is not None,
+        eval_cache_loaded=True,
         eval_cache_path=None,
         best_eval_score=0.0,
         eval_dispatch_bs=0,
@@ -325,7 +356,7 @@ def _run_mock_training_loop(
         loop.training_loop(
             args,
             controller,
-            mock.MagicMock(),
+            inference_manager,
             train_group,
             dataset_size=max(num_steps, 1),
             eval_dataset_size=0,
@@ -644,7 +675,9 @@ def test_setup_eval_cache_key_accepts_omegaconf_list():
     [
         ({"dynamic_loss_mask": True}, "DYNAMIC_LOSS_MASK_CACHE_VERSION"),
         ({"chat_template": "kimi-k25-vlm"}, "KimiK25Parser.CACHE_VERSION"),
-        ({"chat_template": "qwen", "rendering_backend": "smg"}, "SMG_MIN_BINDING_VERSION"),
+        ({"chat_template": "qwen", "rendering_backend": "smg"}, "INSTALLED_SMG_VERSION"),
+        ({"chat_template": "qwen", "rendering_backend": "smg"}, "SmgRenderer.CACHE_VERSION"),
+        ({"renderer": "kimi-k3", "rendering_backend": "smg"}, "SmgK3Renderer.CACHE_VERSION"),
     ],
 )
 def test_setup_eval_cache_key_includes_rendering_and_mask_versions(settings, version):
@@ -664,3 +697,274 @@ def test_setup_eval_cache_key_includes_rendering_and_mask_versions(settings, ver
         updated = eval_utils.setup_eval(mock.MagicMock(), train_group, args, eval_dataset_size=1)
 
     assert updated.eval_cache_path != cached.eval_cache_path
+
+
+class _Inference:
+    """Inference that produces ``produced[i]`` samples in pass ``i`` over the dataset.
+
+    A pass takes ``duration`` attempts to dispatch a batch of four samples. ``where`` says where
+    its prompts are meanwhile: in the queue of the controller, or taken by the manager.
+    """
+
+    def __init__(self, produced, duration=0, where="taken"):
+        self.produced, self.duration, self.where = list(produced), duration, where
+        self.passes = self.finished = self.pool = self.waiting = self.attempts = 0
+        self.saved_steps = []
+
+    def submit(self, **_):
+        self.passes += 1
+        self.waiting = self.duration
+
+    def dispatch(self):
+        self.attempts += 1
+        assert self.attempts < 20_000, "training hangs"
+        if self.waiting:
+            self.waiting -= 1
+        elif self.passes > self.finished:
+            self.finished = self.passes
+            self.pool += self.produced.pop(0)
+        if self.pool < 4:
+            return False
+        self.pool -= 4
+        return True
+
+    def _is_queued(self):
+        return self.waiting > 0 and self.where == "queue"
+
+    def controller_status(self):
+        return {
+            "prompt_buffer_size": 3 if self._is_queued() else 0,
+            "prompts_taken": 3 * (self.passes - self._is_queued()),
+            "sample_pool_size": self.pool,
+            "dispatch_batch_size": 4,
+            "inference_speed": 0.0,
+            "elapsed_seconds": 0.0,
+            "avg_inference_speed": 0.0,
+            "avg_training_speed": 0.0,
+        }
+
+    def manager_status(self):
+        return {"prompts_done": 3 * (self.passes - (self.waiting > 0))}
+
+
+def _train_with(inference, start_step=0, num_steps=1, steps_per_epoch=None, **settings):
+    return _run_mock_training_loop(
+        prefetch_depth=0,
+        num_steps=start_step + num_steps,
+        steps_per_epoch=steps_per_epoch or start_step + num_steps,
+        start_step=start_step,
+        inference=inference,
+        **settings,
+    )[0]
+
+
+def test_training_stops_if_all_first_samples_fail():
+    inference = _Inference([0])
+    with pytest.raises(RuntimeError, match="produced no new samples.*Engine dispatch failed"):
+        _train_with(inference)
+    assert inference.passes == 1
+
+
+@pytest.mark.parametrize("where", ["queue", "taken"])
+def test_training_waits_for_slow_first_samples(where):
+    inference = _Inference([4], duration=5000, where=where)
+    assert _train_with(inference) == ["train:0"]
+    assert inference.passes == 1
+
+
+def test_training_sees_a_sample_that_arrives_between_two_status_calls():
+    inference = _Inference([0], duration=0)
+    status = inference.manager_status
+
+    def last_samples_arrive():
+        inference.pool += 4
+        return status()
+
+    inference.manager_status = last_samples_arrive
+    assert _train_with(inference) == ["train:0"]
+    assert inference.passes == 1
+
+
+def test_a_first_batch_can_need_several_passes():
+    inference = _Inference([1, 3])
+    assert _train_with(inference) == ["train:0"]
+    assert inference.passes == 2
+
+
+def test_training_stops_if_the_first_batch_stays_incomplete():
+    inference = _Inference([1, 0])
+    with pytest.raises(RuntimeError, match="produced no new samples"):
+        _train_with(inference)
+    assert inference.passes == 2
+
+
+def test_a_resumed_run_tries_the_whole_dataset_before_it_stops():
+    """The rest of an epoch can be a few samples that all fail."""
+    assert _train_with(_Inference([0, 4]), start_step=3) == ["train:3"]
+    inference = _Inference([0, 0])
+    with pytest.raises(RuntimeError, match="produced no new samples"):
+        _train_with(inference, start_step=3)
+    assert inference.passes == 2
+
+
+@pytest.mark.parametrize("steps_per_epoch", [1, 5], ids=["at-epoch-end", "within-epoch"])
+def test_training_stops_if_all_later_samples_fail(steps_per_epoch):
+    inference = _Inference([4, 0])
+    with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+        _train_with(inference, num_steps=5, steps_per_epoch=steps_per_epoch)
+    assert inference.passes == 2
+
+
+def test_samples_left_from_an_earlier_pass_do_not_hide_that_all_samples_fail():
+    inference = _Inference([10, 0, 0])
+    with pytest.raises(RuntimeError, match="after step 2.*produced no new samples"):
+        _train_with(inference, num_steps=5, steps_per_epoch=1)
+    assert inference.passes == 3
+
+
+def test_a_sample_that_arrives_after_the_last_step_of_an_epoch_does_not_count_as_new():
+    """Saving a checkpoint at the end of an epoch gives such samples time to arrive."""
+    inference = _Inference([4, 0])
+
+    def last_sample_arrives(*_):
+        inference.pool += 1
+
+    with mock.patch("torchspec.controller.loop._maybe_sync_draft_weights", last_sample_arrives):
+        with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+            _train_with(inference, num_steps=5, steps_per_epoch=1)
+    assert inference.passes == 2
+
+
+@pytest.mark.parametrize("where", ["queue", "taken"])
+def test_training_waits_for_slow_later_samples(where):
+    inference = _Inference([4, 4, 4], duration=3000, where=where)
+    assert _train_with(inference, num_steps=3, steps_per_epoch=1) == [
+        "train:0",
+        "train:1",
+        "train:2",
+    ]
+    assert inference.passes == 3
+
+
+def test_later_batches_can_need_several_passes():
+    inference = _Inference([5, 1, 1, 1, 3, 1])
+    assert _train_with(inference, num_steps=3) == ["train:0", "train:1", "train:2"]
+    assert inference.passes == 6
+
+
+@pytest.mark.parametrize(
+    ("save_interval", "saved_steps"),
+    [(0, [5]), (4, [4, 5]), (5, [5])],
+    ids=["no-periodic-save", "steps-since-last-save", "just-saved"],
+)
+def test_training_saves_a_checkpoint_before_it_stops(tmp_path, save_interval, saved_steps):
+    inference = _Inference([8, 0, 0])
+    with pytest.raises(RuntimeError, match="after step 5.*produced no new samples"):
+        _train_with(
+            inference,
+            start_step=3,
+            num_steps=6,
+            checkpoint_dir=str(tmp_path),
+            save_interval=save_interval,
+        )
+    assert inference.saved_steps == saved_steps
+
+
+@pytest.mark.parametrize("start_step", [0, 3])
+def test_training_that_stops_without_a_new_step_saves_nothing(tmp_path, start_step):
+    inference = _Inference([0, 0])
+    with pytest.raises(RuntimeError, match="produced no new samples"):
+        _train_with(inference, start_step=start_step, checkpoint_dir=str(tmp_path))
+    assert inference.saved_steps == []
+
+
+def test_a_failed_save_does_not_hide_why_training_stops(tmp_path):
+    inference = _Inference([4, 0, 0])
+    with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+        _train_with(
+            inference,
+            num_steps=5,
+            checkpoint_dir=str(tmp_path),
+            save_error=RuntimeError("disk full"),
+        )
+    assert inference.saved_steps == [1]
+
+
+def test_a_failed_eval_does_not_lose_the_final_checkpoint(tmp_path):
+    inference = _Inference([4, 0, 0])
+    with mock.patch("torchspec.controller.loop.run_eval", side_effect=RuntimeError("eval failed")):
+        with pytest.raises(RuntimeError, match="after step 1.*produced no new samples"):
+            _train_with(inference, num_steps=5, checkpoint_dir=str(tmp_path))
+    assert inference.saved_steps == [1]
+
+
+def test_a_collapse_at_the_final_checkpoint_is_the_reported_error(tmp_path):
+    collapsed = eval_utils.TrainingCollapsed("below the limit")
+    with mock.patch("torchspec.controller.loop.run_eval", side_effect=collapsed):
+        with pytest.raises(eval_utils.TrainingCollapsed, match="below the limit"):
+            _train_with(_Inference([4, 0, 0]), num_steps=5, checkpoint_dir=str(tmp_path))
+
+
+def test_checkpoint_rotation_does_not_count_an_unfinished_checkpoint(tmp_path):
+    for iteration in (6, 8, 11):
+        (tmp_path / f"iter_{iteration:07d}").mkdir()
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("8")
+
+    loop._cleanup_old_checkpoints(str(tmp_path), max_checkpoints=1)
+
+    assert sorted(d.name for d in tmp_path.glob("iter_*")) == ["iter_0000008", "iter_0000011"]
+
+
+def test_a_run_that_falls_below_its_initial_weights_stops(tmp_path):
+    def train(scores, **settings):
+        return _run_mock_training_loop(
+            prefetch_depth=0,
+            num_steps=4,
+            steps_per_epoch=4,
+            checkpoint_dir=str(tmp_path),
+            eval_scores=scores,
+            max_accept_len_drop=0.05,
+            **settings,
+        )[0]
+
+    with pytest.raises(eval_utils.TrainingCollapsed, match="step 2: eval/accept_len is 2.940"):
+        train([3.0, 2.96, 2.94])
+    # A resumed run still compares with the initial weights, without scoring them again.
+    with pytest.raises(eval_utils.TrainingCollapsed, match="step 3.*below 3.000"):
+        train([2.94], start_step=2)
+    events = train([3.0, 2.96, 3.2, 3.1, 3.1, 3.1])
+    assert events[0] == "eval" and events.count("eval") == 6 and "train:3" in events
+
+
+def _guard(root, enabled=True, **limits):
+    return eval_utils.CollapseGuard(SimpleNamespace(checkpoint_dir=str(root), **limits), enabled)
+
+
+def test_a_resume_into_another_directory_keeps_the_initial_score(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _guard(old, max_accept_len_drop=0.05).check(0, {"eval/accept_len": 3.0})
+    _guard(new, max_accept_len_drop=0.05).check(0, {"eval/accept_len": 2.0})  # Another run.
+    for load_path in (old, new):  # Then a resume from the new directory.
+        guard = _guard(new, max_accept_len_drop=0.05, load_path=str(load_path))
+        guard.start(5, evaluate=None)
+        with pytest.raises(eval_utils.TrainingCollapsed, match="below 3.000"):
+            guard.check(5, {"eval/accept_len": 2.9})
+
+
+def test_a_guard_stops_on_unbalanced_experts(tmp_path):
+    guard = _guard(tmp_path, max_expert_share=0.3)
+    guard.check(1, {"eval/max_expert_share_0": 0.1, "eval/max_expert_share_1": 0.3})
+    with pytest.raises(eval_utils.TrainingCollapsed, match="share_1 is 0.310"):
+        guard.check(2, {"eval/max_expert_share_0": 0.1, "eval/max_expert_share_1": 0.31})
+    with pytest.raises(ValueError, match="needs eval/max_expert_share"):
+        guard.check(3, {"eval/accept_len": 2.0})
+
+
+def test_a_guard_stops_on_nan_and_needs_an_eval_dataset(tmp_path):
+    guard = _guard(tmp_path, max_accept_len_drop=0.05)
+    guard.check(0, {"eval/accept_len": 2.0})
+    with pytest.raises(eval_utils.TrainingCollapsed):
+        guard.check(1, {"eval/accept_len": float("nan")})
+    with pytest.raises(ValueError, match="need an eval dataset"):
+        _guard(tmp_path, enabled=False, max_accept_len_drop=0.05)
+    _guard(tmp_path, enabled=False)  # Off by default.

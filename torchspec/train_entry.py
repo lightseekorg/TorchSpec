@@ -35,7 +35,6 @@ from contextlib import contextmanager
 from typing import Any, Generator
 
 import ray
-import torch
 from omegaconf import OmegaConf
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -55,11 +54,9 @@ from torchspec.controller import (
     setup_async_training_with_engines,
 )
 from torchspec.inference.factory import prepare_inference_engines
-from torchspec.offline.dataset import (
-    OfflineDataset,
-    check_training_capture,
-    configure_offline_args,
-)
+from torchspec.offline.dataset import check_training_capture, configure_offline_args
+from torchspec.offline.shards import open_training_dataset
+from torchspec.offline.vocab_mapping import load_vocab_mapping
 from torchspec.ray.placement_group import allocate_train_group, create_placement_groups
 from torchspec.training.trainer_actor import TrainerActor
 from torchspec.transfer.mooncake.utils import launch_mooncake_master
@@ -222,7 +219,8 @@ def train_async_no_generation(args):
         raise ValueError("train_with_decode=True requires inference_engine_type=sgl")
 
     if getattr(args, "inference_engine_type", None) == "offline":
-        offline_dataset = OfflineDataset(
+        args.offline_data_path = os.path.expanduser(args.offline_data_path)
+        offline_dataset = open_training_dataset(
             args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
         )
         configure_offline_args(offline_dataset, args)
@@ -287,14 +285,7 @@ def train_async_no_generation(args):
                     "loaded draft weights, so no mapping is computed for this dataset"
                 )
             elif getattr(args, "inference_engine_type", None) == "offline":
-                mapping_path = os.path.join(args.offline_data_path, "vocab_mapping.pt")
-                if not os.path.isfile(mapping_path):
-                    raise FileNotFoundError(
-                        "Offline replay requires the vocabulary mapping produced during "
-                        f"materialization: {mapping_path}"
-                    )
-                saved_mapping = torch.load(mapping_path, map_location="cpu", weights_only=True)
-                vocab_mapping = (saved_mapping["d2t"], saved_mapping["t2d"])
+                vocab_mapping = load_vocab_mapping(offline_dataset)
             else:
                 logger.info(
                     f"Computing vocab mapping on controller "

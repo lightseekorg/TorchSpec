@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="960" viewBox="-480 -468 960 960" role="img" aria-labelledby="title desc">
+<title id="title">TorchSpec workflow</title>
+<desc id="desc">Three interlocking arrows show a clockwise cycle from Collect Data to Training Experiments to Update Deployment and back to Collect Data.</desc>
+<defs>
+ <path id="segment" d="M-364.670 187.392 A410 410 0 0 1 0 -410 L0 -434 74 -297 0 -160 0 -184 A184 184 0 0 0 -168.095 74.834 L-297.620 78.508Z"/>
+</defs>
+<rect x="-480" y="-468" width="960" height="960" fill="white"/>
+<g stroke-width="0" stroke-linejoin="round">
+ <use xlink:href="#segment" transform="rotate(60)" fill="#c4dcfd" stroke="#c4dcfd"/>
+ <use xlink:href="#segment" transform="rotate(180)" fill="#aacdfb" stroke="#aacdfb"/>
+ <use xlink:href="#segment" transform="rotate(300)" fill="#dcebfB" stroke="#dcebfB"/>
+</g>
+<g font-family="Inter,Helvetica Neue,Arial,sans-serif" text-anchor="middle" fill="#102e54">
+ <g font-size="34" font-weight="500" letter-spacing="-.65">
+  <text y="-286">Collect Data</text>
+  <text x="242" y="142">Training<tspan x="242" dy="39">Experiments</tspan></text>
+  <text x="-242" y="142">Update<tspan x="-242" dy="39">Deployment</tspan></text>
+ </g>
+ <text y="18" font-size="53" font-weight="700" letter-spacing="-2" fill="#101e36">TorchSpec</text>
+</g>
+</svg>

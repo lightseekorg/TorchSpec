@@ -1,7 +1,10 @@
 """Tests that a resumed capture continues the one it started as."""
 
+import errno
 import io
 import json
+import os
+import stat
 from argparse import Namespace
 from unittest.mock import MagicMock, patch
 
@@ -82,6 +85,65 @@ def test_resume_refuses_other_capture_settings(tmp_path, storage, name, value):
 
 
 @STORAGES
+@pytest.mark.parametrize("deleted", ["dataset.json", "shard_plan.json"])
+def test_an_interrupted_overwrite_leaves_no_old_samples(tmp_path, storage, deleted):
+    root = tmp_path / "data"
+    dataset = _open(root, storage)
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    (root / "shard_plan.json").touch()
+
+    def interrupted(*_args):
+        # Files are deleted in no fixed order, so either one can be gone at this point.
+        (root / deleted).unlink(missing_ok=True)
+        raise OSError("interrupted")
+
+    with patch("torchspec.offline.segment_store.shutil.rmtree", interrupted):
+        with pytest.raises(OSError, match="interrupted"):
+            _open(root, storage, overwrite=True)
+
+    if deleted != "dataset.json" and (root / "dataset.json").exists():
+        assert OfflineDataset(root).count("train") == 0
+    else:
+        dataset = _open(root, storage, _args(target_model_path="org/other"))
+        assert dataset.count("train") == 0
+        dataset.close()
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOTSUP, errno.EIO])
+@STORAGES
+def test_a_capture_needs_no_directory_sync_on_mounts_without_it(tmp_path, storage, code):
+    dataset = _open(tmp_path, storage)
+    _append(dataset, "a", "digest-a")
+    dataset.close()
+    real = os.fsync
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(code, "sync")
+        real(fd)
+
+    with (
+        patch("torchspec.offline.segment_store.os.fsync", fsync),
+        patch("torchspec.offline.segment_store.logger") as logger,
+    ):
+        if code == errno.EIO:
+            with pytest.raises(OSError, match="sync"):
+                _open(tmp_path, storage, overwrite=True)
+            return
+        dataset = _open(tmp_path, storage, overwrite=True)
+        assert dataset.count("train") == 0
+        _append(dataset, "b", "digest-b")
+        dataset.close()
+    assert OfflineDataset(tmp_path).ids("train") == {"b"}
+    messages = [call.args[0] for call in logger.warning.call_args_list]
+    assert ["cannot sync directories" in text for text in messages] == [True] * (
+        storage == "segment"
+    )
+
+
+@patch("torchspec.offline.dataset.get_target_num_hidden_layers", lambda _args: 36)
+@STORAGES
 def test_resume_warns_about_other_engine_options(tmp_path, storage, warnings):
     def args(tokenizer):
         extra = OmegaConf.create({"tokenizer": tokenizer, "hf_token": "secret-value"})
@@ -115,6 +177,14 @@ def test_resume_compares_the_input_of_saved_samples(tmp_path, storage, warnings)
         resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}})
     resumed.check_inputs({"train": {**same, "b": "changed"}, "eval": {}}, allow_changed=True)
     assert "'b'" in warnings.pop() and warnings == []
+    # Both have 4 tokens.
+    resumed.check_inputs({"train": same, "eval": {}}, max_seq_length=4)
+    assert warnings == []
+    with pytest.raises(ValueError, match="2 samples .* longer than max_seq_length"):
+        resumed.check_inputs({"train": same, "eval": {}}, max_seq_length=3)
+    # Training also reads the samples that are not in this run's data.
+    with pytest.raises(ValueError, match="2 samples .* longer than max_seq_length"):
+        resumed.check_inputs({"train": {"a": "digest-a"}, "eval": {}}, max_seq_length=3)
     resumed.check_inputs({"train": {"a": "digest-a"}, "eval": {}})
     assert "1 samples" in warnings[0] and "draft vocabulary" in warnings.pop()
     # Media without a stable encoding has no digest to compare.
@@ -482,7 +552,8 @@ def test_a_layer_mismatch_says_that_the_depth_is_unknown(tmp_path):
         ("trtllm", [-1, 35, 36]),
     ],
 )
-def test_layers_at_the_edge_of_the_model_can_be_captured(tmp_path, engine, layers):
+def test_the_settings_accept_layers_at_the_edge_of_the_model(tmp_path, engine, layers):
+    """This only covers the check of the settings. No engine runs here to capture the layers."""
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 36}))
     args = _args(
         target_model_path=str(tmp_path),
@@ -490,6 +561,26 @@ def test_layers_at_the_edge_of_the_model_can_be_captured(tmp_path, engine, layer
         inference_engine_type=engine,
     )
     assert capture_settings(args)["aux_hidden_states_layers"] == layers
+
+
+@pytest.mark.parametrize("engine", ["hf", "sgl", "tokenspeed", "vllm", "trtllm"])
+def test_a_capture_warns_if_it_cannot_check_the_highest_layer(tmp_path, engine, warnings):
+    args = _args(
+        target_model_path=str(tmp_path),
+        aux_hidden_states_layers=[1, 99],
+        inference_engine_type=engine,
+    )
+    capture_settings(args)
+    if engine in ("vllm", "trtllm"):  # They drop a layer that is too high.
+        assert warnings == []
+    else:
+        (message,) = warnings
+        assert "could not be read" in message and "[1, 99]" in message and engine in message
+
+    warnings.clear()
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 100}))
+    capture_settings(args)
+    assert warnings == []
 
 
 def test_target_depth_is_read_below_the_home_directory(tmp_path, monkeypatch):

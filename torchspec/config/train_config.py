@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import argparse
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -154,6 +155,12 @@ class TrainingConfig:
     # Length must equal ttt_length when supplied.
     ploss_weights: Optional[list[float]] = None
     warmup_ratio: float = 0.015
+    # The routed experts of a MoE draft train at learning_rate times this.
+    moe_expert_lr_multiplier: float = 1.0
+
+    # Stop a run whose draft collapses. Both read the evaluation, and 0 turns them off.
+    max_accept_len_drop: float = 0.0  # Below eval/accept_len of the initial weights.
+    max_expert_share: float = 0.0  # Of one expert in the choices of a layer (DeepSeek V4.1 only).
 
     # WSD LR schedule parameters (DFlash overrides; fall back to lr_wsd_decay_* when None)
     wsd_decay_ratio: Optional[float] = None
@@ -168,6 +175,10 @@ class TrainingConfig:
     dflash_l1_loss_alpha: float = 0.0
     dflash_num_anchors: int = 512
     dflash_num_target_layers: int = 5
+
+    # DFlash, DFlash2 and DSpark: crop unused anchor slots from training batches.
+    # "none", "head" (LM head and losses) or "both" (draft layers too).
+    anchor_trim: str = "none"
 
     # DFlash2-specific parameters (used by DFlash2 trainer only)
     dflash2_selector_loss_alpha: float = 1.0
@@ -301,6 +312,18 @@ def _validate_offline_config(config: DictConfig) -> None:
         raise ValueError(
             "inference.offline.disk_limit_gb requires inference.offline.storage_backend=segment"
         )
+    shard_dirs = config.inference.offline.shard_dirs
+    if shard_dirs is not None:
+        if not shard_dirs:
+            raise ValueError("inference.offline.shard_dirs must name at least one directory")
+        for directory in shard_dirs:
+            if not Path(str(directory)).expanduser().is_absolute():
+                raise ValueError(
+                    f"inference.offline.shard_dirs must hold absolute paths, got {directory!r}"
+                )
+        # Expanded like torchspec.offline.generate does, so "~/disk" and its full path are one.
+        if len({Path(str(directory)).expanduser() for directory in shard_dirs}) != len(shard_dirs):
+            raise ValueError("inference.offline.shard_dirs lists a directory more than once")
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:
             raise ValueError(
@@ -337,12 +360,18 @@ def _validate_training_numeric_config(config: DictConfig) -> None:
             f"<=0 propagates into global_batch_size/lr_total_steps and crashes post-init "
             f"(ZeroDivisionError or bare total_steps assert)"
         )
+    if not math.isfinite(config.training.learning_rate):
+        raise ValueError(f"learning_rate must be finite (got {config.training.learning_rate})")
     if config.training.learning_rate <= 0:
         raise ValueError(
             f"learning_rate must be > 0 (got {config.training.learning_rate}); "
             f"0 yields silent flat loss (untrained checkpoint), <0 hits a late assert"
         )
-    if config.training.max_grad_norm <= 0:
+    weight_decay = config.training.weight_decay
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError(f"weight_decay must be finite and >= 0 (got {weight_decay})")
+    # NaN slips past <= 0 and corrupts finite gradients during clipping.
+    if not (config.training.max_grad_norm > 0):
         raise ValueError(
             f"max_grad_norm must be > 0 (got {config.training.max_grad_norm}); "
             f"0 zeroes all grads (silent flat loss), <0 sign-flips grads (silent gradient ascent)"

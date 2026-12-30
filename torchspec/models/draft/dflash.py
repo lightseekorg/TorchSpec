@@ -40,6 +40,7 @@ from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
 
 from torchspec.models.draft.llama3_eagle import build_rotary_embedding
+from torchspec.models.draft.moe import build_mlp
 from torchspec.models.ops.flex_attention import compile_friendly_flex_attention
 from torchspec.models.ops.rope import _normalize_rope_scaling
 
@@ -283,7 +284,7 @@ class DFlashMLP(nn.Module):
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, token_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -296,7 +297,8 @@ class DFlashDecoderLayer(nn.Module):
     def __init__(self, config: PretrainedConfig):
         super().__init__()
         self.self_attn = self.attention_class(config)
-        self.mlp = DFlashMLP(config)
+        # The MoE checks for these drafts go by config class, so a LlamaConfig stays dense.
+        self.mlp = build_mlp(config, DFlashMLP, supports_moe=isinstance(config, DFlashConfig))
         self.input_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -309,6 +311,7 @@ class DFlashDecoderLayer(nn.Module):
         block_mask=None,
         *,
         position_span: Optional[int] = None,
+        token_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -325,7 +328,7 @@ class DFlashDecoderLayer(nn.Module):
 
         residual = draft_hidden
         draft_hidden = self.post_attention_layernorm(draft_hidden)
-        draft_hidden = self.mlp(draft_hidden)
+        draft_hidden = self.mlp(draft_hidden, token_mask)
         draft_hidden = residual + draft_hidden
 
         return draft_hidden
@@ -442,6 +445,7 @@ class DFlashDraftModel(PreTrainedModel):
         noise_embedding: Optional[torch.Tensor] = None,
         *,
         position_span: Optional[int] = None,
+        token_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Forward pass through draft model.
 
@@ -455,6 +459,7 @@ class DFlashDraftModel(PreTrainedModel):
                 BlockMasks for mixed attention schedules
             noise_embedding: [B, draft_len, D] — pre-computed embeddings (from training wrapper)
             position_span: Precomputed table length for the supplied position IDs
+            token_mask: [B, draft_len] — False for the tokens of unused blocks
 
         Returns:
             hidden_states: [B, draft_len, D] — pre-norm hidden states
@@ -480,6 +485,7 @@ class DFlashDraftModel(PreTrainedModel):
                 context_position_ids=context_position_ids,
                 block_mask=layer_block_mask,
                 position_span=position_span,
+                token_mask=token_mask,
             )
 
         return self.final_norm(draft_hidden)

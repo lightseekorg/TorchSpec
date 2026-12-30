@@ -97,6 +97,17 @@ def _extract_from_kv_cache(
     ][:num_tokens]
 
 
+def _copy_without_waiting(ids: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Copy CPU IDs to ``device`` without waiting for the work queued there.
+
+    A blocking copy would wait for every forward step already queued on the GPU.
+    PyTorch keeps the pinned memory until the copy has finished.
+    """
+    if device.type == "cuda":
+        ids = ids.pin_memory()
+    return ids.to(device, non_blocking=True)
+
+
 def _slot_mapping_from_block_ids(
     block_ids: list[int],
     page_size: int,
@@ -104,9 +115,9 @@ def _slot_mapping_from_block_ids(
     device: torch.device,
 ) -> torch.Tensor:
     """Compute a complete slot mapping from finished-request block IDs."""
-    block_ids_gpu = torch.tensor(block_ids, dtype=torch.int64, device=device)
+    ids = _copy_without_waiting(torch.tensor(block_ids, dtype=torch.int64), device)
     offsets = torch.arange(page_size, dtype=torch.int64, device=device)
-    return (block_ids_gpu.unsqueeze(1) * page_size + offsets).flatten()[:num_tokens]
+    return (ids.unsqueeze(1) * page_size + offsets).flatten()[:num_tokens]
 
 
 def _cache_registration_nbytes(cache: torch.Tensor) -> int:
@@ -232,10 +243,15 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self.num_hidden_states = len(self._layer_ids)
         self._hidden_size = vllm_config.model_config.get_hidden_size()
 
-        # The last aux layer is the model's final layer (appended by
-        # VllmEngine for last_hidden_states capture).  Training hidden
-        # states use the remaining layers.
-        self._num_training_layers = max(self.num_hidden_states - 1, 1)
+        # With store_last_hidden_states, the last aux layer is the model's
+        # final layer (appended by VllmEngine).  Training hidden states use
+        # the remaining layers.
+        self._store_last_hidden_states = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config("store_last_hidden_states", True)
+        )
+        self._num_training_layers = max(
+            self.num_hidden_states - int(self._store_last_hidden_states), 1
+        )
 
         # Scheduler-side state: track requests and pre-computed metadata
         self._request_token_ids: dict[str, list[int]] = {}
@@ -264,7 +280,13 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 "eagle_aux_hidden_state_layer_ids must be strictly ascending, "
                 f"got {self._layer_ids}"
             )
-        if self._layer_ids[-1] != self._num_target_layers:
+        if not self._store_last_hidden_states:
+            if self._layer_ids[-1] >= self._num_target_layers:
+                raise ValueError(
+                    "Without store_last_hidden_states, every aux layer id must be below the "
+                    f"target model's {self._num_target_layers} layers, got {self._layer_ids}"
+                )
+        elif self._layer_ids[-1] != self._num_target_layers:
             raise ValueError(
                 "Final aux layer id must be the target model's post-last-layer "
                 f"slot: got eagle_aux_hidden_state_layer_ids={self._layer_ids} "
@@ -488,6 +510,7 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         pending: _PendingSave,
         local_positions: list[int],
+        ids_on_gpu: bool = False,
     ) -> list[tuple[str, torch.Tensor]]:
         assert self._kv_cache is not None
 
@@ -511,7 +534,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if hidden_states_3d.dtype != torch.bfloat16:
             hidden_states_3d = hidden_states_3d.to(torch.bfloat16)
-        input_ids = pending.token_ids.to(hidden_states_3d.device)
+        input_ids = pending.token_ids
+        if ids_on_gpu:
+            input_ids = _copy_without_waiting(input_ids, hidden_states_3d.device)
         mooncake_key = _sanitize_mooncake_key(pending.req_id)
 
         tensors: list[tuple[str, torch.Tensor]] = []
@@ -536,6 +561,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             self._publish_pending_saves_from_registered_cache(pending_saves, local_positions)
             return
         capacity = int(self._mooncake_store.config.host_buffer_size)
+        # Host staging takes the token IDs from the CPU. The GPU send buffer needs
+        # them on the GPU once, or every layer would make its own blocking copy.
+        ids_on_gpu = self._mooncake_store.stages_on_gpu
         keys: list[str] = []
         tensors: list[torch.Tensor] = []
         used_bytes = 0
@@ -549,7 +577,7 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             used_bytes = 0
 
         for pending in pending_saves:
-            for key, tensor in self._pending_save_tensors(pending, local_positions):
+            for key, tensor in self._pending_save_tensors(pending, local_positions, ids_on_gpu):
                 tensor_bytes = tensor.numel() * tensor.element_size()
                 if tensor_bytes > capacity:
                     raise RuntimeError(
@@ -698,16 +726,18 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 "tensor_shapes": {
                     "hidden_states": (seq_len, training_hidden_size),
                     "input_ids": (seq_len,),
-                    "last_hidden_states": (seq_len, self._hidden_size),
                 },
                 "tensor_dtypes": {
                     "hidden_states": HIDDEN_STATES_DTYPE_STR,
                     "input_ids": "int64",
-                    "last_hidden_states": HIDDEN_STATES_DTYPE_STR,
                 },
                 "num_layers": self.num_hidden_states,
                 "input_ids_list": token_ids,
             }
+            if self._store_last_hidden_states:
+                metadata = self._req_metadata[new_req.req_id]
+                metadata["tensor_shapes"]["last_hidden_states"] = (seq_len, self._hidden_size)
+                metadata["tensor_dtypes"]["last_hidden_states"] = HIDDEN_STATES_DTYPE_STR
             # Keep one object per captured layer for every topology. This maps
             # directly to paged cache fragments and avoids rebuilding the old
             # token-major packed object for TP-only engines. The metadata key is

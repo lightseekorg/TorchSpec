@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import uuid
 from pathlib import Path
@@ -16,7 +17,14 @@ import torch
 from omegaconf import OmegaConf
 
 from torchspec.offline.disk_budget import DiskBudget
-from torchspec.offline.segment_store import SegmentStore, clear_dataset, segment_layout
+from torchspec.offline.segment_format import SegmentFormatError
+from torchspec.offline.segment_store import (
+    OldDataset,
+    SegmentStore,
+    is_current_file,
+    not_locked_by_others,
+    segment_layout,
+)
 from torchspec.utils.logging import logger
 from torchspec.utils.misc import (
     default_eagle3_aux_layer_ids,
@@ -48,7 +56,7 @@ class OfflineDataset:
         create: bool = False,
         last_hidden_states_prenorm: bool | None = None,
         overwrite: bool = False,
-        storage: str = "pt",
+        storage: str = "segment",
         checksum: bool = False,
         capture: dict[str, Any] | None = None,
         disk: DiskBudget | None = None,
@@ -60,29 +68,21 @@ class OfflineDataset:
                 "inference.offline.checksum requires inference.offline.storage_backend=segment"
             )
         if overwrite and self.root.exists():
-            if disk is not None and storage == "segment":
-                disk.check_overwrite(self.root, segment_layout(checksum=checksum)["segment_bytes"])
-            clear_dataset(self.root)
+            with contextlib.closing(open_old_dataset(self.root, storage, checksum, disk)) as old:
+                old.clear()
 
         metadata_path = self.root / "dataset.json"
         if create and not metadata_path.exists():
-            self.root.mkdir(parents=True, exist_ok=True)
-            metadata = {
-                "version": _SCHEMA_VERSIONS[storage],
-                "last_hidden_states_prenorm": last_hidden_states_prenorm,
-            }
-            if capture is not None:
-                metadata["capture"] = capture
-            if storage == "segment":
-                # The id tells a dataset from a replacement with the same settings.
-                metadata.update(
-                    id=uuid.uuid4().hex, storage=storage, segment=segment_layout(checksum=checksum)
-                )
             # Another capture may have created the file since the check; its settings win.
-            with contextlib.suppress(FileExistsError), metadata_path.open("x") as stream:
-                stream.write(json.dumps(metadata, indent=2) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
+            _write_metadata(
+                self.root,
+                _new_metadata(
+                    last_hidden_states_prenorm=last_hidden_states_prenorm,
+                    storage=storage,
+                    checksum=checksum,
+                    capture=capture,
+                ),
+            )
         if not metadata_path.is_file():
             raise FileNotFoundError(f"Offline dataset not found: {metadata_path}")
 
@@ -108,6 +108,7 @@ class OfflineDataset:
         self._rows: dict[str, list[dict[str, str]]] = {"train": [], "eval": []}
         self._by_id: dict[str, dict[str, str]] = {}
         self._segments: SegmentStore | None = None
+        self._max_file_size = 0
         if checksum and self.storage != "segment":
             raise ValueError(
                 f"Offline dataset {self.root} uses the {self.storage!r} storage backend, which has "
@@ -138,8 +139,13 @@ class OfflineDataset:
                     if data_id in self._by_id:
                         raise ValueError(f"Duplicate data_id {data_id!r} in {manifest}")
                     path = (self.root / row["file"]).resolve()
-                    if self.root not in path.parents or not path.is_file():
+                    info = None
+                    if self.root in path.parents:
+                        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                            info = path.stat()
+                    if info is None or not stat.S_ISREG(info.st_mode):
                         raise FileNotFoundError(f"Offline sample not found: {path}")
+                    self._max_file_size = max(self._max_file_size, info.st_size)
                     item = {
                         "split": split,
                         "data_id": data_id,
@@ -234,20 +240,32 @@ class OfflineDataset:
                 ", ".join(different),
             )
 
+    def engines(self) -> set[str | None]:
+        return {recorded_engine(self.metadata)}
+
     def check_inputs(
-        self, digests: dict[str, dict[str, str | None]], *, allow_changed: bool = False
+        self,
+        digests: dict[str, dict[str, str | None]],
+        *,
+        allow_changed: bool = False,
+        max_seq_length: int | None = None,
     ) -> int:
         """Refuse to resume when a saved sample was made from a different model input.
 
         ``digests`` maps each split to the :func:`input_digest` of every sample in this run.
+        A saved sample longer than ``max_seq_length`` counts as different too.
         ``allow_changed`` warns instead, and keeps the saved samples. Returns how many changed.
         """
         changed, unchecked, absent = [], 0, 0
         for split, rows in self._rows.items():
             for row in rows:
                 current = digests[split].get(row["data_id"])
-                if row["data_id"] not in digests[split]:
-                    absent += 1
+                present = row["data_id"] in digests[split]
+                absent += not present
+                if max_seq_length and row["seq_len"] > max_seq_length:
+                    changed.append(row["data_id"])  # Training reads it even if it is absent.
+                elif not present:
+                    continue
                 elif current is None or "input_digest" not in row:
                     unchecked += 1
                 elif row["input_digest"] != current:
@@ -260,7 +278,8 @@ class OfflineDataset:
             if not allow_changed:
                 raise ValueError(
                     f"{message} The data, tokenizer, chat template or a dataset setting changed, "
-                    "or the template prints the current date. Restore it, capture to a new path, "
+                    "the template prints the current date, or an older version saved samples longer "
+                    "than max_seq_length. Restore it, capture to a new path, "
                     "or replace the dataset with --overwrite. If the difference does not matter, "
                     "keep the saved samples with --allow-changed-input."
                 )
@@ -298,16 +317,31 @@ class OfflineDataset:
         if self._segments is not None:
             return self._segments.load(row)
         path = self.root / row["file"]
-        record = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        if not isinstance(record, dict):
-            raise ValueError(f"Offline sample must contain a dict: {path}")
-        if str(record.get("data_id")) != row["data_id"]:
-            raise ValueError(f"Offline sample data_id does not match manifest: {path}")
-        if not all(
-            isinstance(record.get(name), torch.Tensor) for name in ("input_ids", "hidden_states")
-        ):
-            raise ValueError(f"Offline sample has missing tensors: {path}")
+        try:
+            record = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            if not isinstance(record, dict):
+                raise ValueError("the file does not contain a dict")
+            if str(record.get("data_id")) != row["data_id"]:
+                raise ValueError("the file belongs to another sample")
+            if not all(
+                isinstance(record.get(name), torch.Tensor)
+                for name in ("input_ids", "hidden_states")
+            ):
+                raise ValueError("the file has missing tensors")
+        except Exception as exc:  # torch.load has no common error for a damaged file.
+            # The same error as for segment storage, because it stops training. After any other
+            # one, training goes on without the sample.
+            raise SegmentFormatError(
+                f"Offline sample {row['data_id']!r} at {path} cannot be read: {exc}"
+            ) from exc
         return record
+
+    def max_sample_size(self) -> int:
+        """Stored bytes of the largest sample, slightly more than its tensors take."""
+        # Measured, because the training config can differ in length, hidden size or layers.
+        if self._segments is not None:
+            return max((row["length"] for row in self._by_id.values()), default=0)
+        return self._max_file_size
 
     def direct_read_size(self, row: dict[str, Any]) -> int | None:
         """Buffer size :meth:`read_into` needs for ``row``, or None if only ``load`` works."""
@@ -335,14 +369,7 @@ class OfflineDataset:
                 raise ValueError(f"data_id {data_id!r} already exists in another split")
             return False
 
-        saved = {
-            name: value.detach().cpu().contiguous()
-            for name, value in tensors.items()
-            if name in _TENSOR_NAMES and isinstance(value, torch.Tensor)
-        }
-        if not {"input_ids", "hidden_states"}.issubset(saved):
-            raise ValueError(f"Offline sample {data_id!r} has missing tensors")
-
+        saved = tensors_to_save(data_id, tensors)
         if self._segments is not None:
             row = self._segments.append(
                 split,
@@ -372,6 +399,7 @@ class OfflineDataset:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+        self._max_file_size = max(self._max_file_size, path.stat().st_size)
 
         row = {
             "split": split,
@@ -420,12 +448,109 @@ class OfflineDataset:
             self._segments.close()
 
 
+def new_segment_layout(options: dict[str, Any]) -> dict[str, Any] | None:
+    """The segment layout of a dataset created with ``options``, or None for ``pt`` storage."""
+    if options["storage"] != "segment":
+        return None
+    return segment_layout(checksum=options["checksum"])
+
+
+def create_new_dataset(
+    root: str | os.PathLike[str], options: dict[str, Any], *, is_locked: bool = False
+) -> dict[str, Any]:
+    """Create a dataset where there must be none, and return its metadata.
+
+    ``OfflineDataset(create=True)`` would add this run's samples to a dataset that another capture
+    with the same settings has just created. ``is_locked`` says that this run has the writer lock:
+    an overwrite holds it from before the delete until the new dataset is complete.
+    """
+    metadata = _new_metadata(**options)
+    if not _write_metadata(Path(root).expanduser().resolve(), metadata, is_locked=is_locked):
+        raise RuntimeError(
+            f"Another capture has just started in {root}. This run has not saved anything there. "
+            "Check that no other capture is running."
+        )
+    return metadata
+
+
+def _new_metadata(
+    *,
+    last_hidden_states_prenorm: bool | None,
+    storage: str,
+    checksum: bool,
+    capture: dict[str, Any] | None,
+    **_unused: Any,
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "version": _SCHEMA_VERSIONS[storage],
+        "last_hidden_states_prenorm": last_hidden_states_prenorm,
+    }
+    if capture is not None:
+        metadata["capture"] = capture
+    if capture is not None or storage == "segment":
+        # Tells a dataset from a replacement with the same settings.
+        metadata["id"] = uuid.uuid4().hex
+    if storage == "segment":
+        metadata.update(storage=storage, segment=segment_layout(checksum=checksum))
+    return metadata
+
+
+def _write_metadata(root: Path, metadata: dict[str, Any], *, is_locked: bool = False) -> bool:
+    """Create ``dataset.json``; return False if there is one already."""
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "dataset.json"
+    if path.exists():
+        return False
+    with not_locked_by_others(root, is_locked=is_locked):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            return False
+        try:
+            with open(fd, "w", closefd=False) as stream:
+                stream.write(json.dumps(metadata, indent=2) + "\n")
+            os.fsync(fd)
+        except BaseException:
+            # For example on a full disk. No later run could read half a file. But without a
+            # journal there was no lock, so an overwrite may have put its own file there.
+            if is_current_file(fd, path):
+                path.unlink()
+            raise
+        finally:
+            os.close(fd)
+    return True
+
+
+def open_old_dataset(
+    root: str | os.PathLike[str], storage: str, checksum: bool, disk: DiskBudget | None
+) -> OldDataset:
+    """Lock what is in ``root`` for a new capture with these settings, which will replace it."""
+    root = Path(root).expanduser().resolve()
+    if storage != "segment":
+        return OldDataset(root)  # Only segment storage has limits.
+    segment_bytes = segment_layout(checksum=checksum)["segment_bytes"]
+    return OldDataset(root, disk=disk, segment_bytes=segment_bytes)
+
+
+def tensors_to_save(data_id: str, tensors: dict[str, Any]) -> dict[str, torch.Tensor]:
+    """The tensors of one sample as they are stored; refuse a sample without the required ones."""
+    saved = {
+        name: value.detach().cpu().contiguous()
+        for name, value in tensors.items()
+        if name in _TENSOR_NAMES and isinstance(value, torch.Tensor)
+    }
+    if not {"input_ids", "hidden_states"}.issubset(saved):
+        raise ValueError(f"Offline sample {data_id!r} has missing tensors")
+    return saved
+
+
 def configure_offline_args(dataset: OfflineDataset, args) -> None:
-    """Use the representation detail recorded with the tensors."""
+    """Use what the dataset records about its tensors."""
     value = dataset.metadata.get("last_hidden_states_prenorm")
     if value is None:
         raise ValueError("Offline dataset does not declare last_hidden_states_prenorm")
     args.last_hidden_states_prenorm = bool(value)
+    args.offline_max_sample_size = dataset.max_sample_size()
 
 
 # These engines save no layer from depth + offset up with the others. vLLM saves its final layer
@@ -435,6 +560,11 @@ _LAYER_LIMIT_OFFSETS = {"vllm": -1, "trtllm": 0}
 # The lowest layer id that an engine takes. -1 is the input of the first layer. TensorRT-LLM drops
 # all negative ids.
 _LOWEST_LAYERS = {"hf": 0, "tokenspeed": 0, "sgl": -1, "vllm": -1}
+
+
+def recorded_engine(metadata: dict[str, Any]) -> str | None:
+    """The engine a dataset was first captured with, or None if it does not say."""
+    return ((metadata.get("capture") or {}).get("engine") or {}).get("type")
 
 
 def capture_settings(args) -> dict[str, Any]:
@@ -476,6 +606,15 @@ def capture_settings(args) -> dict[str, Any]:
         raise ValueError(
             f"inference.aux_hidden_states_layers has layers that {engine} cannot capture: {outside}"
             + (f". The target model has layers 0 to {depth - 1}" if depth else "")
+        )
+    if not depth and engine in _LOWEST_LAYERS.keys() - _LAYER_LIMIT_OFFSETS.keys():
+        logger.warning(
+            "The number of layers of target model %r could not be read from its config, so this "
+            "run cannot check that it has all of inference.aux_hidden_states_layers (%s). %s may "
+            "fail on a layer that is too high, or leave it out",
+            str(args.target_model_path),
+            list(layers),
+            engine,
         )
     options = getattr(args, f"{'sglang' if engine == 'sgl' else engine}_extra_args", None) or {}
     if OmegaConf.is_config(options):

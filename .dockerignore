@@ -7,9 +7,6 @@ docker/
 *.egg-info/
 __pycache__/
 .ruff_cache/
-bindings/**/target/
 **/.venv/
 dist/
 wheelhouse/
-bindings/smg-tokenizer/python/torchspec_smg/*.so
-bindings/smg-tokenizer/python/torchspec_smg/*.pyd

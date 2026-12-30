@@ -165,7 +165,7 @@ class TestGenerateWithExtractHiddenStates:
 
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 ids_a.tolist(),
@@ -210,7 +210,7 @@ class TestGenerateWithExtractHiddenStates:
 
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 prompt_tokens_a,
@@ -242,10 +242,10 @@ class TestGenerateWithExtractHiddenStates:
         assert results[0]["input_ids_list"] == prompt_tokens_a
         assert results[1]["input_ids_list"] == prompt_tokens_b
 
-    def test_missing_kv_transfer_params_skips_result(self):
+    def test_missing_kv_transfer_params_leaves_a_placeholder(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output("0", [1, 2, 3], kv_transfer_params=None),
         ]
 
@@ -254,12 +254,12 @@ class TestGenerateWithExtractHiddenStates:
             formatted_prompts=["test"],
         )
 
-        assert len(results) == 0
+        assert results == [None]
 
     def test_packed_loss_mask_passed_through(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2, 3],
@@ -284,7 +284,7 @@ class TestGenerateWithExtractHiddenStates:
         """When kv_transfer_params has no input_ids_list, fall back to prompt_token_ids."""
         engine, mock_llm = _build_engine_with_mock_vllm()
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [10, 20, 30],
@@ -317,7 +317,7 @@ class TestGenerateWithExtractHiddenStates:
                 "role": "last_hidden_states",
             },
         ]
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2, 3],
@@ -425,6 +425,7 @@ class TestConnectorFailClosed:
         connector._tp_rank = 0
         connector._pp_rank = 0
         connector._pp_size = 1
+        connector._store_last_hidden_states = True
         return connector
 
     def test_missing_master_is_rejected_at_construction(self, monkeypatch):
@@ -539,6 +540,8 @@ class TestAuxLayerIdResolution:
         aux_layers: list[int] | None = None,
         pp_size: int = 1,
         attn_res_block_size: int | None = None,
+        architecture: str = "MockForCausalLM",
+        store_last_hidden_states: bool = True,
     ) -> list[int]:
         """Drive ``VllmEngine.init()`` with heavy deps stubbed and return
         the resolved ``aux_hidden_state_layer_ids``."""
@@ -559,6 +562,7 @@ class TestAuxLayerIdResolution:
         args.vllm_pp_size = pp_size
         args.vllm_nnodes = 1
         args.vllm_mem_fraction_static = None
+        args.store_last_hidden_states = store_last_hidden_states
 
         engine = VllmEngine.__new__(VllmEngine)
         engine.args = args
@@ -574,7 +578,9 @@ class TestAuxLayerIdResolution:
         # SimpleNamespace lacks `text_config`, so the production
         # `getattr(_cfg, "text_config", _cfg)` falls through to _cfg itself.
         stub_cfg = SimpleNamespace(
-            num_hidden_layers=num_hidden_layers, attn_res_block_size=attn_res_block_size
+            num_hidden_layers=num_hidden_layers,
+            attn_res_block_size=attn_res_block_size,
+            architectures=[architecture],
         )
         monkeypatch.setattr(
             transformers.AutoConfig,
@@ -628,6 +634,13 @@ class TestAuxLayerIdResolution:
         result = self._run_init(monkeypatch, num_hidden_layers=36, aux_layers=[10])
         assert result == [11, 36]
 
+    @pytest.mark.parametrize("aux_layers", [[1, 9, 33], [1, 9, 33, 35]])
+    def test_no_final_layer_without_last_hidden_states(self, monkeypatch, aux_layers):
+        result = self._run_init(
+            monkeypatch, 36, aux_layers=aux_layers, store_last_hidden_states=False
+        )
+        assert result == [2, 10, 34]
+
 
 class TestAttnResStageBoundary:
     """Kimi K3 cannot capture the last layer of a non-final pipeline stage."""
@@ -664,6 +677,68 @@ class TestAttnResStageBoundary:
         assert result == [18, 36]
 
 
+class TestDeepseekV41:
+    """Its vLLM model needs a patch, and by default skips layers for most prompt tokens."""
+
+    @staticmethod
+    def _fake_vllm(monkeypatch, **attributes):
+        module = types.ModuleType("vllm.models.deepseek_v41")
+        module.DeepseekV41ForCausalLM = type("DeepseekV41ForCausalLM", (), attributes)
+        monkeypatch.setitem(sys.modules, "vllm.models.deepseek_v41", module)
+
+    @staticmethod
+    def _init(monkeypatch):
+        return TestAuxLayerIdResolution._run_init(
+            monkeypatch,
+            num_hidden_layers=40,
+            aux_layers=[36, 37, 38],
+            architecture="DeepseekV41ForCausalLM",
+        )
+
+    def test_captures_the_inputs_of_the_target_layers(self, monkeypatch):
+        self._fake_vllm(monkeypatch, captures_final_norm_input=True)
+        assert self._init(monkeypatch) == [37, 38, 39, 40]
+
+    def test_config_comes_from_vllm_if_transformers_does_not_know_the_model(self, monkeypatch):
+        from torchspec.inference.engine import vllm_engine
+
+        def unknown(*_args, **_kwargs):
+            raise ValueError("model type `deepseek_v41` is not recognized")
+
+        monkeypatch.setattr(vllm_engine.AutoConfig, "from_pretrained", unknown)
+        config = types.ModuleType("vllm.transformers_utils.config")
+        config.get_config = lambda path, trust_remote_code: (path, trust_remote_code)
+        monkeypatch.setitem(sys.modules, "vllm.transformers_utils.config", config)
+        engine = vllm_engine.VllmEngine.__new__(vllm_engine.VllmEngine)
+        engine.args = types.SimpleNamespace(target_model_path="v41", trust_remote_code=False)
+        assert engine._load_target_config() == ("v41", False)
+
+    def test_a_vllm_without_the_patch_is_refused(self, monkeypatch):
+        self._fake_vllm(monkeypatch)
+        with pytest.raises(RuntimeError, match="wrong last hidden state"):
+            self._init(monkeypatch)
+
+    @pytest.mark.parametrize("is_v41", [True, False])
+    def test_every_layer_runs_on_every_token(self, monkeypatch, is_v41):
+        from torchspec.inference.engine.vllm_engine import VllmEngine
+
+        llm = MagicMock()
+        monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=llm))
+        engine = VllmEngine.__new__(VllmEngine)
+        engine.rank, engine.base_gpu_id, engine.node_rank = 0, None, 0
+        engine.aux_hidden_state_layer_ids = [37, 38, 39, 40]
+        engine._is_deepseek_v41 = is_v41
+        engine.args = types.SimpleNamespace(
+            target_model_path="mock-model",
+            vllm_extra_args={"swa_bounded_replay": True},
+            store_last_hidden_states=is_v41,
+        )
+        engine._init_engine(1, 1, 1, 0.8, None)
+        assert llm.call_args.kwargs["swa_bounded_replay"] is not is_v41
+        connector = llm.call_args.kwargs["kv_transfer_config"]["kv_connector_extra_config"]
+        assert connector == {"store_last_hidden_states": is_v41}
+
+
 # =============================================================================
 # Metadata contract: connector output matches training pipeline expectations
 # =============================================================================
@@ -682,7 +757,7 @@ class TestMetadataContract:
         num_training_layers = len(engine.aux_hidden_state_layer_ids) - 1  # 1 (2 aux - 1)
         training_hidden_size = num_training_layers * hidden_size
 
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "req-0",
                 list(range(100, 100 + seq_len)),
@@ -955,7 +1030,7 @@ class TestGenerateWithMultimodal:
 
     def test_formatted_prompts_mm_forwarded(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2, 3],
@@ -974,7 +1049,7 @@ class TestGenerateWithMultimodal:
         )
 
         assert len(results) == 1
-        call_args = mock_llm.generate.call_args
+        call_args = mock_llm.enqueue.call_args
         prompts_sent = call_args[0][0]
         assert len(prompts_sent) == 1
         assert prompts_sent[0]["prompt"] == "Describe this image"
@@ -985,7 +1060,7 @@ class TestGenerateWithMultimodal:
     def test_input_ids_mm_forwarded(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
         ids = torch.tensor([10, 20, 30])
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 ids.tolist(),
@@ -1004,7 +1079,7 @@ class TestGenerateWithMultimodal:
         )
 
         assert len(results) == 1
-        prompts_sent = mock_llm.generate.call_args[0][0]
+        prompts_sent = mock_llm.enqueue.call_args[0][0]
         assert prompts_sent[0]["prompt_token_ids"] == [10, 20, 30]
         assert prompts_sent[0]["multi_modal_data"] == {
             "image": [("fetched", "a.png"), ("fetched", "b.png")]
@@ -1013,7 +1088,7 @@ class TestGenerateWithMultimodal:
     def test_mm_none_no_multi_modal_data_key(self):
         """When multimodal_inputs is None, prompt dicts must not contain multi_modal_data."""
         engine, mock_llm = _build_engine_with_mock_vllm()
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [1, 2],
@@ -1029,7 +1104,7 @@ class TestGenerateWithMultimodal:
             formatted_prompts=["hello"],
             multimodal_inputs=None,
         )
-        prompts_sent = mock_llm.generate.call_args[0][0]
+        prompts_sent = mock_llm.enqueue.call_args[0][0]
         assert "multi_modal_data" not in prompts_sent[0]
 
     def test_defer_tokenization_input_ids_preserved_with_mm(self):
@@ -1037,7 +1112,7 @@ class TestGenerateWithMultimodal:
         even when multimodal data is attached to the request."""
         engine, mock_llm = _build_engine_with_mock_vllm()
         expected_ids = [100, 200, 300, 400]
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 expected_ids,
@@ -1059,7 +1134,7 @@ class TestGenerateWithMultimodal:
     def test_defer_tokenization_fallback_with_mm(self):
         """When kv_transfer_params lacks input_ids_list, fall back to prompt_token_ids."""
         engine, mock_llm = _build_engine_with_mock_vllm()
-        mock_llm.generate.return_value = [
+        mock_llm.wait_for_completion.return_value = [
             _make_mock_output(
                 "0",
                 [10, 20, 30],

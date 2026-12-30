@@ -1,13 +1,16 @@
 """Tests for the segment storage backend of offline datasets."""
 
+import concurrent.futures
 import errno
 import json
 import os
 import subprocess
 import sys
 import textwrap
+import threading
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -23,6 +26,8 @@ from torchspec.offline.segment_format import (
     FRAME_MARKER,
     SegmentFormatError,
     encode_frame,
+    encode_record,
+    record_extent,
     scan_journal,
 )
 
@@ -57,6 +62,11 @@ def _write(root, indices):
     for index in indices:
         _append(dataset, index)
     dataset.close()
+
+
+def _wait_for_commit(dataset):
+    """Wait for the commit in the background, without starting one."""
+    dataset._segments._finish_commit()
 
 
 def _assert_samples(root, indices):
@@ -107,8 +117,8 @@ def test_segment_records_equal_pt_records(tmp_path):
                     assert record[name] == value
 
 
-def test_pt_is_the_default_and_its_layout_is_unchanged(tmp_path):
-    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+def test_the_layout_of_pt_is_unchanged(tmp_path):
+    dataset = _create(tmp_path, storage="pt")
     _append(dataset, 0)
 
     assert json.loads((tmp_path / "dataset.json").read_text()) == {
@@ -340,12 +350,144 @@ def test_commits_happen_in_batches(tmp_path, monkeypatch):
     durable = []
     for index in range(5):
         _append(dataset, index)
+        _wait_for_commit(dataset)
         durable.append(OfflineDataset(tmp_path).count("train"))
     assert durable == [0, 2, 2, 4, 4]
 
     monkeypatch.setattr(segment_store, "COMMIT_BYTES", 1)
     _append(dataset, 5)
+    _wait_for_commit(dataset)
     assert OfflineDataset(tmp_path).count("train") == 6
+
+
+@pytest.fixture
+def slow_sync(monkeypatch):
+    """Commits of one sample each, whose sync waits for ``release``. ``error`` makes it fail."""
+    monkeypatch.setattr(segment_store, "COMMIT_RECORDS", 1)
+    state = SimpleNamespace(release=threading.Event(), started=threading.Event(), error=None)
+    real = os.fsync
+
+    def fsync(fd):
+        if threading.current_thread().name.startswith("segment-commit"):
+            state.started.set()
+            assert state.release.wait(10)
+            if state.error is not None:
+                raise state.error
+        real(fd)
+
+    monkeypatch.setattr(segment_store.os, "fsync", fsync)
+    yield state
+    state.release.set()
+
+
+def test_the_next_sample_is_written_while_a_commit_syncs(tmp_path, slow_sync):
+    dataset = _create(tmp_path)
+    _append(dataset, 0)
+    assert slow_sync.started.wait(10)
+    with patch.object(segment_store, "COMMIT_RECORDS", 16):
+        _append(dataset, 1)  # Does not wait for the sync.
+    # A capture killed here would infer both again.
+    assert OfflineDataset(tmp_path).count("train") == 0
+
+    slow_sync.release.set()
+    _wait_for_commit(dataset)
+    _assert_samples(tmp_path, [0])  # The sync may cover the other one, but nothing lists it yet.
+    dataset.close()
+    _assert_samples(tmp_path, [0, 1])
+
+
+def test_only_one_commit_runs_at_a_time(tmp_path, slow_sync):
+    dataset = _create(tmp_path)
+    _append(dataset, 0)
+    assert slow_sync.started.wait(10)
+    writer = threading.Thread(target=_append, args=(dataset, 1))
+    writer.start()
+    writer.join(0.2)
+    assert writer.is_alive()
+
+    slow_sync.release.set()
+    writer.join(10)
+    assert not writer.is_alive()
+    dataset.close()
+    _assert_samples(tmp_path, [0, 1])
+
+
+@pytest.mark.parametrize("then", ["append", "flush", "close"])
+def test_a_failed_commit_in_the_background_is_reported(tmp_path, slow_sync, then):
+    dataset = _create(tmp_path)
+    slow_sync.error = OSError(errno.EIO, "I/O error")
+    _append(dataset, 0)
+    slow_sync.release.set()
+    concurrent.futures.wait([dataset._segments._running])
+    # The next call reports it, not only the next commit.
+    with (
+        patch.object(segment_store, "COMMIT_RECORDS", 16),
+        pytest.raises(OSError, match="I/O error"),
+    ):
+        _append(dataset, 1) if then == "append" else getattr(dataset, then)()
+
+    if then != "close":
+        for call in (lambda: _append(dataset, 1), dataset.flush):
+            with pytest.raises(RuntimeError, match="reopen"):
+                call()
+        dataset.close()  # Reported already.
+    slow_sync.error = None
+    assert OfflineDataset(tmp_path).count("train") == 0
+    _write(tmp_path, [0])  # Neither the lock nor the unfinished sample is left.
+    _assert_samples(tmp_path, [0])
+
+
+def test_a_failed_write_keeps_the_commit_that_still_runs(tmp_path, slow_sync):
+    dataset = _create(tmp_path)
+    _append(dataset, 0)
+    assert slow_sync.started.wait(10)
+    with patch.object(segment_store.os, "pwrite", side_effect=OSError(errno.EIO, "I/O error")):
+        with pytest.raises(OSError, match="I/O error"):
+            _append(dataset, 1)
+    slow_sync.release.set()
+    dataset.close()
+    _assert_samples(tmp_path, [0])
+
+
+def test_a_full_disk_is_reported_after_the_running_commit(tmp_path, slow_sync):
+    layout = segment_store.segment_layout(checksum=False) | {"segment_bytes": 4096}
+    with patch("torchspec.offline.dataset.segment_layout", return_value=layout):
+        dataset = _create(tmp_path)
+    _append(dataset, 0)
+    assert slow_sync.started.wait(10)
+    threading.Timer(0.2, slow_sync.release.set).start()
+    with patch.object(dataset._segments, "check_disk", side_effect=DiskFullError("full")):
+        with pytest.raises(DiskFullError):
+            _append(dataset, 1)
+    _assert_samples(tmp_path, [0])  # Before the writer closes.
+    dataset.close()
+
+
+def test_a_commit_thread_that_cannot_start_is_not_a_saved_batch(tmp_path):
+    dataset = _create(tmp_path)
+    _append(dataset, 0)
+    with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start")):
+        with pytest.raises(RuntimeError, match="can't start"):
+            dataset.flush()
+    with pytest.raises(RuntimeError, match="reopen"):
+        dataset.flush()
+    dataset.close()
+    assert OfflineDataset(tmp_path).count("train") == 0
+    _write(tmp_path, [0])
+
+
+def test_a_new_segment_does_not_wait_for_the_last_commit_of_the_old_one(tmp_path, slow_sync):
+    layout = segment_store.segment_layout(checksum=False) | {"segment_bytes": 4096}
+    with patch("torchspec.offline.dataset.segment_layout", return_value=layout):
+        dataset = _create(tmp_path)
+    _append(dataset, 0)
+    assert slow_sync.started.wait(10)
+    with patch.object(segment_store, "COMMIT_RECORDS", 16):
+        _append(dataset, 1)
+    assert len(_segments(tmp_path)) == 2
+    slow_sync.release.set()
+    dataset.close()
+    _assert_samples(tmp_path, [0, 1])
 
 
 def test_records_roll_to_new_segments(tmp_path):
@@ -487,6 +629,26 @@ def test_overwrite_keeps_the_journal_file_so_its_lock_stays_valid(tmp_path):
 
     assert [path.name for path in tmp_path.iterdir()] == ["journal.log"]
     assert (journal.stat().st_ino, journal.stat().st_size) == (inode, 0)
+
+
+def test_an_overwrite_deletes_the_files_named_last_after_all_others(tmp_path, monkeypatch):
+    for name in ("a", "shard_plan.json", "z"):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "part").mkdir()
+    old = segment_store.OldDataset(tmp_path)
+    deleted, unlink = [], Path.unlink
+
+    def unlink_(path, *args, **kwargs):
+        deleted.append(path.name)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink_)
+    old.check()
+    old.clear(last=("shard_plan.json",))
+    old.close()
+    assert {"a", "z"} <= set(deleted) and deleted[-1] == "shard_plan.json"
+    assert deleted.count("shard_plan.json") == 1
+    assert [path.name for path in tmp_path.iterdir()] in ([], ["journal.log"])
 
 
 @pytest.mark.parametrize("link", [os.symlink, os.link])
@@ -763,9 +925,22 @@ def test_storage_backend_must_match_an_existing_dataset(tmp_path):
     assert _create(tmp_path, storage="pt", overwrite=True).count("train") == 0
 
 
+def test_the_default_storage_does_not_mix_with_an_old_pt_capture(tmp_path):
+    old = _create(tmp_path, storage="pt")
+    _append(old, 0)
+    old.close()
+    files = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    default = OmegaConf.structured(Config).inference.offline.storage_backend
+    with pytest.raises(ValueError, match="storage_backend=pt to add to it"):
+        _create(tmp_path, storage=default)
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files
+    assert OfflineDataset(tmp_path).count("train") == 1
+
+
 def test_config_rejects_an_unknown_storage_backend():
     config = OmegaConf.structured(Config)
-    assert config.inference.offline.storage_backend == "pt"
+    assert config.inference.offline.storage_backend == "segment"
     _validate_offline_config(config)
 
     config.inference.offline.storage_backend = "zip"
@@ -789,3 +964,17 @@ def test_skip_saved_leaves_only_samples_without_a_record():
     assert controller.skip_saved({"train": {"b"}, "eval": {"eval_a"}}) == (2, 1)
     assert [sample["data_id"] for sample in controller._stored_dataset] == ["a", "c"]
     assert [sample["data_id"] for sample in controller._stored_eval_dataset] == ["b"]
+
+
+def test_the_size_of_a_record_includes_its_metadata():
+    record = {
+        "data_id": "a",
+        "split": "train",
+        "tensors": {"input_ids": torch.arange(5), "hidden_states": torch.zeros(5, 7)},
+        "packed_loss_mask": "1,4",
+        "metadata": {"text": "x" * (2 << 20)},
+        "alignment": 64,  # Small, so that no part can hide in the padding.
+    }
+    encoded = encode_record(**record, checksum="none")
+    assert record_extent(**record) == sum(memoryview(chunk).nbytes for chunk in encoded.chunks)
+    assert record_extent(**record) > 2 << 20

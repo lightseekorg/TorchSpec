@@ -3,9 +3,9 @@ name: GPU Integration
 # GPU jobs execute PR code and therefore require an explicit WRITE-access
 # maintainer trigger. A trusted runner dispatches the selected merge commit
 # into isolated Slurm container allocations.
+#
+# Start it by hand: gh workflow run gpu-integration.yml -f pr=<number>
 on:
-  pull_request_target:
-    types: [labeled]
   workflow_dispatch:
     inputs:
       pr:
@@ -16,15 +16,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: gpu-integration-${{ github.event.pull_request.number || inputs.pr }}-${{ github.event.label.name || 'manual' }}
+  group: gpu-integration-${{ inputs.pr }}
   cancel-in-progress: true
 
 jobs:
   authorize:
     name: Authorize
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-gpu-tests'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -39,9 +36,7 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8
         with:
           script: |
-            const actor = context.eventName === 'workflow_dispatch'
-              ? context.actor
-              : context.payload.sender.login;
+            const actor = context.actor;
             const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
               owner: context.repo.owner, repo: context.repo.repo, username: actor,
             });
@@ -54,9 +49,7 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8
         with:
           script: |
-            const pr = context.eventName === 'workflow_dispatch'
-              ? Number(context.payload.inputs.pr)
-              : context.payload.pull_request.number;
+            const pr = Number(context.payload.inputs.pr);
             if (!Number.isInteger(pr) || pr <= 0) {
               core.setFailed(`Invalid PR number: ${context.payload.inputs?.pr}`);
               return;
@@ -119,7 +112,7 @@ jobs:
       TORCHSPEC_CI_MODEL_REVISION: ${{ vars.TORCHSPEC_CI_MODEL_REVISION || '1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0' }}
       TORCHSPEC_CI_SOURCE_SHA: ${{ needs.authorize.outputs.merge_sha }}
       TORCHSPEC_SLURM_ROOT: ${{ secrets.TORCHSPEC_SLURM_ROOT }}
-      # ARM64 .sqsh built from lightseekorg/torchspec:nightly-vllm-pp.
+      # ARM64 .sqsh built from lightseekorg/torchspec:nightly-vllm.
       TORCHSPEC_CI_IMAGE: ${{ secrets.TORCHSPEC_CI_IMAGE }}
       TORCHSPEC_CI_MODEL_CACHE_HOST: ${{ secrets.TORCHSPEC_CI_MODEL_CACHE_HOST }}
     steps:
@@ -222,20 +215,8 @@ jobs:
     if: always() && needs.authorize.result == 'success'
     runs-on: ubuntu-latest
     permissions:
-      pull-requests: write
       statuses: write
     steps:
-      - name: Remove trigger label
-        if: github.event_name != 'workflow_dispatch'
-        continue-on-error: true
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8
-        with:
-          script: |
-            await github.rest.issues.removeLabel({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.authorize.outputs.pr }}, name: 'run-gpu-tests',
-            });
-
       - name: Publish final commit status
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8
         with:

@@ -1,11 +1,4 @@
-FROM vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56 AS base
-
-# Compile against the runtime base for matching architecture and libc.
-FROM base AS torchspec-builder
-COPY . /tmp/torchspec
-RUN bash /tmp/torchspec/bindings/smg-tokenizer/build-wheel.sh
-
-FROM base AS runtime
+FROM vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56 AS runtime
 
 # Without this, Kimi K3 captures the plain residual instead of the AttnRes
 # stream, which gives wrong training targets.
@@ -40,6 +33,8 @@ RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" 
       vllm/config/vllm.py \
       vllm/model_executor/models/qwen3_5.py \
       vllm/model_executor/models/qwen3_next.py \
+      vllm/models/deepseek_v41/nvidia/model.py \
+      vllm/models/deepseek_v41/nvidia/vl_model.py \
       vllm/models/qwen3_5/nvidia/model.py \
       vllm/v1/core/sched/async_scheduler.py \
       vllm/v1/core/sched/scheduler.py \
@@ -49,22 +44,22 @@ RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" 
       vllm/v1/worker/gpu/spec_decode/extract_hidden_states_config.py && \
     rm -rf /tmp/patches
 
-# Install this checkout as one wheel, then resolve its Python dependencies.
-COPY --from=torchspec-builder /opt/torchspec-wheels/ /tmp/torchspec-wheels/
-RUN python3 -m pip install --no-cache-dir --no-deps --force-reinstall /tmp/torchspec-wheels/*.whl && \
-    python3 -c "from torchspec_smg import Tokenizer, build_features; assert build_features == 'default'" && \
-    rm -rf /tmp/torchspec-wheels
-
+# Install the checkout as a regular package; its dependencies include SMG's
+# tokenizer. SMG needs grpcio-health-checking, whose newest release would upgrade
+# the base image's grpcio and protobuf: hold both at the image's versions.
 # vLLM pins apache-tvm-ffi exactly, and some flash-attn-4 releases need a newer
 # one. Hold the base version so pip picks a compatible flash-attn-4. torch pins an
 # older NCCL than the one vLLM built DeepEP against, and pip downgrades to it here,
 # so put the base image's version back.
 COPY . /root/torchspec
 RUN NCCL_VERSION="$(python3 -c 'from importlib.metadata import version; print(version("nvidia-nccl-cu13"))')" && \
-    python3 -m pip install --no-cache-dir \
-      "torchspec[fa]==$(python3 -c 'from importlib.metadata import version; print(version("torchspec"))')" \
+    { python3 -m pip freeze | grep -iE '^(grpcio|protobuf)==' > /tmp/base-pins.txt; true; } && \
+    python3 -m pip install --no-cache-dir -c /tmp/base-pins.txt \
+      "/root/torchspec[fa]" \
       "apache-tvm-ffi==$(python3 -c 'from importlib.metadata import version; print(version("apache-tvm-ffi"))')" && \
-    python3 -m pip install --no-cache-dir --no-deps "nvidia-nccl-cu13==${NCCL_VERSION}"
+    python3 -m pip install --no-cache-dir --no-deps "nvidia-nccl-cu13==${NCCL_VERSION}" && \
+    rm -rf /tmp/base-pins.txt /root/torchspec/build /root/torchspec/torchspec.egg-info && \
+    python3 -c "import smg.tokenizer"
 
 # The base ships Mooncake as mooncake-transfer-engine-cuda13, which does not
 # satisfy TorchSpec's mooncake-transfer-engine requirement, so the step above

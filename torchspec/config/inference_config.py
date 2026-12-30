@@ -155,9 +155,11 @@ class OfflineTrainingConfig:
     """Configuration for training from materialized target outputs."""
 
     data_path: Optional[str] = None
-    num_engines: int = 1
-    # Format torchspec.offline.generate writes: "pt" or "segment". Training detects it.
-    storage_backend: str = "pt"
+    # Replay workers per node that holds data: the node that starts training, or every node with
+    # a shard. With two, one can read from disk while the other copies into Mooncake.
+    num_engines: int = 2
+    # Format torchspec.offline.generate writes: "segment" or "pt". Training detects it.
+    storage_backend: str = "segment"
     # Checksum tensor data when capturing to "segment" and verify it on every load. Off by
     # default because it slows down both.
     checksum: bool = False
@@ -165,6 +167,18 @@ class OfflineTrainingConfig:
     # free on the disk, or before its segment files grow past the limit.
     disk_reserve_gb: float = 10.0
     disk_limit_gb: Optional[float] = None
+    # Make torchspec.offline.generate write one shard to the local disk of every node that runs
+    # inference, instead of everything to the driver's node.
+    shard_across_nodes: bool = False
+    # Store the shards on these nodes instead; they need no GPU. Set at most one of the two. A
+    # selector stands for every node with these Ray labels.
+    storage_node_ips: Optional[list[str]] = None
+    storage_node_selectors: Optional[list[dict[str, str]]] = None
+    # Absolute directories, the same on every storage node, that each hold one shard of a
+    # sharded capture, for example one per local disk. The index stays at the output path.
+    # Setting it makes the capture sharded; without shard_across_nodes the driver's node
+    # stores the shards. Unset, each storage node has one shard at the output path.
+    shard_dirs: Optional[list[str]] = None
 
 
 @dataclass

@@ -1,0 +1,5 @@
+{
+  "architectures": ["DeepseekV41DSparkModel"],
+  "model_type": "deepseek_v41_dspark",
+  "target_layer_ids": [36, 37, 38]
+}

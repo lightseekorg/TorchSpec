@@ -11,10 +11,23 @@ import pytest
 import torch
 from ray.exceptions import RayTaskError
 
+from torchspec.config.mooncake_config import MooncakeConfig
+from torchspec.config.preflight import resolve_batch_size
+from torchspec.config.train_config import config_to_flat_args, load_config
+from torchspec.inference.factory import (
+    _prepare_offline_replay_engines,
+    _replay_segment_size,
+    _warn_if_step_may_not_fit,
+)
 from torchspec.offline.dataset import (
     OFFLINE_SCHEMA_VERSION,
     OfflineDataset,
+    configure_offline_args,
 )
+from torchspec.offline.disk_budget import NoRoomError
+from torchspec.offline.segment_format import SegmentFormatError
+from torchspec.offline.segment_store import segment_layout
+from torchspec.offline.shards import write_shard, write_shard_index
 
 
 def _args(tmp_path, **overrides):
@@ -47,21 +60,21 @@ def _tensors(seq_len=4):
     }
 
 
-def _write_dataset(tmp_path, storage="pt"):
+def _write_dataset(tmp_path, storage="pt", *, train_id="train-1", eval_id="eval-1"):
     args = _args(tmp_path)
     writer = OfflineDataset(
         tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
     )
     writer.append(
         "train",
-        data_id="train-1",
+        data_id=train_id,
         tensors=_tensors(),
         packed_loss_mask="2,2",
         metadata={"source": "test"},
     )
     writer.append(
         "eval",
-        data_id="eval-1",
+        data_id=eval_id,
         tensors=_tensors(3),
         packed_loss_mask="1,2",
     )
@@ -92,8 +105,11 @@ def test_offline_dataset_round_trip_and_resume(tmp_path):
     assert "input_ids_cpu" not in record
 
 
-def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path):
-    writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path, storage):
+    writer = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=False, storage=storage
+    )
     tensors = _tensors()
     tensors["last_hidden_states"] = None
 
@@ -103,6 +119,7 @@ def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path):
         tensors=tensors,
         packed_loss_mask=None,
     )
+    writer.close()
 
     record = OfflineDataset(tmp_path).load("dflash-1")
     assert set(record) >= {"input_ids", "hidden_states"}
@@ -192,6 +209,36 @@ def test_replay_engine_returns_live_engine_contract(tmp_path, storage):
     assert output["tensor_shapes"]["input_ids"] == (1, 4)
     assert len(engine._mooncake_store.put_calls) == 1
     assert engine._mooncake_store.flush_count == 1
+
+
+@pytest.mark.parametrize("damage", ["empty", "truncated", "garbage", "dict", "other", "tensors"])
+def test_a_damaged_pt_sample_stops_training(tmp_path, damage):
+    """The inference manager stops for this error, and drops the sample for any other one."""
+    args, writer = _write_dataset(tmp_path, "pt")
+    engine = _make_replay_engine(tmp_path, args)
+    path = tmp_path / writer.rows("train")[0]["file"]
+    data, record = path.read_bytes(), torch.load(path)
+    if damage == "dict":
+        torch.save([record], path)
+    elif damage == "other":
+        torch.save({**record, "data_id": "train-2"}, path)
+    elif damage == "tensors":
+        torch.save({**record, "hidden_states": None}, path)
+    else:
+        path.write_bytes(
+            {"empty": b"", "truncated": data[: len(data) // 2], "garbage": b"x"}[damage]
+        )
+
+    with pytest.raises(SegmentFormatError, match=f"'train-1' at .*{path.name} cannot be read"):
+        engine.generate(data_id=["eval-1", "train-1"])
+
+
+def test_a_pt_sample_lost_during_training_stops_it(tmp_path):
+    args, writer = _write_dataset(tmp_path, "pt")
+    engine = _make_replay_engine(tmp_path, args)
+    (tmp_path / writer.rows("train")[0]["file"]).unlink()
+    with pytest.raises(SegmentFormatError, match="'train-1' at .* No such file"):
+        engine.generate(data_id=["train-1"])
 
 
 def test_replay_engine_rejects_unknown_data_id(tmp_path):
@@ -410,11 +457,13 @@ class _FragmentStore:
         self.fragments.pop(key, None)
 
 
-def _vllm_sample():
+def _vllm_sample(last=True):
     from torchspec.training.data_fetcher import TrainSample
 
     seq_len, hidden_size = 5, 3
-    layers = {3: "hidden_states", 31: "hidden_states", 64: "last_hidden_states"}
+    layers = {3: "hidden_states", 31: "hidden_states"}
+    if last:
+        layers[64] = "last_hidden_states"
     fragments = {
         f"key_layer{layer}": {
             "hidden_states": torch.randn(seq_len, hidden_size).to(torch.bfloat16),
@@ -445,6 +494,8 @@ def _vllm_sample():
             ],
         },
     )
+    if not last:
+        del sample.tensor_shapes["last_hidden_states"], sample.tensor_dtypes["last_hidden_states"]
     return sample, fragments
 
 
@@ -460,30 +511,105 @@ def _make_saving_actor(dataset, store, sample):
     return actor
 
 
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("first", [False, True])
 @pytest.mark.parametrize("storage", ["pt", "segment"])
-def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(tmp_path, storage):
+def test_saving_actor_saves_vllm_fragments_as_the_trainer_reads_them(
+    tmp_path, storage, first, last
+):
+    """``first`` is the sample that waits in memory while an overwrite deletes the old data."""
     from torchspec.training.data_fetcher import MooncakeDataset
 
-    sample, fragments = _vllm_sample()
+    sample, fragments = _vllm_sample(last)
+    sample.metadata["source"] = "x" * 10_000  # More than the alignment of a segment hides.
     dataset = OfflineDataset(
         tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage
     )
     actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
 
-    assert actor.save_from_queue("train") == 1
+    if first:
+        actor.layout = segment_layout(checksum=False) if storage == "segment" else None
+        size = actor.receive_from_queue("train")
+        assert sorted(actor.store.removed) == sorted(fragments) and dataset.count("train") == 0
+        assert actor.save_received()
+        dataset.flush()
+        segments = [path.stat().st_size for path in tmp_path.glob("segments/*")]
+        assert segments == ([size] if storage == "segment" else [])
+    else:
+        assert actor.save_from_queue("train") == 1
     assert sorted(actor.store.removed) == sorted(fragments)
     dataset.close()
 
     record = OfflineDataset(tmp_path).load("train-1")
-    assert record["metadata"] == {"source": "test"}
+    assert record["metadata"] == {"source": "x" * 10_000}
     assert record["packed_loss_mask"] == "2,3"
 
     trainer = MooncakeDataset(Queue(), _FragmentStore(fragments), torch.device("cpu"))
     streamed = trainer._load_from_mooncake(sample)
     assert sorted(trainer.mooncake_store.removed) == sorted(fragments)
-    for name in ("input_ids", "hidden_states", "last_hidden_states"):
+    assert record["hidden_states"].shape == sample.tensor_shapes["hidden_states"]
+    for name in ("input_ids", "hidden_states", "last_hidden_states")[: 2 + last]:
         assert record[name].dtype == streamed[name].dtype
         assert torch.equal(record[name], streamed[name]), name
+    if not last:
+        assert record.get("last_hidden_states") is None
+        assert streamed.get("last_hidden_states") is None
+
+
+def test_a_saver_without_room_leaves_the_vllm_fragments_to_another_one(tmp_path):
+    """vLLM sends every sample as layer fragments, so a refused sample is read from them twice."""
+    from torchspec.training.data_fetcher import MooncakeDataset
+
+    sample, fragments = _vllm_sample()
+    store = _FragmentStore(fragments)  # Drops a fragment once a saver removes it.
+    full = _make_saving_actor(MagicMock(), store, sample)
+    full.node, full.no_room, full.held = "10.0.0.1 (/disk0)", None, set()
+    full.dataset.append.side_effect = NoRoomError("There are 5.0 GiB free.")
+    full.dataset.ids.return_value = set()
+
+    reason = "Node 10.0.0.1 (/disk0): There are 5.0 GiB free."
+    assert full.save_if_room("train", sample, "digest") == reason
+    assert store.removed == []
+    # Later samples are refused without being read, and stay too.
+    later, _ = _vllm_sample()
+    later.data_id = "train-2"
+    assert full.save_if_room("train", later, "digest") == reason
+    assert full.dataset.append.call_count == 1 and store.removed == []
+
+    dataset = OfflineDataset(
+        tmp_path, create=True, last_hidden_states_prenorm=True, storage="segment"
+    )
+    other = _make_saving_actor(dataset, store, sample)
+    other.node, other.no_room, other.held = "10.0.0.1 (/disk1)", None, set()
+    assert other.save_if_room("train", sample, "digest") is True
+    assert sorted(store.removed) == sorted(fragments)
+    dataset.close()
+
+    record = OfflineDataset(tmp_path).load("train-1")
+    trainer = MooncakeDataset(Queue(), _FragmentStore(fragments), torch.device("cpu"))
+    streamed = trainer._load_from_mooncake(sample)
+    for name in ("input_ids", "hidden_states", "last_hidden_states"):
+        assert torch.equal(record[name], streamed[name]), name
+
+
+def test_a_saver_without_room_still_refuses_an_id_of_the_other_split(tmp_path):
+    """Else the sample would go to another shard, and the capture would hold its id twice."""
+    sample, fragments = _vllm_sample()
+    dataset = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True)
+    actor = _make_saving_actor(dataset, _FragmentStore(fragments), sample)
+    actor.node, actor.no_room, actor.held = "10.0.0.1 (/disk0)", None, set()
+    assert actor.save_if_room("train", sample, "digest") is True
+
+    later, fragments = _vllm_sample()
+    later.data_id = "train-2"
+    actor.store = _FragmentStore(fragments)
+    with patch.object(dataset, "append", side_effect=NoRoomError("There are 5.0 GiB free.")):
+        assert actor.save_if_room("train", later, "digest").endswith("There are 5.0 GiB free.")
+
+    again, fragments = _vllm_sample()  # The id of the saved sample, in the other split.
+    actor.store = _FragmentStore(fragments)
+    with pytest.raises(ValueError, match="already exists in another split"):
+        actor.save_if_room("eval", again, "digest")
 
 
 def test_saving_actor_removes_vllm_fragments_when_the_write_fails():
@@ -629,7 +755,7 @@ def test_only_a_segment_capture_skips_inference_for_saved_samples(tmp_path, stor
     controller.input_digests.remote.return_value = {"train": {}, "eval": {}}
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups")
+    names += ("_compute_vocab_mapping", "AsyncTrainingController", "create_placement_groups")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
@@ -671,7 +797,7 @@ def test_a_refused_resume_starts_no_inference_and_writes_nothing(tmp_path, stora
     controller.skip_saved.remote.return_value = (1, 0)
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups")
+    names += ("_compute_vocab_mapping", "AsyncTrainingController", "create_placement_groups")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
@@ -741,13 +867,18 @@ def test_generate_reports_a_full_disk_and_resumes(tmp_path, monkeypatch):
     controller.skip_saved.remote.side_effect = lambda saved: (7 - len(saved["train"]), 0)
     names = ("_ensure_ray_initialized", "_get_draft_model_config", "_save_vocab_mapping")
     names += ("_validate_and_configure_dflash", "NodeAffinitySchedulingStrategy", "ray")
-    names += ("AsyncTrainingController", "create_placement_groups", "launch_mooncake_master")
+    names += (
+        "_compute_vocab_mapping",
+        "AsyncTrainingController",
+        "create_placement_groups",
+        "launch_mooncake_master",
+    )
     names += ("build_mooncake_config", "create_inference_engines", "AsyncInferenceManager")
     names += ("_safe_training_cleanup", "OfflineSavingActor", "_parse_args")
     with patch.multiple(generate, **{name: MagicMock() for name in names}):
         generate.ray.get = lambda value: value
         generate.AsyncTrainingController.options.return_value.remote.return_value = controller
-        generate.OfflineSavingActor.remote = lambda *actor: _DirectSaver(samples, *actor)
+        generate.OfflineSavingActor.remote = lambda *actor, **_: _DirectSaver(samples, *actor)
         cli = Namespace(output=str(tmp_path), overwrite=False, allow_changed_input=False)
         generate._parse_args.return_value = (cli, args)
 
@@ -789,7 +920,7 @@ def test_training_rejects_a_capture_of_other_layers_before_starting_ray(tmp_path
         create=True,
         last_hidden_states_prenorm=False,
         capture=capture_settings(_args(tmp_path)),
-    )
+    ).close()
     args = _args(tmp_path, inference_engine_type="offline", draft_model_config_obj=MagicMock())
 
     def resolve_layers(args, _config):
@@ -810,30 +941,238 @@ def test_training_rejects_missing_checksums_before_starting_ray(tmp_path):
         train_async_no_generation(args)
 
 
-def test_factory_creates_cpu_replay_actors(tmp_path):
+def test_factory_creates_cpu_replay_actors_on_the_node_that_has_the_capture(tmp_path):
     args, _writer = _write_dataset(tmp_path)
     args.offline_num_engines = 2
+    args.inference_batch_size = 1
+    args.max_concurrent_batches = 1
+    args.global_batch_size = 1
+    args.offline_max_sample_size = 256 * 1024**2
+    node_id = "a" * 56
     actor_class = MagicMock()
     actor_class.options.return_value.remote.side_effect = [MagicMock(), MagicMock()]
 
     with (
         patch("torchspec.inference.factory.ray.remote", return_value=actor_class),
+        patch("torchspec.inference.factory.ray.get_runtime_context") as context,
         patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
     ):
-        from torchspec.inference.factory import _prepare_offline_replay_engines
-
-        engines, refs = _prepare_offline_replay_engines(args, MagicMock())
+        context.return_value.get_node_id.return_value = node_id
+        config = MooncakeConfig(global_segment_size="8GB")
+        engines, refs = _prepare_offline_replay_engines(args, config)
 
     assert len(engines) == 2
     assert len(refs) == 2
     for call in actor_class.options.call_args_list:
         assert call.kwargs["num_gpus"] == 0
-        assert call.kwargs["num_cpus"] == 1
+        assert call.kwargs["num_cpus"] == 0  # must start when training has every CPU
+        assert call.kwargs["scheduling_strategy"].node_id == node_id
+        assert not call.kwargs["scheduling_strategy"].soft
+    for engine in engines:
+        used = engine.init.remote.call_args.kwargs["mooncake_config"]
+        # Half of the setting, plus room for the sample the other engine has in progress.
+        assert used.global_segment_size == 4.28125 * 1024**3
+    assert config.global_segment_size == 8 * 1024**3
+
+
+# Two shards on one node, as with two shard directories, are counted as one node.
+@pytest.mark.parametrize("nodes", [["a", "b"], ["a", "a"]])
+def test_factory_creates_replay_actors_on_every_node_with_a_shard(tmp_path, monkeypatch, nodes):
+    args, writer = _write_dataset(tmp_path)
+    _args_obj, other = _write_dataset(tmp_path / "other", eval_id="eval-2", train_id="train-2")
+    shards = [write_shard(writer, "shard-00"), write_shard(other, "shard-01")]
+    index = write_shard_index(tmp_path, shards, ["train-2", "train-1"], revision="1")
+    monkeypatch.setenv("HOME", str(tmp_path.parent))
+    args.offline_data_path = f"~/{tmp_path.name}"
+    args.offline_num_engines = 2
+    args.inference_batch_size = 1
+    args.max_concurrent_batches = 1
+    args.global_batch_size = 1
+    args.offline_max_sample_size = 256 * 1024**2
+    node_ids = [name * 56 for name in nodes]
+    actor_class = MagicMock()
+    actor_class.options.return_value.remote.side_effect = [MagicMock() for _ in range(4)]
+
+    with (
+        patch("torchspec.inference.factory.ray.remote", return_value=actor_class),
+        patch("torchspec.inference.factory._locate_shards", return_value=node_ids) as locate,
+        patch("torchspec.inference.factory.get_torchspec_env_vars", return_value={}),
+        patch("torchspec.inference.factory.logger.info") as info,
+    ):
+        config = MooncakeConfig(global_segment_size="8GB")
+        engines, refs = _prepare_offline_replay_engines(args, config)
+
+    assert len(engines) == len(refs) == 4
+    assert info.call_args.args[1:] == (4, len(set(nodes)))
+    # Other nodes have another working directory, and may have another home directory.
+    assert locate.call_args.args[0] == args.offline_data_path == str(tmp_path)
+    used_nodes = [
+        call.kwargs["scheduling_strategy"].node_id for call in actor_class.options.call_args_list
+    ]
+    assert used_nodes == [node_ids[0], node_ids[0], node_ids[1], node_ids[1]]
+    assert args.offline_engine_shards == ["shard-00", "shard-00", "shard-01", "shard-01"]
+    for engine, shard_id in zip(engines, args.offline_engine_shards, strict=True):
+        shard = engine.init.remote.call_args.kwargs["shard"]
+        assert shard == next(s for s in index.shards if s["shard_id"] == shard_id)
+    # Mooncake is one pool, so engines on different nodes share the setting as well.
+    # Each one after the first adds 2.25 times the largest sample.
+    for engine in engines:
+        used = engine.init.remote.call_args.kwargs["mooncake_config"]
+        assert used.global_segment_size == (8 + 3 * 0.25 * 2.25) * 1024**3 / 4
+    for call in actor_class.options.call_args_list:
+        assert call.kwargs["num_cpus"] == 0
+
+
+def test_replay_engine_refuses_a_shard_of_another_capture(tmp_path):
+    from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
+
+    args, writer = _write_dataset(tmp_path)
+    shard = write_shard(writer, "shard-00")
+    module = "torchspec.inference.engine.offline_replay_engine"
+    with (
+        patch(f"{module}.setup_file_logging"),
+        patch(f"{module}.EagleMooncakeStore") as store,
+        patch(f"{module}.check_mooncake_master_available"),
+        patch.object(OfflineReplayEngine, "get_node_ip", return_value="127.0.0.1"),
+    ):
+        engine = OfflineReplayEngine(args, rank=0)
+        with pytest.raises(ValueError, match="another capture"):
+            engine.init(MooncakeConfig(), shard={**shard, "digest": "0" * 64})
+        store.assert_not_called()
+        engine.init(MooncakeConfig(), shard=shard)
+    assert engine.health_check()
+
+
+def test_replay_engine_opens_a_shard_in_its_own_directory(tmp_path):
+    # Imported here like the tests above: the engine needs Mooncake, which may be stubbed.
+    from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
+
+    args, writer = _write_dataset(tmp_path / "disk1")
+    shard = {**write_shard(writer, "shard-00"), "path": str(tmp_path / "disk1")}
+    args.offline_data_path = str(tmp_path / "capture")  # Holds only the index.
+    module = "torchspec.inference.engine.offline_replay_engine"
+    with (
+        patch(f"{module}.setup_file_logging"),
+        patch(f"{module}.EagleMooncakeStore"),
+        patch(f"{module}.check_mooncake_master_available"),
+        patch.object(OfflineReplayEngine, "get_node_ip", return_value="127.0.0.1"),
+    ):
+        engine = OfflineReplayEngine(args, rank=0)
+        engine.init(MooncakeConfig(), shard=shard)
+    assert engine.get_status()["data_path"] == str(tmp_path / "disk1")
+    assert engine.get_status()["records"] == 2
+
+
+@pytest.mark.parametrize("engines", [1, 2, 3, 8])
+@pytest.mark.parametrize("samples_per_engine", [1, 4])
+@pytest.mark.parametrize("total", [3000, 3400, 3900, 4125, 4500])
+@pytest.mark.parametrize("reserves_rounded_size", [True, False])
+def test_memory_enough_for_one_replay_engine_is_enough_for_several(
+    engines, samples_per_engine, total, reserves_rounded_size
+):
+    """Whole samples must fit, since none can span two segments."""
+    sample_size = 1000
+    # Mooncake needs a free region of the rounded size, and may reserve all of it.
+    rounded_size = 1125
+    reserved = rounded_size if reserves_rounded_size else sample_size
+
+    def fits(segment):
+        return (segment - rounded_size) // reserved + 1
+
+    config = SimpleNamespace(global_segment_size=total)
+
+    segment = _replay_segment_size(config, engines, samples_per_engine, sample_size)
+
+    waiting = (engines - 1) * samples_per_engine
+    assert engines * fits(segment) >= fits(total) + waiting
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_max_sample_size_is_measured_from_the_largest_saved_sample(tmp_path, storage):
+    writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=True, storage=storage)
+    largest = _tensors(9000)
+    longest = {**_tensors(9500), "last_hidden_states": None}  # Longer, but smaller.
+    for split, data_id, tensors in (
+        ("train", "short", _tensors(1000)),
+        ("eval", "largest", largest),
+        ("train", "longest", longest),
+    ):
+        writer.append(split, data_id=data_id, tensors=tensors, packed_loss_mask=None)
+    writer.flush()
+    writer.close()
+    args = Namespace()
+
+    configure_offline_args(OfflineDataset(tmp_path), args)
+
+    tensor_bytes = sum(value.nbytes for value in largest.values() if value is not None)
+    assert tensor_bytes <= args.offline_max_sample_size < tensor_bytes * 1.1
+    assert writer.max_sample_size() == args.offline_max_sample_size
+
+
+def _pt_capture(root):
+    writer = OfflineDataset(root, create=True, last_hidden_states_prenorm=True, storage="pt")
+    writer.append("train", data_id="a", tensors=_tensors(), packed_loss_mask=None)
+    writer.close()
+    return root / writer.rows("train")[0]["file"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "directory", "parent is a file", "outside"])
+def test_opening_a_pt_capture_rejects_a_sample_that_is_not_its_file(tmp_path, problem):
+    root = tmp_path / "capture"
+    sample = _pt_capture(root)
+    sample.rename(tmp_path / "moved.pt")
+    if problem == "directory":
+        sample.mkdir()
+    elif problem == "parent is a file":
+        sample.parent.rmdir()
+        sample.parent.touch()
+    elif problem == "outside":
+        sample.symlink_to(tmp_path / "moved.pt")
+
+    with pytest.raises(FileNotFoundError, match="Offline sample not found"):
+        OfflineDataset(root)
+
+
+@pytest.mark.parametrize(
+    ("accumulation_steps", "inference_batch_size", "warns"),
+    [
+        (1, 1, False),
+        (8, 1, True),
+        (2, 3, False),
+        (3, 2, False),
+        (2, 8, True),  # Whole batches: 8 samples are stored for a step of 2.
+        (2, 4, True),  # With 1 left over, which a partial batch at an epoch's end can cause.
+    ],
+)
+def test_warns_when_a_training_step_may_not_fit_in_mooncake(
+    accumulation_steps, inference_batch_size, warns
+):
+    config = MooncakeConfig(global_segment_size="1GB")
+    args = Namespace(
+        training_num_nodes=1,
+        training_num_gpus_per_node=1,
+        micro_batch_size=1,
+        draft_accumulation_steps=accumulation_steps,
+        inference_batch_size=inference_batch_size,
+        offline_max_sample_size=256 * 1024**2,
+    )
+    resolve_batch_size(args)
+    with patch("torchspec.inference.factory.logger.warning") as warning:
+        _warn_if_step_may_not_fit(args, config)
+    assert warning.called == warns
+
+
+def test_offline_training_uses_two_replay_engines_by_default(tmp_path):
+    config = load_config(
+        cli_args=[
+            "inference.inference_engine_type=offline",
+            f"inference.offline.data_path={tmp_path}",
+        ]
+    )
+    assert config_to_flat_args(config).offline_num_engines == 2
 
 
 def test_offline_training_is_selected_by_engine_type(tmp_path):
-    from torchspec.config.train_config import config_to_flat_args, load_config
-
     config = load_config(
         cli_args=[
             "inference.inference_engine_type=offline",
@@ -983,4 +1322,35 @@ def test_mooncake_cpu_client_does_not_create_cuda_stream():
         store.setup(device=torch.device("cpu"))
 
     cuda_stream.assert_not_called()
+    store.close()
+
+
+def test_mooncake_cpu_client_starts_on_a_node_without_a_gpu():
+    from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore
+
+    allocate = torch.empty
+
+    def empty_without_accelerator(*args, pin_memory=False, **kwargs):
+        if pin_memory:
+            raise RuntimeError("Cannot access accelerator device when none is available.")
+        return allocate(*args, **kwargs)
+
+    client = MagicMock()
+    client.setup.return_value = 0
+    client.batch_remove.__doc__ = "batch_remove(keys, force=False)"
+    config = MooncakeConfig(async_put_pool_size=1, host_buffer_size=64, enable_gpu_direct=False)
+    store = MooncakeHiddenStateStore(config)
+    with (
+        patch(
+            "torchspec.transfer.mooncake.store.MooncakeDistributedStore",
+            return_value=client,
+        ),
+        patch("torch.cuda.is_available", return_value=False),
+        patch("torch.empty", empty_without_accelerator),
+    ):
+        store.setup(device=torch.device("cpu"))
+
+    buffer = store._host_buffer_pool.get_buffer()
+    buffer.copy_from_tensor(torch.arange(4))
+    assert buffer.view(32).view(torch.int64).tolist() == [0, 1, 2, 3]
     store.close()

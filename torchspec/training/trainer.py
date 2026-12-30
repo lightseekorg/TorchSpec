@@ -40,6 +40,7 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.data.utils import DataCollatorWithPadding
+from torchspec.models.draft.moe import refuse_moe_serving, update_router_biases
 from torchspec.training import checkpoint
 from torchspec.training.data_fetcher import MooncakeDataFetcher, PrefetchedDataFetcher
 from torchspec.training.fsdp import init_empty_weights
@@ -108,6 +109,10 @@ class Trainer(abc.ABC):
     skeleton, checkpointing, and profiling. Subclasses implement model-specific
     logic via ``init_model``, ``_train_step``, and ``_aggregate_metrics``.
     """
+
+    # FSDP keeps whole, unsharded gradients between micro-batches that do not sync. A large draft
+    # saves that memory by syncing each one.
+    _sync_every_micro_batch = False
 
     def __init__(self, args: Namespace):
         self.args = args
@@ -452,7 +457,7 @@ class Trainer(abc.ABC):
                 self._log_batch_debug(batch, step, batch_idx, num_batches)
 
             if _set_grad_sync is not None:
-                _set_grad_sync(is_last)
+                _set_grad_sync(is_last or self._sync_every_micro_batch)
                 ctx = nullcontext()
             else:
                 ctx = _no_sync() if (_no_sync is not None and not is_last) else nullcontext()
@@ -486,6 +491,10 @@ class Trainer(abc.ABC):
 
         self.global_step += 1
 
+        if all_step_metrics:
+            self._constrain_weights()
+            self._balance_moe_load(step)
+
         metrics = self._aggregate_metrics(all_step_metrics, step, grad_norm=grad_norm)
         if perf:
             optimizer_events = []
@@ -508,6 +517,16 @@ class Trainer(abc.ABC):
                 )
 
         return metrics
+
+    def _constrain_weights(self) -> None:
+        """Put the updated weights back into the range that the draft allows, if it has one."""
+
+    def _balance_moe_load(self, step: int) -> None:
+        """Step the draft's MoE router biases, if it has any. Runs on every rank."""
+        imbalance = update_router_biases(self.draft_model)
+        if imbalance is not None and step % 50 == 0:
+            ratios = ", ".join(f"{ratio:.2f}" for ratio in imbalance.tolist())
+            logger.info(f"step {step}: MoE max/mean expert load {ratios}")
 
     def _iter_batches_from_queue(self, num_batches: int):
         yield from itertools.islice(self.data_fetcher, num_batches)
@@ -547,11 +566,12 @@ class Trainer(abc.ABC):
 
     def save_draft_model_for_serving(self, output_dir: str) -> None:
         """Save draft model in HuggingFace format for serving update."""
-        os.makedirs(output_dir, exist_ok=True)
-
         model = self.draft_model
         if hasattr(model, "module"):
             model = model.module
+        refuse_moe_serving(getattr(model, "config", None))
+        os.makedirs(output_dir, exist_ok=True)
+
         custom_schema = hasattr(model, "config_for_serving") or hasattr(
             model, "state_dict_for_serving"
         )

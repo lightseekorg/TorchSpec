@@ -20,9 +20,23 @@
 
 """Inference engine creation and initialization with Ray placement groups."""
 
-import ray
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+import dataclasses
+import math
+import os
 
+import ray
+from ray.util.scheduling_strategies import (
+    NodeAffinitySchedulingStrategy,
+    PlacementGroupSchedulingStrategy,
+)
+
+from torchspec.offline.shards import (
+    SHARD_INDEX_FILE,
+    ShardIndex,
+    inspect_shards,
+    load_shard_index,
+)
+from torchspec.ray.ray_actor import try_on_nodes
 from torchspec.utils.env import get_torchspec_env_vars
 from torchspec.utils.logging import logger
 
@@ -105,30 +119,205 @@ def prepare_inference_engines(args, inference_pg, mooncake_config, engine_group:
     return engines, init_refs
 
 
+def _replay_segment_size(
+    mooncake_config, num_engines: int, samples_per_engine: int, sample_size: int
+) -> int:
+    """Split the configured Mooncake memory between replay engines."""
+    # Samples wait in Mooncake for earlier ones from another engine. Without room for them, a
+    # setting that is enough for one engine could fill up before a training batch is complete.
+    # Twice their size, because each segment can end in a gap too small for another sample. An
+    # eighth more, because Mooncake rounds sizes up to steps of at most that much.
+    waiting = (num_engines - 1) * samples_per_engine * 2.25 * sample_size
+    return math.ceil((mooncake_config.global_segment_size + waiting) / num_engines)
+
+
+def _warn_if_step_may_not_fit(args, mooncake_config) -> None:
+    """Warn when one training step of the largest samples exceeds the configured memory."""
+    # A step may free no sample until all its accumulation batches are queued. Samples reach
+    # training in whole inference batches, and one can arrive when a single sample is missing.
+    # Batches that are fetched ahead for later steps are not counted.
+    needed = args.global_batch_size + args.inference_batch_size - 1
+    needed *= args.offline_max_sample_size
+    if needed > mooncake_config.global_segment_size:
+        logger.warning(
+            "A training step of the largest saved samples can need %.1f GiB in Mooncake, but "
+            "mooncake.global_segment_size is %.1f GiB. When Mooncake is full, samples are "
+            "dropped and training can stall; raise mooncake.global_segment_size or lower "
+            "inference.inference_batch_size if that happens.",
+            needed / 1024**3,
+            mooncake_config.global_segment_size / 1024**3,
+        )
+
+
+def _owner(plan: dict, root: str) -> str:
+    """The output path of the capture that a shard plan in ``root`` belongs to, expanded.
+
+    Plans from before shard directories name none: they are at their capture's output path.
+    """
+    owner = plan.get("output")
+    return os.path.abspath(os.path.expanduser(owner if isinstance(owner, str) else root))
+
+
+def _locate_shards(data_path: str, index: ShardIndex) -> list[str]:
+    """Return the id of the one live node that holds each shard with samples, in index order.
+
+    A shard is looked for in its own directory if it has one, else at ``data_path``.
+    """
+    addresses = {
+        node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes() if node["Alive"]
+    }
+    paths = {shard["shard_id"]: shard.get("path", data_path) for shard in index.shards}
+    holders: dict[str, list[str]] = {shard["shard_id"]: [] for shard in index.shards_with_samples()}
+    digests = {shard["shard_id"]: shard["digest"] for shard in index.shards}
+    empty = {shard_id: digest for shard_id, digest in digests.items() if shard_id not in holders}
+    roots = list(dict.fromkeys([data_path, *paths.values()]))
+    found, errors = try_on_nodes(inspect_shards, addresses, roots, empty)
+    # A node that has nothing to do with training may be unable to answer.
+    unknown = [f"{addresses[node]} ({error})" for node, error in errors.items()]
+    unlisted, changed, other_capture, unusable = {}, [], [], []
+    for node, states in found.items():
+        address = addresses[node]
+        for root, (shard, plan, problem, unreadable) in states.items():
+            # The capture's path is named only if it is not the one of every shard.
+            place = address if root == data_path else f"{address} ({root})"
+            if unreadable is not None:
+                unknown.append(f"{place} ({unreadable})")
+                continue
+            if problem is not None:
+                unusable.append(f"On node {place}, {problem}")
+            if shard is None:
+                continue
+            shard_id = shard["shard_id"]
+            if digests.get(shard_id) != shard["digest"]:
+                # A capture that was moved still names its old path, but its shards match.
+                if plan is not None and _owner(plan, root) != _owner({}, data_path):
+                    continue  # A shard directory of the same name on a node of another capture.
+                other_capture.append(f"Node {place} holds {shard_id}")
+                continue
+            if paths[shard_id] != root:
+                other_capture.append(
+                    f"Node {place} holds {shard_id}, which {SHARD_INDEX_FILE} puts in "
+                    f"{paths[shard_id]}"
+                )
+                continue
+            if shard_id in holders:
+                holders[shard_id].append(node)
+            # Shards that got no new samples still match an old index, so only the plan shows it.
+            if plan is not None:
+                unlisted.update(
+                    {entry[0]: entry[1] for entry in plan["shards"] if entry[0] not in digests}
+                )
+                if plan.get("revision") != index.revision:
+                    changed.append(place)
+    if unknown:
+        logger.warning(
+            "Could not look for a shard of %s on: %s", ", ".join(roots), "; ".join(unknown)
+        )
+    if unlisted or changed:
+        change = (
+            "also has " + ", ".join(f"{other} on node {home}" for other, home in unlisted.items())
+            if unlisted
+            else f"has another revision on node {', '.join(changed)}"
+        )
+        raise ValueError(
+            f"{data_path}/{SHARD_INDEX_FILE} on this node is out of date. The capture "
+            f"{change}. Start training on the node where the capture last ran."
+        )
+    if other_capture:
+        raise ValueError(
+            f"{'; '.join(other_capture)} of another capture than the one that "
+            f"{data_path}/{SHARD_INDEX_FILE} describes"
+        )
+    if unusable:
+        raise ValueError(
+            f"{'; '.join(unusable)}. Run the sharded capture at {data_path} again with "
+            "--overwrite, or in a new directory."
+        )
+
+    missing = [shard_id for shard_id, held_by in holders.items() if not held_by]
+    if missing:
+        lost = sum(row["shard_id"] in missing for row in index.entries)
+        message = (
+            f"No live node holds {', '.join(f'{s} at {paths[s]}' for s in missing)}, so {lost} "
+            f"of {len(index.entries)} samples are missing"
+        )
+        if unknown:
+            message += (
+                f". These nodes did not answer, or could not read a directory, and may hold "
+                f"them: {'; '.join(unknown)}"
+            )
+        raise ValueError(message)
+    repeated = {
+        shard_id: [addresses[node] for node in held_by]
+        for shard_id, held_by in holders.items()
+        if len(held_by) > 1
+    }
+    if repeated:
+        raise ValueError(
+            f"Several nodes hold the same shard at {data_path}: {repeated}. Each shard must be on "
+            "the local disk of one node, not on storage that the nodes share."
+        )
+    return [held_by[0] for held_by in holders.values()]
+
+
 def _prepare_offline_replay_engines(
     args, mooncake_config, engine_group: int = 0
 ) -> tuple[list, list]:
-    """Create CPU replay actors; they do not consume inference placement GPUs."""
+    """Create CPU replay actors; they do not consume inference placement GPUs.
+
+    Every shard gets ``num_engines`` of them on the node that holds it. A capture that is not
+    sharded is replayed on this node.
+    """
     # Loads that engine's packages.
     from torchspec.inference.engine.offline_replay_engine import (  # noqa: PLC0415
         OfflineReplayEngine,
     )
 
-    num_engines = getattr(args, "offline_num_engines", 1)
+    num_engines = args.offline_num_engines
     if num_engines <= 0:
         raise ValueError("inference.offline.num_engines must be positive")
     ReplayRayActor = ray.remote(OfflineReplayEngine)
     env_vars = get_torchspec_env_vars()
-    engines = [
-        ReplayRayActor.options(
-            num_cpus=1,
-            num_gpus=0,
-            runtime_env={"env_vars": env_vars},
-        ).remote(args=args, rank=rank, engine_group=engine_group)
-        for rank in range(num_engines)
-    ]
-    init_refs = [engine.init.remote(mooncake_config=mooncake_config) for engine in engines]
-    logger.info("Preparing %d CPU offline replay engine(s)", num_engines)
+    _warn_if_step_may_not_fit(args, mooncake_config)
+    index = load_shard_index(args.offline_data_path)
+    if index is None:
+        # The capture may be on a local disk, and this node has already read it for validation.
+        node_ids, shards = [ray.get_runtime_context().get_node_id()], [None]
+    else:
+        # The other nodes do not share this process's working directory.
+        args.offline_data_path = os.path.abspath(os.path.expanduser(args.offline_data_path))
+        node_ids = _locate_shards(args.offline_data_path, index)
+        shards = index.shards_with_samples()
+        # The inference manager sends each sample to an engine that has its shard.
+        args.offline_engine_shards = [
+            shard["shard_id"] for shard in shards for _ in range(num_engines)
+        ]
+    # Mooncake places samples on any node, so all engines count toward the memory they share.
+    mooncake_config = dataclasses.replace(
+        mooncake_config,
+        global_segment_size=_replay_segment_size(
+            mooncake_config,
+            num_engines * len(node_ids),
+            args.inference_batch_size * args.max_concurrent_batches,
+            args.offline_max_sample_size,
+        ),
+    )
+    engines, init_refs = [], []
+    for node_id, shard in zip(node_ids, shards, strict=True):
+        for _ in range(num_engines):
+            engine = ReplayRayActor.options(
+                # Training may have reserved this node's CPUs, and an engine that has to run here
+                # would then wait for one forever.
+                num_cpus=0,
+                num_gpus=0,
+                runtime_env={"env_vars": env_vars},
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False),
+            ).remote(args=args, rank=len(engines), engine_group=engine_group)
+            engines.append(engine)
+            init_refs.append(engine.init.remote(mooncake_config=mooncake_config, shard=shard))
+    logger.info(
+        "Preparing %d CPU offline replay engine(s) on %d node(s)", len(engines), len(set(node_ids))
+    )
     return engines, init_refs
 
 

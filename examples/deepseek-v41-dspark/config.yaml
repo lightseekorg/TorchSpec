@@ -1,0 +1,75 @@
+# DSpark draft of DeepSeek V4.1 Flash. Both steps use this file:
+#   python -m torchspec.offline.generate   captures on 4 GPUs of one node.
+#   python -m torchspec.train_entry        trains on 16 GPUs with 185 GiB of memory each.
+# README.md has the full commands.
+
+model:
+  target_model_path: ???   # The directory of deepseek-ai/DeepSeek-V4.1-Flash-1214.
+  draft_model_config: examples/deepseek-v41-dspark/draft.json
+  target_model_backend: vllm
+  trust_remote_code: true
+
+dataset:
+  train_data_path: ???     # The outputs of prepare_data.py.
+  eval_data_path: ???
+  eval_interval: 6         # Also evaluates before the first update and at each checkpoint.
+  min_loss_tokens: 10
+
+training:
+  training_num_nodes: 4
+  training_num_gpus_per_node: 4
+  fsdp_strategy: FULL_SHARD
+  max_seq_length: 32768    # At least --max-tokens of prepare_data.py.
+  micro_batch_size: 1
+  draft_accumulation_steps: 4   # An update has 4 conversations per GPU, so 64 in total.
+  max_concurrent_batches: 1
+  num_epochs: 4
+
+  learning_rate: 1.0e-4
+  moe_expert_lr_multiplier: 10
+  lr_decay_style: linear
+  min_lr: 0
+  warmup_ratio: 0.05
+  weight_decay: 0
+  max_grad_norm: 0.5
+  # The forwards differ in size, and without this the unused gaps between them fill the GPU.
+  train_env_vars: '{"PYTORCH_ALLOC_CONF": "expandable_segments:True"}'
+
+  dflash_block_size: 5
+  dspark_num_target_layers: 3
+  dspark_num_anchors: 2048  # Of one forward. A longer conversation takes several.
+
+  # Stop if the draft gets worse than the released one, or uses few of its experts.
+  max_accept_len_drop: 0.05
+  max_expert_share: 0.3
+
+  save_interval: 0
+  save_per_epoch: true
+  max_checkpoints: 0       # Keep all. A limit keeps the newest ones and can delete the best one.
+
+inference:
+  inference_engine_type: vllm
+  inference_num_gpus: 4
+  inference_num_gpus_per_engine: 4
+  inference_num_gpus_per_node: 4
+  inference_batch_size: 1
+  max_sample_pool_size: 32
+  # The output of layer N is the input of layer N + 1, and the draft takes the inputs of 37 to 39.
+  aux_hidden_states_layers: [36, 37, 38]
+  store_last_hidden_states: true
+  last_hidden_states_prenorm: true
+  offline:
+    storage_backend: segment  # A capture that stopped can then go on without repeating work.
+  vllm:
+    tp_size: 4
+    init_timeout: 3600
+    mem_fraction_static: 0.85
+
+mooncake:
+  # Holds the 64 samples of an update and the max_sample_pool_size that wait. 64 GB is enough for
+  # an average of about 16,000 tokens per conversation. See "Memory" in README.md.
+  global_segment_size: 64GB
+  local_buffer_size: 4GB
+
+output_dir: ./outputs/deepseek-v41-dspark
+cache_dir: ./cache/deepseek-v41-dspark
