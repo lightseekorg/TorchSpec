@@ -38,7 +38,7 @@ class TrainingUnhealthy(RuntimeError):
 
 def update_status(metrics: dict) -> str:
     """What the optimizer did with the weights in this step."""
-    if metrics["train/step_lr"] is None or not math.isfinite(metrics.get("train/grad_norm", 0.0)):
+    if not math.isfinite(metrics.get("train/grad_norm", 0.0)):
         return "skipped"
     return "applied" if metrics["train/step_lr"] > 0 else "zero_lr"
 
@@ -100,8 +100,6 @@ class StepGate:
 
     @staticmethod
     def _problem(metrics: dict) -> str | None:
-        if metrics["train/step_lr"] is None:
-            return "the data ended before the optimizer step"
         # Without supervision the loss and gradients are also 0 or NaN, so name the cause first.
         for name in SUPERVISION:
             if metrics.get(f"train/{name}", 1) <= 0:

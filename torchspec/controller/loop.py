@@ -49,7 +49,7 @@ def _write_training_metrics(metrics: dict, train_step: int, inference_step: int)
         if isinstance(grad_norm, (int, float)):
             parts.append(f" grad_norm={grad_norm:.6g}")
         if "train/step_lr" in metrics:
-            parts.append(f" lr={metrics['train/step_lr'] or 0:.3g} update={update_status(metrics)}")
+            parts.append(f" lr={metrics['train/step_lr']:.3g} update={update_status(metrics)}")
         supervised_tokens = metrics.get("train/supervised_tokens")
         if isinstance(supervised_tokens, (int, float)):
             parts.append(f" supervised_tokens={int(round(supervised_tokens))}")

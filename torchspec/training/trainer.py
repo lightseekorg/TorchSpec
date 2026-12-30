@@ -495,6 +495,13 @@ class Trainer(abc.ABC):
             if perf:
                 t_data_start = time.time()
 
+        if len(all_step_metrics) < num_batches:
+            # The queue does not recover, so another step would wait for data forever.
+            raise RuntimeError(
+                f"The training data ended after {len(all_step_metrics)} of {num_batches} batches of "
+                f"step {step + 1}, so its optimizer step did not run"
+            )
+
         self.global_step += 1
 
         if all_step_metrics:
@@ -504,7 +511,7 @@ class Trainer(abc.ABC):
         metrics = self._aggregate_metrics(all_step_metrics, step, grad_norm=grad_norm)
         if isinstance(metrics, DeferredTrainMetrics):
             metrics.step_lr = step_lr
-        elif metrics:
+        else:
             metrics["train/step_lr"] = step_lr
         if perf:
             optimizer_events = []

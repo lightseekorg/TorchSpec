@@ -55,6 +55,7 @@ except ImportError:  # A machine without CUDA.
 from torchspec.offline import generate  # noqa: E402
 from torchspec.training import checkpoint  # noqa: E402
 from torchspec.training import trainer as base_trainer  # noqa: E402
+from torchspec.training.data_fetcher import PrefetchedDataFetcher  # noqa: E402
 from torchspec.training.deepseek_v41_trainer import DeepseekV41DSparkTrainer  # noqa: E402
 from torchspec.training.trainer_actor import _trainer_class_for_config  # noqa: E402
 from torchspec.utils import distributed  # noqa: E402
@@ -615,12 +616,12 @@ def test_a_step_reports_the_learning_rate_that_it_used(inputs, cpu, deferred):
     assert rates == [0, trainer.args.learning_rate / 2]
 
 
-def test_a_delayed_step_without_an_update_still_reports_its_learning_rate():
-    delayed = base_trainer.DeferredTrainMetrics(
-        cpu_values=torch.ones(1),
-        source_values=torch.ones(1),
-        ready_event=mock.Mock(),
-        metric_step=1,
-        finalize_values=lambda _: {},
-    )
-    assert delayed.finalize()["train/step_lr"] is None  # So the loop can stop the run.
+@pytest.mark.parametrize("prefetch", [False, True])
+@pytest.mark.parametrize("available", [0, 1])
+def test_a_step_whose_data_ends_early_fails_at_once(inputs, cpu, available, prefetch):
+    trainer = _trainer(_args(inputs))
+    batches = [trainer._eval_collator([_sample(n, 100)]) for n in range(available)]
+    trainer.data_fetcher = PrefetchedDataFetcher(batches) if prefetch else batches
+    with pytest.raises(RuntimeError, match=f"ended after {available} of 2 batches of step 1"):
+        trainer.train_from_queue(step=0, num_batches=2)
+    assert trainer.global_step == 0

@@ -59,7 +59,6 @@ BAD = {
     "nan loss": (_metrics(avg_loss=NAN), "avg_loss is nan"),
     "inf gradient": (_metrics(grad_norm=float("inf")), "grad_norm is inf"),
     "zero gradient": (_metrics(grad_norm=0.0), "grad_norm is 0"),
-    "no update": ({**_metrics(grad_norm=0.0), "train/step_lr": None}, "the data ended"),
 }
 
 
