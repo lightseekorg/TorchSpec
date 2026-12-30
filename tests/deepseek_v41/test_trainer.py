@@ -597,6 +597,7 @@ def test_two_ranks_train_like_one(inputs):
 @pytest.mark.parametrize("deferred", [False, True])
 def test_a_step_reports_the_learning_rate_that_it_used(inputs, cpu, deferred):
     trainer = _trainer(_args(inputs))
+    assert trainer.checkpoint_source == f"{trainer.args.target_model_path} (weights only)"
     trainer.lr_scheduler.warmup_steps = 2
     trainer.lr_scheduler.step(0)
     if deferred:  # As Eagle3 does on a GPU.
@@ -612,3 +613,14 @@ def test_a_step_reports_the_learning_rate_that_it_used(inputs, cpu, deferred):
         metrics = _update(trainer, step)
         rates.append((metrics.finalize() if deferred else metrics)["train/step_lr"])
     assert rates == [0, trainer.args.learning_rate / 2]
+
+
+def test_a_delayed_step_without_an_update_still_reports_its_learning_rate():
+    delayed = base_trainer.DeferredTrainMetrics(
+        cpu_values=torch.ones(1),
+        source_values=torch.ones(1),
+        ready_event=mock.Mock(),
+        metric_step=1,
+        finalize_values=lambda _: {},
+    )
+    assert delayed.finalize()["train/step_lr"] is None  # So the loop can stop the run.

@@ -49,7 +49,7 @@ def _write_training_metrics(metrics: dict, train_step: int, inference_step: int)
         if isinstance(grad_norm, (int, float)):
             parts.append(f" grad_norm={grad_norm:.6g}")
         if "train/step_lr" in metrics:
-            parts.append(f" lr={metrics['train/step_lr']:.3g} update={update_status(metrics)}")
+            parts.append(f" lr={metrics['train/step_lr'] or 0:.3g} update={update_status(metrics)}")
         supervised_tokens = metrics.get("train/supervised_tokens")
         if isinstance(supervised_tokens, (int, float)):
             parts.append(f" supervised_tokens={int(round(supervised_tokens))}")
@@ -150,7 +150,9 @@ def _cleanup_old_checkpoints(
     return best_score
 
 
-def _save_final_checkpoint(args, step, train_group, evaluate, best_eval_score) -> None:
+def _save_final_checkpoint(
+    args, step, train_group, evaluate, best_eval_score, max_checkpoints
+) -> None:
     logger.info(f"Saving final checkpoint at step {step}...")
     # Save first, so that a failed eval does not lose the checkpoint.
     train_group.save_model(step, force_sync=True)
@@ -158,9 +160,7 @@ def _save_final_checkpoint(args, step, train_group, evaluate, best_eval_score) -
     best_eval_score = update_checkpoint_eval_meta(
         args.checkpoint_dir, step, eval_metrics, best_eval_score
     )
-    _cleanup_old_checkpoints(
-        args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
-    )
+    _cleanup_old_checkpoints(args.checkpoint_dir, max_checkpoints, best_eval_score)
 
 
 def _save_before_stopping(step: int, train_group) -> None:
@@ -312,9 +312,46 @@ def training_loop(
     prefetch_batches = max(accumulation_steps, getattr(args, "prefetch_depth", 0))
 
     actor = train_group._actor_handlers[0]
-    gate = StepGate(lambda: ray.get(actor.get_checkpoint_source.remote()))
+    gate = StepGate(
+        lambda: ray.get(actor.get_checkpoint_source.remote()),
+        resumed=start_step > 0,
+    )
 
-    def check_step(step: int, metrics: dict) -> None:
+    def max_checkpoints() -> int:
+        # The weights may be bad, so keep the older checkpoints until a step is good again.
+        return 0 if gate.bad_steps else getattr(args, "max_checkpoints", 0)
+
+    def report_step(metrics: dict, step: int, dispatch_wait: float | None) -> None:
+        """Log the metrics of a step, and stop the run if it is unhealthy."""
+        # Add step counters for wandb x-axis (required in shared mode)
+        metrics["train/step"] = step
+        metrics["inference/step"] = completed_steps
+
+        # Add inference metrics (e2e_latency, spec metrics, etc.)
+        metrics.update(ray.get(inference_manager.flush_metrics.remote()))
+
+        if enable_perf and dispatch_wait is not None:
+            metrics["perf/dispatch_wait"] = dispatch_wait
+            step_time = metrics.get("perf/step_time", 0)
+            if step_time > 0:
+                metrics["perf/train_capacity"] = args.global_batch_size / step_time
+
+            if step % 5 == 0 or step <= 5:
+                data_t = metrics.get("perf/data_time", 0)
+                compute_t = metrics.get("perf/compute_time", 0)
+                fwd_t = metrics.get("perf/forward_time", 0)
+                bwd_t = metrics.get("perf/backward_time", 0)
+                opt_t = metrics.get("perf/optimizer_time", 0)
+                logger.info(
+                    f"TIMING step={step}: "
+                    f"step={step_time:.3f}s "
+                    f"data={data_t:.3f}s "
+                    f"compute={compute_t:.3f}s "
+                    f"[fwd={fwd_t:.3f}s bwd={bwd_t:.3f}s opt={opt_t:.3f}s] "
+                    f"dispatch={dispatch_wait:.3f}s"
+                )
+
+        _write_training_metrics(metrics, step, completed_steps)
         try:
             gate.check(step, metrics)
         except TrainingUnhealthy:
@@ -325,21 +362,15 @@ def training_loop(
 
     def flush_metrics() -> None:
         """Check the last step before a save, as Eagle3 reports each step one step later."""
+        nonlocal shown_metrics
         results = train_group.flush_pending_train_metrics()
-        if not isinstance(results, (list, tuple)) or not results or not results[0]:
-            return
-        metrics = results[0]
-        step = int(metrics.pop("_metrics_step", completed_steps))
-        metrics["train/step"] = step
-        metrics["inference/step"] = completed_steps
-        if enable_perf and previous_dispatch_wait is not None:
-            metrics["perf/dispatch_wait"] = previous_dispatch_wait
-            step_time = metrics.get("perf/step_time", 0)
-            if step_time > 0:
-                metrics["perf/train_capacity"] = args.global_batch_size / step_time
-        _write_training_metrics(metrics, step, completed_steps)
-        check_step(step, metrics)
+        if isinstance(results, (list, tuple)) and results and results[0]:
+            shown_metrics = results[0]
+            step = int(shown_metrics.pop("_metrics_step", completed_steps))
+            report_step(shown_metrics, step, previous_dispatch_wait)
 
+    # The progress bar keeps the last metrics when a step has none to show yet.
+    shown_metrics: dict = {}
     completed_steps = start_step
     current_epoch = completed_steps // steps_per_epoch + 1
     steps_in_current_epoch = completed_steps % steps_per_epoch
@@ -415,14 +446,15 @@ def training_loop(
                                 start_step,
                                 last_saved_step,
                             ):
-                                flush_metrics()
                                 try:
+                                    flush_metrics()
                                     _save_final_checkpoint(
                                         args,
                                         completed_steps,
                                         train_group,
                                         evaluate,
                                         best_eval_score,
+                                        max_checkpoints(),
                                     )
                                 except eval_utils.TrainingCollapsed:
                                     raise  # More samples would not help this run.
@@ -502,37 +534,8 @@ def training_loop(
             )
             previous_dispatch_wait = dispatch_wait
             if metrics:
-                # Add step counters for wandb x-axis (required in shared mode)
-                metrics["train/step"] = metric_step
-                metrics["inference/step"] = completed_steps
-
-                # Add inference metrics (e2e_latency, spec metrics, etc.)
-                inference_metrics = ray.get(inference_manager.flush_metrics.remote())
-                metrics.update(inference_metrics)
-
-                if enable_perf:
-                    metrics["perf/dispatch_wait"] = metric_dispatch_wait
-                    step_time = metrics.get("perf/step_time", 0)
-                    if step_time > 0:
-                        metrics["perf/train_capacity"] = args.global_batch_size / step_time
-
-                    if metric_step % 5 == 0 or metric_step <= 5:
-                        data_t = metrics.get("perf/data_time", 0)
-                        compute_t = metrics.get("perf/compute_time", 0)
-                        fwd_t = metrics.get("perf/forward_time", 0)
-                        bwd_t = metrics.get("perf/backward_time", 0)
-                        opt_t = metrics.get("perf/optimizer_time", 0)
-                        logger.info(
-                            f"TIMING step={metric_step}: "
-                            f"step={step_time:.3f}s "
-                            f"data={data_t:.3f}s "
-                            f"compute={compute_t:.3f}s "
-                            f"[fwd={fwd_t:.3f}s bwd={bwd_t:.3f}s opt={opt_t:.3f}s] "
-                            f"dispatch={metric_dispatch_wait:.3f}s"
-                        )
-
-                _write_training_metrics(metrics, metric_step, completed_steps)
-                check_step(metric_step, metrics)
+                shown_metrics = metrics
+                report_step(metrics, metric_step, metric_dispatch_wait)
 
             # ── Eval at explicit interval (if configured) ─────────
             # Skip if a checkpoint save is about to run (it will eval anyway)
@@ -545,18 +548,18 @@ def training_loop(
 
             status = ray.get(controller.get_full_status.remote())
             postfix = {
-                "loss": f"{metrics.get('train/avg_loss', 0):.3f}",
-                "acc": f"{metrics.get('train/avg_acc', 0):.3f}",
+                "loss": f"{shown_metrics.get('train/avg_loss', 0):.3f}",
+                "acc": f"{shown_metrics.get('train/avg_acc', 0):.3f}",
                 "acc_len": (
-                    f"{metrics['train/accept_len']:.2f}"
-                    if "train/accept_len" in metrics
-                    else f"{metrics.get('train/simulated_acc_len', 0):.2f}"
+                    f"{shown_metrics['train/accept_len']:.2f}"
+                    if "train/accept_len" in shown_metrics
+                    else f"{shown_metrics.get('train/simulated_acc_len', 0):.2f}"
                 ),
                 "thru": f"{status['inference_speed']:.1f}",
             }
             if enable_perf:
-                postfix["I"] = f"{metrics.get('perf/infer_capacity', 0):.1f}"
-                postfix["T"] = f"{metrics.get('perf/train_capacity', 0):.1f}"
+                postfix["I"] = f"{shown_metrics.get('perf/infer_capacity', 0):.1f}"
+                postfix["T"] = f"{shown_metrics.get('perf/train_capacity', 0):.1f}"
                 postfix["wait"] = f"{dispatch_wait:.1f}s"
                 postfix["pool"] = status["sample_pool_size"]
             postfix["epoch"] = f"{current_epoch}/{num_epochs}"
@@ -574,7 +577,7 @@ def training_loop(
                     args.checkpoint_dir, completed_steps, eval_metrics, best_eval_score
                 )
                 best_eval_score = _cleanup_old_checkpoints(
-                    args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
+                    args.checkpoint_dir, max_checkpoints(), best_eval_score
                 )
 
             _maybe_sync_draft_weights(args, completed_steps, train_group, inference_engines)
@@ -603,7 +606,7 @@ def training_loop(
                         args.checkpoint_dir, completed_steps, eval_metrics, best_eval_score
                     )
                     best_eval_score = _cleanup_old_checkpoints(
-                        args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
+                        args.checkpoint_dir, max_checkpoints(), best_eval_score
                     )
 
                 if completed_steps < num_steps:
@@ -630,7 +633,9 @@ def training_loop(
 
     # Always save a final checkpoint unless saved.
     if args.checkpoint_dir and last_saved_step != completed_steps:
-        _save_final_checkpoint(args, completed_steps, train_group, evaluate, best_eval_score)
+        _save_final_checkpoint(
+            args, completed_steps, train_group, evaluate, best_eval_score, max_checkpoints()
+        )
 
     final_status = ray.get(controller.get_full_status.remote())
     logger.info(

@@ -132,9 +132,10 @@ Important runtime details when checking step 1:
 - **Effective optimizer step**: a step with finite `loss`, finite `grad_norm > 0`,
   `lr > 0`, and `supervised_tokens` and `anchors` above 0. The trainer reports the
   first one in a `FIRST_STEP_HEALTH` line, with the checkpoint that rank 0 loaded.
-- **Automatic stop**: a run stops with `TrainingUnhealthy` on any bad step before
-  the first effective one, and on 3 bad steps in a row later. A step with `lr=0` is
-  not bad. It changes no weights, so wait for the next one.
+- **Automatic stop**: 3 bad steps in a row stop a run with `TrainingUnhealthy`. In a
+  new run, one bad step before the first effective one is enough, unless it only
+  lacks supervised tokens or anchors. A step with `lr=0` is not bad. It changes no
+  weights, so wait for the next one.
 
 ## First-step health report
 

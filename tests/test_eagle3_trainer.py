@@ -250,6 +250,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
         target_embedding, target_dir = self._write_target()
 
         trainer = self._run_init_model(str(published_dir), target_dir)
+        self.assertIn(str(published_dir), trainer.checkpoint_source)
 
         expected = published.state_dict()
         for key, value in trainer.draft_model.state_dict().items():

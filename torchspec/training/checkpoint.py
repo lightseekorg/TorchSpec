@@ -345,12 +345,11 @@ def load_initial_draft_weights(draft_model: torch.nn.Module, path: str) -> Path:
 def resolve_resume_model_dir(args: Any) -> Path | None:
     """Model directory ``training.load_path`` resolves to, or None if there is nothing to resume.
 
-    Resolution is deliberately soft so a run can point at an output directory that has no
-    checkpoint yet, but callers that need weights to actually arrive must check the result
-    rather than the path string.
+    Callers that need weights to arrive must check the result rather than the path string, as
+    ``load`` does.
     """
     load_root = getattr(args, "load_path", None)
-    if load_root is None:
+    if not load_root:
         return None
 
     root_path = Path(load_root).expanduser()
@@ -392,7 +391,7 @@ def load(actor: Any) -> dict[str, Any] | None:
     model_dir = resolve_resume_model_dir(actor.args)
     if model_dir is None:
         load_path = getattr(actor.args, "load_path", None)
-        if load_path is not None:
+        if load_path:
             # Preflight found it on the driver, but this node may not see the same storage.
             raise RuntimeError(
                 f"No checkpoint to load at training.load_path={load_path} on {socket.gethostname()}"

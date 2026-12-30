@@ -108,6 +108,7 @@ def _round_trip(root, device, strategy=None, expert_lr=1.0):
     fresh_rng = torch.get_rng_state()
     fresh_cuda = torch.cuda.get_rng_state() if cuda_rng is not None else None
     checkpoint.finalize_load(continual, checkpoint.load(continual))
+    assert continual.checkpoint_source.endswith("iter_0000002 (model)")
     assert torch.equal(torch.get_rng_state(), fresh_rng)
     if fresh_cuda is not None:
         assert torch.equal(torch.cuda.get_rng_state(), fresh_cuda)
@@ -122,6 +123,7 @@ def _round_trip(root, device, strategy=None, expert_lr=1.0):
     resumed = _make_trainer(root, device, strategy, expert_lr=expert_lr)
     assert not resumed.optimizer.state
     payload = checkpoint.load(resumed)
+    assert resumed.checkpoint_source.endswith("iter_0000002 (model, optimizer, lr_scheduler, rng)")
     checkpoint.finalize_load(resumed, payload)
     _check_resume(resumed, reference)
     assert resumed.args.start_step == 2

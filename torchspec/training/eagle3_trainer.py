@@ -94,8 +94,7 @@ class Eagle3Trainer(Trainer):
         freeze_lm_head = getattr(self.args, "freeze_lm_head", False)
         # A fresh frozen head is seeded from the target, and so is a full-vocab dense head before
         # a warm start, so the rows a pruned EAGLE3 checkpoint lacks start from the target; the
-        # checkpoint then overwrites what it has. The resume path is resolved rather than merely
-        # present: load() skips a load_path that resolves to nothing.
+        # checkpoint then overwrites what it has. A resume loads the head below.
         seed_lm_head_from_target = not checkpoint.resolve_resume_model_dir(self.args) and (
             (freeze_lm_head and not initial_draft_model_path)
             or bool(initial_draft_model_path)

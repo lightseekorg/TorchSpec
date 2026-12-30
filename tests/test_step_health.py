@@ -59,6 +59,7 @@ BAD = {
     "nan loss": (_metrics(avg_loss=NAN), "avg_loss is nan"),
     "inf gradient": (_metrics(grad_norm=float("inf")), "grad_norm is inf"),
     "zero gradient": (_metrics(grad_norm=0.0), "grad_norm is 0"),
+    "no update": ({**_metrics(grad_norm=0.0), "train/step_lr": None}, "the data ended"),
 }
 
 
@@ -68,8 +69,27 @@ def test_a_bad_step_stops_a_run_that_has_not_trained_yet(metrics, problem, after
     gate = health.StepGate(lambda: "none")
     if after_warmup_step:
         gate.check(1, _metrics(step_lr=0.0))
+    if problem.startswith("supervised"):  # A correct setup can have such a batch.
+        gate.check(2, metrics)
+        gate.check(3, metrics)
+        with pytest.raises(health.TrainingUnhealthy, match=f"after 3 bad steps.*{problem}"):
+            gate.check(4, metrics)
+        return
     with pytest.raises(health.TrainingUnhealthy, match=f"before any step.*{problem}"):
         gate.check(2, metrics)
+
+
+@pytest.mark.parametrize("metrics, problem", BAD.values(), ids=BAD)
+def test_one_bad_step_does_not_stop_a_resumed_run(metrics, problem):
+    gate = health.StepGate(lambda: "none", resumed=True)
+    gate.check(501, metrics)
+    gate.check(502, _metrics())
+    assert gate.effective_step == 502
+    gate = health.StepGate(lambda: "none", resumed=True)
+    gate.check(501, metrics)
+    gate.check(502, metrics)
+    with pytest.raises(health.TrainingUnhealthy, match=f"after 3 bad steps in a row: {problem}"):
+        gate.check(503, metrics)
 
 
 @pytest.mark.parametrize("metrics, problem", BAD.values(), ids=BAD)
@@ -140,26 +160,35 @@ def test_the_optimizer_agrees_with_the_reported_update(warmup):
         assert changed == (status == "applied")
 
 
-def _train(steps, *, delayed=False, save_error=None, save_interval=0, save_per_epoch=False):
+def _train(
+    steps,
+    *,
+    delayed=False,
+    save_error=None,
+    save_interval=0,
+    save_per_epoch=False,
+    start_step=0,
+    perf=False,
+):
     """Run the real loop with trainers that return ``steps``, and give the saved steps."""
     args = SimpleNamespace(
         training_num_nodes=1,
         training_num_gpus_per_node=1,
-        num_train_steps=len(steps),
+        num_train_steps=start_step + len(steps),
         draft_accumulation_steps=1,
-        steps_per_epoch=len(steps),
+        steps_per_epoch=start_step + len(steps),
         num_epochs=1,
         global_batch_size=1,
         per_dp_rank_batch_size=1,
         prefetch_depth=0,
-        enable_perf_metrics=False,
+        enable_perf_metrics=perf,
         save_interval=save_interval,
         checkpoint_dir="/out",
         save_per_epoch=save_per_epoch,
         max_checkpoints=1,
     )
     saved = []
-    reported = [{**metrics, "_metrics_step": n} for n, metrics in enumerate(steps, 1)]
+    reported = [{**metrics, "_metrics_step": n} for n, metrics in enumerate(steps, start_step + 1)]
     results = iter(reported)
     pending = [{}]
 
@@ -179,7 +208,7 @@ def _train(steps, *, delayed=False, save_error=None, save_interval=0, save_per_e
             raise save_error
 
     actor = mock.MagicMock()
-    actor.get_global_step.remote.return_value = 0
+    actor.get_global_step.remote.return_value = start_step
     actor.train_from_queue.remote.side_effect = train
     group = mock.MagicMock(_actor_handlers=[actor])
     group.flush_pending_train_metrics.side_effect = lambda: [flush()]
@@ -208,7 +237,9 @@ def _train(steps, *, delayed=False, save_error=None, save_interval=0, save_per_e
     with (
         mock.patch.object(loop, "setup_eval", return_value=state),
         mock.patch.object(loop.ray, "get", side_effect=lambda value: value),
-        mock.patch.object(loop, "tqdm"),
+        mock.patch.object(loop, "tqdm") as progress,
+        mock.patch.object(loop.logger, "info") as info,
+        mock.patch.object(health.logger, "warning") as warning,
         mock.patch.object(loop, "get_tb_writer", return_value=None),
         mock.patch.object(loop, "update_checkpoint_eval_meta", return_value=0.0),
         mock.patch.object(loop, "_cleanup_old_checkpoints", return_value=0.0) as rotate,
@@ -222,8 +253,12 @@ def _train(steps, *, delayed=False, save_error=None, save_interval=0, save_per_e
     return SimpleNamespace(
         error=error,
         saved=saved,
-        rotations=rotate.call_count,
+        rotations=[call.args[1] for call in rotate.call_args_list],
         trained=actor.train_from_queue.remote.call_count,
+        inference_flushes=manager.flush_metrics.remote.call_count,
+        shown=[call.args[0] for call in progress.return_value.set_postfix.call_args_list],
+        logged=[call.args[0] % call.args[1:] for call in info.call_args_list],
+        warned=[call.args[0] % call.args[1:] for call in warning.call_args_list],
     )
 
 
@@ -241,12 +276,12 @@ def test_the_loop_saves_without_rotation_before_it_stops_later(delayed):
     run = _train([_metrics()] + [_metrics(grad_norm=NAN)] * 5, delayed=delayed)
     assert "Stopped at step 4, after 3 bad steps" in str(run.error)
     assert run.saved == [5 if delayed else 4]
-    assert run.rotations == 0
+    assert run.rotations == []
 
 
 def test_the_last_delayed_step_is_checked_before_the_final_checkpoint():
-    run = _train([_metrics(supervised_tokens=0)], delayed=True)
-    assert "supervised_tokens is 0" in str(run.error)
+    run = _train([_metrics(avg_loss=NAN)], delayed=True)
+    assert "avg_loss is nan" in str(run.error)
     assert run.saved == []
 
 
@@ -254,7 +289,7 @@ def test_the_last_delayed_step_is_checked_before_the_final_checkpoint():
 def test_a_delayed_step_is_checked_before_a_save_rotates_checkpoints(when):
     run = _train([_metrics(grad_norm=NAN)], delayed=True, **when)
     assert "before any step" in str(run.error)
-    assert run.saved == [] and run.rotations == 0
+    assert run.saved == [] and run.rotations == []
 
 
 def test_a_flush_before_each_save_checks_every_delayed_step():
@@ -269,6 +304,41 @@ def test_a_failed_save_does_not_hide_why_the_run_stopped():
     assert "after 3 bad steps" in str(run.error)
 
 
+def test_the_loop_gives_a_resumed_run_the_later_limit():
+    run = _train([_metrics(grad_norm=NAN), _metrics()], start_step=500)
+    assert run.error is None and run.saved == [502]
+    run = _train([_metrics(grad_norm=NAN)] * 5, start_step=500)
+    assert "Stopped at step 503, after 3 bad steps" in str(run.error)
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_a_save_during_bad_steps_keeps_the_older_checkpoints(delayed):
+    bad = _metrics(grad_norm=NAN)
+    steps = [_metrics(), _metrics(), _metrics(), bad, _metrics(), _metrics()]
+    run = _train(steps, delayed=delayed, save_interval=2)
+    assert run.error is None and run.saved == [2, 4, 6]
+    assert run.rotations == [1, 0, 1]  # The number to keep, where 0 is all of them.
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_saves_do_not_hide_metrics(delayed):
+    steps = [_metrics(avg_loss=float(n)) for n in range(1, 5)]
+    run = _train(steps, delayed=delayed, save_interval=1, perf=True)
+    assert run.inference_flushes == 4
+    for step in range(1, 5):
+        assert sum(line.startswith(f"TIMING step={step}:") for line in run.logged) == 1
+    expected = (
+        ["0.000", "1.000", "2.000", "3.000"] if delayed else ["1.000", "2.000", "3.000", "4.000"]
+    )
+    assert [postfix["loss"] for postfix in run.shown] == expected
+
+
+def test_a_run_that_never_trained_warns_when_it_ends():
+    run = _train([_metrics(step_lr=0.0)] * 2)
+    assert run.error is None
+    assert run.warned == ["No step of this run trained the draft, up to the last one, 2"]
+
+
 def test_a_healthy_run_with_warmup_finishes():
     run = _train([_metrics(step_lr=0.0), _metrics(), _metrics()])
     assert run.error is None and run.trained == 3 and run.saved == [3]
@@ -278,8 +348,9 @@ def test_a_node_that_cannot_see_the_checkpoint_does_not_start_from_scratch(tmp_p
     actor = SimpleNamespace(args=SimpleNamespace(load_path=str(tmp_path / "missing")))
     with pytest.raises(RuntimeError, match="No checkpoint to load at training.load_path"):
         checkpoint.load(actor)
-    actor.args.load_path = None
-    assert checkpoint.load(actor) is None
+    for unset in (None, ""):
+        actor.args.load_path = unset
+        assert checkpoint.load(actor) is None
 
 
 def _check_smoke_log(tmp_path, lines):

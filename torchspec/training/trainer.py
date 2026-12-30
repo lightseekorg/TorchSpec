@@ -85,8 +85,7 @@ class DeferredTrainMetrics:
 
         metrics = self.finalize_values(self.cpu_values.tolist())
         metrics["_metrics_step"] = self.metric_step
-        if self.step_lr is not None:
-            metrics["train/step_lr"] = self.step_lr
+        metrics["train/step_lr"] = self.step_lr
 
         if self.step_events is not None:
             metrics["perf/step_time"] = (

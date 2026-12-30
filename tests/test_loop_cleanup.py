@@ -261,6 +261,7 @@ def _run_mock_training_loop(
     save_interval=0,
     save_error=None,
     eval_scores=None,
+    pending_metrics=None,
     **training,
 ):
     args = SimpleNamespace(
@@ -328,6 +329,8 @@ def _run_mock_training_loop(
             raise save_error
 
     train_group.save_model.side_effect = save
+    if pending_metrics is not None:
+        train_group.flush_pending_train_metrics.side_effect = [[pending_metrics]]
     scores = iter(eval_scores or ())
 
     def run_eval():
@@ -888,6 +891,23 @@ def test_a_failed_save_does_not_hide_why_training_stops(tmp_path):
             save_error=RuntimeError("disk full"),
         )
     assert inference.saved_steps == [1]
+
+
+def test_an_unhealthy_last_step_is_not_saved_and_does_not_hide_why_training_stops(tmp_path):
+    inference = _Inference([4, 0, 0])
+    last_step = {
+        "train/avg_loss": float("nan"),
+        "train/grad_norm": float("nan"),
+        "train/step_lr": 1e-4,
+        "_metrics_step": 1,
+    }
+    with (
+        mock.patch.object(loop.logger, "exception") as logged,
+        pytest.raises(RuntimeError, match="after step 1.*produced no new samples"),
+    ):
+        _train_with(inference, num_steps=5, checkpoint_dir=str(tmp_path), pending_metrics=last_step)
+    assert inference.saved_steps == []
+    logged.assert_called_once()
 
 
 def test_a_failed_eval_does_not_lose_the_final_checkpoint(tmp_path):

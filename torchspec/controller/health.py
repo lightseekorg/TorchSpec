@@ -29,6 +29,8 @@ from torchspec.utils.logging import logger
 # One bad batch can recover, but the LR schedule advances while the updates are skipped.
 MAX_BAD_STEPS = 3
 
+SUPERVISION = ("supervised_tokens", "supervised_anchors")
+
 
 class TrainingUnhealthy(RuntimeError):
     """The optimizer steps do not train the draft, so the run stopped."""
@@ -36,7 +38,7 @@ class TrainingUnhealthy(RuntimeError):
 
 def update_status(metrics: dict) -> str:
     """What the optimizer did with the weights in this step."""
-    if not math.isfinite(metrics.get("train/grad_norm", 0.0)):
+    if metrics["train/step_lr"] is None or not math.isfinite(metrics.get("train/grad_norm", 0.0)):
         return "skipped"
     return "applied" if metrics["train/step_lr"] > 0 else "zero_lr"
 
@@ -44,13 +46,15 @@ def update_status(metrics: dict) -> str:
 class StepGate:
     """Checks every optimizer step, and reports the first one that trains the draft.
 
-    Until such a step, any problem stops the run: its setup is wrong, and there is no progress to
-    lose. Later, only ``MAX_BAD_STEPS`` bad steps in a row do.
+    ``MAX_BAD_STEPS`` bad steps in a row stop the run. In a new run, one is enough until a step has
+    trained the draft, because the setup is wrong. Missing supervision is the exception: with
+    deferred tokenization, a small batch can have none.
     """
 
-    def __init__(self, checkpoint_source: Callable[[], str]):
+    def __init__(self, checkpoint_source: Callable[[], str], *, resumed: bool = False):
         self._checkpoint_source = checkpoint_source
-        self._bad_steps = 0
+        self._resumed = resumed
+        self.bad_steps = 0
         self._last_step: int | None = None
         self.effective_step: int | None = None
 
@@ -60,24 +64,25 @@ class StepGate:
         self._last_step = step
         problem = self._problem(metrics)
         if problem is None:
-            self._bad_steps = 0
+            self.bad_steps = 0
             if self.effective_step is None:
                 self._report_healthy(step, metrics)
             return
 
-        self._bad_steps += 1
-        if self.effective_step is None:
+        self.bad_steps += 1
+        untrained = self.effective_step is None and not self._resumed
+        if untrained and not self._lacks_supervision(metrics):
             raise TrainingUnhealthy(
                 f"Stopped at step {step}, before any step trained the draft: {problem}"
             )
-        if self._bad_steps >= MAX_BAD_STEPS:
+        if self.bad_steps >= MAX_BAD_STEPS:
             raise TrainingUnhealthy(
-                f"Stopped at step {step}, after {self._bad_steps} bad steps in a row: {problem}"
+                f"Stopped at step {step}, after {self.bad_steps} bad steps in a row: {problem}"
             )
         logger.warning(
             "Step %d did not train the draft (%d in a row, the run stops at %d): %s",
             step,
-            self._bad_steps,
+            self.bad_steps,
             MAX_BAD_STEPS,
             problem,
         )
@@ -85,14 +90,20 @@ class StepGate:
     def finish(self) -> None:
         if self._last_step is not None and self.effective_step is None:
             logger.warning(
-                "No step trained the draft: the learning rate was 0 up to the last step, %d",
+                "No step of this run trained the draft, up to the last one, %d",
                 self._last_step,
             )
 
     @staticmethod
+    def _lacks_supervision(metrics: dict) -> bool:
+        return any(metrics.get(f"train/{name}", 1) <= 0 for name in SUPERVISION)
+
+    @staticmethod
     def _problem(metrics: dict) -> str | None:
+        if metrics["train/step_lr"] is None:
+            return "the data ended before the optimizer step"
         # Without supervision the loss and gradients are also 0 or NaN, so name the cause first.
-        for name in ("supervised_tokens", "supervised_anchors"):
+        for name in SUPERVISION:
             if metrics.get(f"train/{name}", 1) <= 0:
                 return f"{name} is 0. Check the loss mask, the chat template and min_loss_tokens"
         for name in ("avg_loss", "grad_norm"):
