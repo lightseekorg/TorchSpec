@@ -208,6 +208,21 @@ if [item["step"] for item in losses] != expected_steps:
 if not all(math.isfinite(item["loss"]) and item["loss"] > 0 for item in losses):
     raise SystemExit(f"{lane}: losses must be finite and positive: {losses}")
 
+# The runs have no warmup, so each step must change the draft.
+fields = ("grad_norm", "lr", "update", "supervised_tokens")
+for line in lines:
+    match = loss_pattern.search(line)
+    if not match:
+        continue
+    values = dict(item.split("=", 1) for item in line[match.start() :].split() if "=" in item)
+    if missing := [name for name in fields if name not in values]:
+        raise SystemExit(f"{lane}: step {match.group(1)} does not report {missing}: {line}")
+    counts = [int(values[name]) for name in ("supervised_tokens", "anchors") if name in values]
+    if values["update"] != "applied" or float(values["grad_norm"]) <= 0 or min(counts) <= 0:
+        raise SystemExit(f"{lane}: step {match.group(1)} did not train the draft: {line}")
+if not any("FIRST_STEP_HEALTH " in line for line in lines):
+    raise SystemExit(f"{lane}: training log has no FIRST_STEP_HEALTH line")
+
 Path(sys.argv[3]).write_text(json.dumps(losses, indent=2) + "\n", encoding="utf-8")
 print(f"CI_EPOCH_OPTIMIZER_STEPS lane={lane} count={expected_step_count}")
 print(f"CI_STEP_LOSSES lane={lane} values={json.dumps(losses, separators=(',', ':'))}")

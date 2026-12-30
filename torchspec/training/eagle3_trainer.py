@@ -115,6 +115,7 @@ class Eagle3Trainer(Trainer):
                     draft_model, initial_draft_model_path
                 )
                 logger.info(f"[Rank 0] Loaded initial draft weights from {loaded_from}")
+                self.checkpoint_source = f"{loaded_from} (weights only)"
 
             # Must stay after the initial checkpoint, so the target's embedding wins.
             draft_model.load_embedding(

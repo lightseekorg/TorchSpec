@@ -134,6 +134,9 @@ class TrainerActor(RayActor):
     def get_global_step(self) -> int:
         return self._trainer.global_step
 
+    def get_checkpoint_source(self) -> str:
+        return self._trainer.checkpoint_source
+
     def save_model(self, step: int, force_sync: bool = False) -> None:
         self._trainer.save_model(step, force_sync)
 

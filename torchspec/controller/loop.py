@@ -37,6 +37,7 @@ from torchspec.controller.eval import (
     setup_eval,
     update_checkpoint_eval_meta,
 )
+from torchspec.controller.health import StepGate, TrainingUnhealthy, update_status
 from torchspec.utils.logging import get_tb_writer, logger
 
 
@@ -47,6 +48,8 @@ def _write_training_metrics(metrics: dict, train_step: int, inference_step: int)
         grad_norm = metrics.get("train/grad_norm")
         if isinstance(grad_norm, (int, float)):
             parts.append(f" grad_norm={grad_norm:.6g}")
+        if "train/step_lr" in metrics:
+            parts.append(f" lr={metrics['train/step_lr']:.3g} update={update_status(metrics)}")
         supervised_tokens = metrics.get("train/supervised_tokens")
         if isinstance(supervised_tokens, (int, float)):
             parts.append(f" supervised_tokens={int(round(supervised_tokens))}")
@@ -158,6 +161,15 @@ def _save_final_checkpoint(args, step, train_group, evaluate, best_eval_score) -
     _cleanup_old_checkpoints(
         args.checkpoint_dir, getattr(args, "max_checkpoints", 0), best_eval_score
     )
+
+
+def _save_before_stopping(step: int, train_group) -> None:
+    """Keep the steps since the last save, but let the error that stops the run through."""
+    try:
+        # No rotation: this checkpoint may be a bad one, and must not replace a good one.
+        train_group.save_model(step, force_sync=True)
+    except Exception:
+        logger.exception(f"Failed to save a checkpoint at step {step}")
 
 
 def _safe_training_cleanup(
@@ -298,6 +310,18 @@ def training_loop(
 
     enable_perf = getattr(args, "enable_perf_metrics", True)
     prefetch_batches = max(accumulation_steps, getattr(args, "prefetch_depth", 0))
+
+    actor = train_group._actor_handlers[0]
+    gate = StepGate(lambda: ray.get(actor.get_checkpoint_source.remote()))
+
+    def check_step(step: int, metrics: dict) -> None:
+        try:
+            gate.check(step, metrics)
+        except TrainingUnhealthy:
+            trained = gate.effective_step is not None
+            if trained and args.checkpoint_dir and last_saved_step != completed_steps:
+                _save_before_stopping(completed_steps, train_group)
+            raise
 
     completed_steps = start_step
     current_epoch = completed_steps // steps_per_epoch + 1
@@ -490,6 +514,7 @@ def training_loop(
                         )
 
                 _write_training_metrics(metrics, metric_step, completed_steps)
+                check_step(metric_step, metrics)
 
             # ── Eval at explicit interval (if configured) ─────────
             # Skip if a checkpoint save is about to run (it will eval anyway)
@@ -592,6 +617,8 @@ def training_loop(
             if step_time > 0:
                 final_metrics["perf/train_capacity"] = args.global_batch_size / step_time
         _write_training_metrics(final_metrics, final_metric_step, completed_steps)
+        check_step(final_metric_step, final_metrics)
+    gate.finish()
 
     progress.close()
 

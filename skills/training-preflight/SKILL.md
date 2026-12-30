@@ -102,13 +102,13 @@ Cross-check the observed lines against the preflight `checkpoint.mode`:
 Watch the driver log for `TRAIN_STEP`:
 
 ```bash
-grep -E "TRAIN_STEP |COMPUTE_BREAKDOWN |TIMING step=|Traceback|RayActorError" "<DRIVER_LOG>"
+grep -E "TRAIN_STEP |FIRST_STEP_HEALTH |TrainingUnhealthy|COMPUTE_BREAKDOWN |TIMING step=|Traceback|RayActorError" "<DRIVER_LOG>"
 ```
 
 Each emitted step logs:
 
 ```text
-TRAIN_STEP step=<STEP> loss=<LOSS> grad_norm=<GRAD_NORM> supervised_tokens=<TOKEN_COUNT> [anchors=<ANCHOR_COUNT>]
+TRAIN_STEP step=<STEP> loss=<LOSS> grad_norm=<GRAD_NORM> lr=<LR> update=<applied|skipped|zero_lr> supervised_tokens=<TOKEN_COUNT> [anchors=<ANCHOR_COUNT>]
 ```
 
 Read the reported values for the first effective optimizer step.
@@ -116,6 +116,7 @@ Read the reported values for the first effective optimizer step.
 - `<STEP>` is the training step number.
 - `<LOSS>` is the training loss.
 - `<GRAD_NORM>` is the gradient norm.
+- `<LR>` is the learning rate that this step used. With warmup, it is 0 at step 1.
 - `<TOKEN_COUNT>` is the supervised-token count.
 - `<ANCHOR_COUNT>` is the supervised-anchor count for objectives that report it.
 
@@ -128,10 +129,12 @@ Important runtime details when checking step 1:
   line prints when step 2 finishes (or at end-of-run via
   `flush_pending_metrics()`). `DFlashTrainer`, `DFlash2Trainer`, and
   `DSparkTrainer` emit immediately on step 1.
-- **Effective optimizer step requirement**: `BF16Optimizer.step()` skips the
-  parameter update whenever `grad_norm` is non-finite (`NaN`/`Inf`). A logged
-  step with non-finite `grad_norm` or `loss` is **not** an effective optimizer
-  step.
+- **Effective optimizer step**: a step with finite `loss`, finite `grad_norm > 0`,
+  `lr > 0`, and `supervised_tokens` and `anchors` above 0. The trainer reports the
+  first one in a `FIRST_STEP_HEALTH` line, with the checkpoint that rank 0 loaded.
+- **Automatic stop**: a run stops with `TrainingUnhealthy` on any bad step before
+  the first effective one, and on 3 bad steps in a row later. A step with `lr=0` is
+  not bad. It changes no weights, so wait for the next one.
 
 ## First-step health report
 

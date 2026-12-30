@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -390,6 +391,12 @@ def load(actor: Any) -> dict[str, Any] | None:
     """
     model_dir = resolve_resume_model_dir(actor.args)
     if model_dir is None:
+        load_path = getattr(actor.args, "load_path", None)
+        if load_path is not None:
+            # Preflight found it on the driver, but this node may not see the same storage.
+            raise RuntimeError(
+                f"No checkpoint to load at training.load_path={load_path} on {socket.gethostname()}"
+            )
         return None
 
     checkpoint_dir = model_dir.parent
@@ -404,6 +411,7 @@ def load(actor: Any) -> dict[str, Any] | None:
     try:
         dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
         logger.info(f"Loaded model from {model_dir}")
+        loaded = ["model"]
     except (Exception, dcp.CheckpointException) as e:
         raise RuntimeError(f"Failed to load model checkpoint from {model_dir}: {e}") from e
 
@@ -423,6 +431,7 @@ def load(actor: Any) -> dict[str, Any] | None:
             )
             dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir), planner=planner)
             logger.info(f"Loaded optimizer from {optimizer_dir}")
+            loaded.append("optimizer")
         except (Exception, dcp.CheckpointException) as e:
             # The model is already restored but the fp32 masters still hold their pre-load
             # values, and the first step would copy those back over the loaded weights.
@@ -450,6 +459,7 @@ def load(actor: Any) -> dict[str, Any] | None:
         try:
             dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
             logger.info(f"Loaded LR scheduler from {lr_scheduler_dir}")
+            loaded.append("lr_scheduler")
         except (Exception, dcp.CheckpointException) as e:
             # The schedule would start again at step 0, with the weights of a later step.
             raise RuntimeError(
@@ -478,6 +488,9 @@ def load(actor: Any) -> dict[str, Any] | None:
         other_ranks = rng_state.pop("other_ranks", {})
         if other_ranks:
             rng_state = other_ranks.get(dist.get_rank(), rng_state)
+        loaded.append("rng")
+
+    actor.checkpoint_source = f"{checkpoint_dir} ({', '.join(loaded)})"
 
     metadata = _read_checkpoint_metadata(checkpoint_dir / "meta.json")
 

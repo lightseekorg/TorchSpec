@@ -592,3 +592,23 @@ def test_two_ranks_train_like_one(inputs):
     # The weights differ by the rounding of the first step.
     for key in ("eval/avg_loss", "eval/accept_len", "eval/max_expert_share_0"):
         assert two_metrics[key] == pytest.approx(one_metrics[key], rel=0.05), key
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_a_step_reports_the_learning_rate_that_it_used(inputs, cpu, deferred):
+    trainer = _trainer(_args(inputs))
+    trainer.lr_scheduler.warmup_steps = 2
+    trainer.lr_scheduler.step(0)
+    if deferred:  # As Eagle3 does on a GPU.
+        trainer._aggregate_metrics = lambda *_, **__: base_trainer.DeferredTrainMetrics(
+            cpu_values=torch.ones(1),
+            source_values=torch.ones(1),
+            ready_event=mock.Mock(),
+            metric_step=1,
+            finalize_values=lambda values: {"train/avg_loss": values[0]},
+        )
+    rates = []
+    for step in range(2):
+        metrics = _update(trainer, step)
+        rates.append((metrics.finalize() if deferred else metrics)["train/step_lr"])
+    assert rates == [0, trainer.args.learning_rate / 2]

@@ -90,6 +90,7 @@ class DeepseekV41DSparkTrainer(DSparkTrainer):
         device = torch.cuda.current_device()
         wrapper.to_empty(device=device)
         load_draft_weights(draft, target_model_path)
+        self.checkpoint_source = f"{target_model_path} (weights only)"
         attach_quant_scales(draft, target_model_path, device)
         draft.set_fake_quant(True)
         return wrapper
