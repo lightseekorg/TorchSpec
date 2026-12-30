@@ -78,26 +78,28 @@ def test_a_bad_step_stops_a_run_that_has_not_trained_yet(metrics, problem, after
         gate.check(2, metrics)
 
 
+@pytest.mark.parametrize("resumed", [False, True])
 @pytest.mark.parametrize("metrics, problem", BAD.values(), ids=BAD)
-def test_one_bad_step_does_not_stop_a_resumed_run(metrics, problem):
-    gate = health.StepGate(lambda: "none", resumed=True)
-    gate.check(501, metrics)
-    gate.check(502, _metrics())
-    assert gate.effective_step == 502
-    gate = health.StepGate(lambda: "none", resumed=True)
-    gate.check(501, metrics)
-    gate.check(502, metrics)
-    with pytest.raises(health.TrainingUnhealthy, match=f"after 3 bad steps in a row: {problem}"):
-        gate.check(503, metrics)
-
-
-@pytest.mark.parametrize("metrics, problem", BAD.values(), ids=BAD)
-def test_only_bad_steps_in_a_row_stop_a_run_that_trained(metrics, problem):
-    gate = health.StepGate(lambda: "none")
-    for step, values in enumerate([_metrics(), metrics, metrics, _metrics(), metrics, metrics], 1):
+def test_only_bad_steps_in_a_row_stop_a_run_that_trained(metrics, problem, resumed):
+    limit = 20 if problem.startswith("supervised") else 3
+    gate = health.StepGate(lambda: "none", resumed=resumed)
+    bad = [metrics] * (limit - 1)
+    # A resumed run has trained before its first step.
+    steps = [*([] if resumed else [_metrics()]), *bad, _metrics(), *bad]
+    for step, values in enumerate(steps, 1):
         gate.check(step, values)
-    with pytest.raises(health.TrainingUnhealthy, match=f"after 3 bad steps in a row: {problem}"):
-        gate.check(7, metrics)
+    message = f"after {limit} bad steps in a row: {problem}"
+    with pytest.raises(health.TrainingUnhealthy, match=message):
+        gate.check(len(steps) + 1, metrics)
+
+
+def test_steps_without_supervision_do_not_hide_steps_that_are_broken():
+    gate = health.StepGate(lambda: "none", resumed=True)
+    broken, unsupervised = _metrics(grad_norm=NAN), _metrics(supervised_tokens=0)
+    for step, metrics in enumerate([broken, unsupervised, broken, unsupervised], 1):
+        gate.check(step, metrics)
+    with pytest.raises(health.TrainingUnhealthy, match="after 3 bad steps.*grad_norm"):
+        gate.check(5, broken)
 
 
 def test_the_first_step_that_trains_is_reported_once_with_the_checkpoint():
@@ -317,6 +319,21 @@ def test_a_save_during_bad_steps_keeps_the_older_checkpoints(delayed):
     run = _train(steps, delayed=delayed, save_interval=2)
     assert run.error is None and run.saved == [2, 4, 6]
     assert run.rotations == [1, 0, 1]  # The number to keep, where 0 is all of them.
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize("save_per_epoch", [False, True])
+def test_the_last_save_keeps_the_older_checkpoints_after_a_bad_step(save_per_epoch, delayed):
+    steps = [_metrics(), _metrics(grad_norm=NAN)]
+    run = _train(steps, delayed=delayed, save_per_epoch=save_per_epoch)
+    assert run.error is None and run.saved == [2] and run.rotations == [0]
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize("when", [{}, {"save_interval": 1}, {"save_per_epoch": True}])
+def test_a_resumed_run_saves_nothing_before_it_trains(when, delayed):
+    run = _train([_metrics(grad_norm=NAN)] * 2, start_step=500, delayed=delayed, **when)
+    assert run.error is None and run.saved == [] and run.rotations == []
 
 
 @pytest.mark.parametrize("delayed", [False, True])

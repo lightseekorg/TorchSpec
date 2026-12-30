@@ -133,8 +133,9 @@ Important runtime details when checking step 1:
   `lr > 0`, and `supervised_tokens` and `anchors` above 0. The trainer reports the
   first one in a `FIRST_STEP_HEALTH` line, with the checkpoint that rank 0 loaded.
 - **Automatic stop**: 3 bad steps in a row stop a run with `TrainingUnhealthy`. In a
-  new run, one bad step before the first effective one is enough, unless it only
-  lacks supervised tokens or anchors. A step with `lr=0` is not bad. It changes no
+  new run, one bad step before the first effective one is enough. Steps that only
+  lack supervised tokens or anchors stop a new run after 3 in a row, and a run
+  that has trained after 20. A step with `lr=0` is not bad. It changes no
   weights, so wait for the next one.
 
 ## First-step health report

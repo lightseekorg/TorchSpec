@@ -28,6 +28,9 @@ from torchspec.utils.logging import logger
 
 # One bad batch can recover, but the LR schedule advances while the updates are skipped.
 MAX_BAD_STEPS = 3
+# With deferred tokenization, a small batch can have no supervision by chance. If half of all steps
+# had none, 20 in a row would stop about 1 in 200 runs of 10,000 steps.
+MAX_UNSUPERVISED_STEPS = 20
 
 SUPERVISION = ("supervised_tokens", "supervised_anchors")
 
@@ -47,16 +50,22 @@ class StepGate:
     """Checks every optimizer step, and reports the first one that trains the draft.
 
     ``MAX_BAD_STEPS`` bad steps in a row stop the run. In a new run, one is enough until a step has
-    trained the draft, because the setup is wrong. Missing supervision is the exception: with
-    deferred tokenization, a small batch can have none.
+    trained the draft, because the setup is wrong. Steps that only lack supervision have their own
+    limits: ``MAX_BAD_STEPS`` until then, and ``MAX_UNSUPERVISED_STEPS`` later.
     """
 
     def __init__(self, checkpoint_source: Callable[[], str], *, resumed: bool = False):
         self._checkpoint_source = checkpoint_source
         self._resumed = resumed
-        self.bad_steps = 0
+        self._broken_steps = 0
+        self._unsupervised_steps = 0
         self._last_step: int | None = None
         self.effective_step: int | None = None
+
+    @property
+    def bad_steps(self) -> int:
+        """Bad steps since the last good one."""
+        return self._broken_steps + self._unsupervised_steps
 
     def check(self, step: int, metrics: dict) -> None:
         if "train/step_lr" not in metrics:
@@ -64,26 +73,32 @@ class StepGate:
         self._last_step = step
         problem = self._problem(metrics)
         if problem is None:
-            self.bad_steps = 0
+            self._broken_steps = self._unsupervised_steps = 0
             if self.effective_step is None:
                 self._report_healthy(step, metrics)
             return
 
-        self.bad_steps += 1
         untrained = self.effective_step is None and not self._resumed
-        if untrained and not self._lacks_supervision(metrics):
+        if self._lacks_supervision(metrics):
+            self._unsupervised_steps += 1
+            count = self._unsupervised_steps
+            limit = MAX_BAD_STEPS if untrained else MAX_UNSUPERVISED_STEPS
+        else:
+            self._broken_steps += 1
+            count, limit = self._broken_steps, MAX_BAD_STEPS
+        if untrained and self._broken_steps:
             raise TrainingUnhealthy(
                 f"Stopped at step {step}, before any step trained the draft: {problem}"
             )
-        if self.bad_steps >= MAX_BAD_STEPS:
+        if count >= limit:
             raise TrainingUnhealthy(
-                f"Stopped at step {step}, after {self.bad_steps} bad steps in a row: {problem}"
+                f"Stopped at step {step}, after {count} bad steps in a row: {problem}"
             )
         logger.warning(
             "Step %d did not train the draft (%d in a row, the run stops at %d): %s",
             step,
-            self.bad_steps,
-            MAX_BAD_STEPS,
+            count,
+            limit,
             problem,
         )
 

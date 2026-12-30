@@ -369,6 +369,14 @@ def training_loop(
             step = int(shown_metrics.pop("_metrics_step", completed_steps))
             report_step(shown_metrics, step, previous_dispatch_wait)
 
+    def ready_to_save() -> bool:
+        """Check the last step. Skip a save that has only bad steps to add to what was loaded."""
+        flush_metrics()
+        if gate.bad_steps and gate.effective_step is None:
+            logger.warning(f"Not saving step {completed_steps}: no step of this run trained yet")
+            return False
+        return True
+
     # The progress bar keeps the last metrics when a step has none to show yet.
     shown_metrics: dict = {}
     completed_steps = start_step
@@ -447,17 +455,19 @@ def training_loop(
                                 last_saved_step,
                             ):
                                 try:
-                                    flush_metrics()
-                                    _save_final_checkpoint(
-                                        args,
-                                        completed_steps,
-                                        train_group,
-                                        evaluate,
-                                        best_eval_score,
-                                        max_checkpoints(),
-                                    )
+                                    if ready_to_save():
+                                        _save_final_checkpoint(
+                                            args,
+                                            completed_steps,
+                                            train_group,
+                                            evaluate,
+                                            best_eval_score,
+                                            max_checkpoints(),
+                                        )
                                 except eval_utils.TrainingCollapsed:
                                     raise  # More samples would not help this run.
+                                except TrainingUnhealthy as unhealthy:
+                                    logger.error(f"The last step was also unhealthy. {unhealthy}")
                                 except Exception:
                                     logger.exception(
                                         f"Failed to save or evaluate the final checkpoint at step "
@@ -567,8 +577,7 @@ def training_loop(
             progress.set_postfix(postfix, refresh=False)
             progress.update(1)
 
-            if _is_save_interval_step(completed_steps, args.save_interval):
-                flush_metrics()
+            if save_due and ready_to_save():
                 eval_metrics = evaluate(completed_steps)
                 logger.info(f"Saving checkpoint at step {completed_steps}...")
                 train_group.save_model(completed_steps)
@@ -593,8 +602,8 @@ def training_loop(
                     args.save_per_epoch
                     and args.checkpoint_dir
                     and last_saved_step != completed_steps
+                    and ready_to_save()
                 ):
-                    flush_metrics()
                     eval_metrics = evaluate(completed_steps)
                     logger.info(
                         f"Saving checkpoint at end of epoch {current_epoch} "
@@ -632,7 +641,7 @@ def training_loop(
     progress.close()
 
     # Always save a final checkpoint unless saved.
-    if args.checkpoint_dir and last_saved_step != completed_steps:
+    if args.checkpoint_dir and last_saved_step != completed_steps and ready_to_save():
         _save_final_checkpoint(
             args, completed_steps, train_group, evaluate, best_eval_score, max_checkpoints()
         )
