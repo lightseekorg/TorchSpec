@@ -117,7 +117,7 @@ def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullErr
     if saved == total and isinstance(reason, NoRoomForVocabMapping):
         return DiskFullError(
             f"The disk is full: all {total} samples are saved in {dataset.root}. {reason} Free "
-            "space, then run the same command again without --overwrite: it needs no inference."
+            "space, then run the same command again without --overwrite."
         )
     return DiskFullError(
         f"The disk is full: {saved} of {total} samples are saved in {dataset.root}. {reason} "

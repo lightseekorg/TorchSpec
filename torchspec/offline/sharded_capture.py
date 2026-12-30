@@ -500,11 +500,6 @@ class ShardedCapture:
         self.plans = {home: state["plan"] for home, state in found.items() if state["plan"]}
         # Also homes whose plan is damaged, or was already deleted by an interrupted overwrite.
         self.holders = [home for home, state in found.items() if state["holds_shard"]]
-        # An overwrite deletes their samples first, so they need no room before that. A home with
-        # only a plan and an index frees a few KiB, which a full disk may not let anyone use.
-        self.old_data = {
-            home for home, state in found.items() if state["has_dataset"] or state["has_samples"]
-        }
         # A stopped update can leave some homes with an older plan, so use all of them.
         planned = {
             entry[0]: self._entry_home(entry)
@@ -989,8 +984,7 @@ class ShardedCapture:
         Not the size of the index: if the driver's node has no room for it at the end, every
         sample is saved, and the same command publishes them without inference.
         """
-        if self.overwrite and home in self.old_data:
-            return 0  # Its old samples go first.
+        # Also on an overwrite: what its delete frees can not be told from what a home holds.
         if home not in self.shard_ids and home not in self.storage_homes and home != self.home:
             return 0  # It only loses its plan and index.
         return PROBE_BYTES

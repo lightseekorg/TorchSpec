@@ -245,7 +245,7 @@ python -m torchspec.offline.generate \
 - **A full disk gets no new samples.** When the [disk limits](#disk-space) leave no room on a
   node, its samples go to the other storage nodes, and the capture stops only when none of them
   has room. Before it changes anything, it also stops if a directory of the capture cannot take
-  1 MiB for its plan, unless an overwrite deletes old data there first. If `shards.json` does not
+  1 MiB for its plan, also with `--overwrite` where old data would be deleted. If `shards.json` does not
   fit at the end, every sample is still saved: free space and run the command again without
   `--overwrite`, which publishes the capture without inference.
 - **Every node with a shard holds a normal offline dataset** plus `shard.json`. The node that ran

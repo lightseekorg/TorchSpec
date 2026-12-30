@@ -1747,20 +1747,23 @@ def test_a_capture_whose_index_does_not_fit_publishes_on_the_next_run(cluster, m
     assert not cluster.inferred
 
 
-def test_an_overwrite_of_a_dataset_that_is_not_sharded_needs_no_room_there(cluster, monkeypatch):
-    cluster.capture(sharded=False)
+@pytest.mark.parametrize("old", ["not sharded", "samples", "empty shard"])
+def test_an_overwrite_needs_room_where_it_deletes_old_data(cluster, monkeypatch, old):
+    """What a delete frees need not be usable, so an overwrite stops before deleting anything."""
+    if old == "not sharded":
+        cluster.capture(sharded=False)
+    else:
+        cluster.capture()
+    if old == "empty shard":  # Only dataset.json and its plan: say one made beside a full node.
+        for path in cluster.capture_dir(cluster.driver).iterdir():
+            if path.name not in ("dataset.json", "shard_plan.json"):
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
     driver = cluster.capture_dir(cluster.driver).resolve()
-    sizes = _record_probes(monkeypatch, lambda root, size: root == driver and size > 0)
-    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
-    assert sizes[driver] == 0
-
-
-def test_an_overwrite_needs_no_room_where_it_deletes_the_old_data_first(cluster, monkeypatch):
-    """A pt capture that filled the disk can still be replaced."""
-    cluster.capture()
-    sizes = _record_probes(monkeypatch, lambda root, size: size > 0)
-    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
-    assert sizes and set(sizes.values()) == {0}
+    before = cluster.files()
+    _record_probes(monkeypatch, lambda root, size: root == driver and size > 0)
+    with pytest.raises(DiskFullError, match="No space left on device for the test"):
+        cluster.capture(overwrite=True)
+    assert cluster.files() == before
 
 
 @pytest.mark.parametrize("storage", ["pt", "segment"])
@@ -1789,7 +1792,7 @@ def test_an_overwrite_without_room_for_the_vocab_mapping_says_the_old_data_is_de
     assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
 
 
-def test_a_rerun_of_a_complete_capture_without_room_for_the_vocab_mapping_needs_no_inference(
+def test_a_rerun_of_a_complete_capture_without_room_for_the_vocab_mapping_saves_it_next_time(
     cluster,
 ):
     cluster.draft_vocab_size = 5
@@ -1798,7 +1801,7 @@ def test_a_rerun_of_a_complete_capture_without_room_for_the_vocab_mapping_needs_
     with (
         _no_room_for_the_vocab_mapping(),
         pytest.raises(
-            DiskFullError, match=r"all 8 samples are saved .*needs no inference"
+            DiskFullError, match=r"all 8 samples are saved .*without --overwrite\.$"
         ) as error,
     ):
         cluster.capture()
