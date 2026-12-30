@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import time
 import uuid
 from pathlib import Path
@@ -33,11 +34,12 @@ from torchspec.offline.saving_actor import OfflineSavingActor
 from torchspec.offline.segment_store import OldDataset
 from torchspec.offline.sharded_capture import (
     MissingShardError,
+    NotPublishedError,
     ShardedCapture,
     ShardSavers,
 )
 from torchspec.offline.shards import SHARD_FILE, SHARD_INDEX_FILE, SHARD_PLAN_FILE
-from torchspec.offline.vocab_mapping import save_vocab_mapping
+from torchspec.offline.vocab_mapping import VOCAB_MAPPING_FILE, save_vocab_mapping
 from torchspec.ray.placement_group import (
     _ensure_ray_initialized,
     _normalize_node_constraints,
@@ -97,11 +99,26 @@ def _save_vocab_mapping(
     save_vocab_mapping(dataset.root, *mapping, capture_id)
 
 
+class NoRoomForVocabMapping(DiskFullError):
+    """The vocab mapping did not fit, on a run that kept the samples already saved."""
+
+
 def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullError:
     saved = sum(len(dataset.ids(split) & ids.keys()) for split, ids in input_digests.items())
     total = sum(len(ids) for ids in input_digests.values())
     # Ray adds the actor's traceback to the message; ``cause`` is the error as it was raised.
     reason = getattr(exc, "cause", exc)
+    if isinstance(reason, NotPublishedError):
+        return DiskFullError(
+            f"The disk is full: all {total} samples are saved in {dataset.root}, but the capture "
+            f"is not published. {reason} Free space, then run the same command again without "
+            "--overwrite: it publishes the capture without inference."
+        )
+    if saved == total and isinstance(reason, NoRoomForVocabMapping):
+        return DiskFullError(
+            f"The disk is full: all {total} samples are saved in {dataset.root}. {reason} Free "
+            "space, then run the same command again without --overwrite."
+        )
     return DiskFullError(
         f"The disk is full: {saved} of {total} samples are saved in {dataset.root}. {reason} "
         "To capture the rest, free space or change the limit, then run the same command again "
@@ -363,17 +380,33 @@ def materialize(
                 )
             if any(ids.keys() - dataset.ids(split) for split, ids in input_digests.items()):
                 try:
-                    dataset.check_disk()  # before writing anything or loading the target model
+                    # Before writing anything or loading the target model. The savers of a
+                    # sharded capture skip full disks, so it stops only if all of them are.
+                    dataset.check_disk(each=False) if sharded else dataset.check_disk()
                 except DiskFullError as exc:
                     raise _disk_full_report(dataset, input_digests, exc) from exc
         elif sharded:
             dataset.check_disk()
         if sharded:
-            dataset.begin(input_digests)
+            try:
+                dataset.begin(input_digests)
+            except DiskFullError as exc:
+                if old is not None:
+                    raise  # An overwrite saves nothing of the old data, so there is nothing to count.
+                raise _disk_full_report(dataset, input_digests, exc) from exc
         # The vocab mapping counts tokens over the whole dataset, so build it before skipping.
         vocab_mapping = _compute_vocab_mapping(controller, draft_config)
         if old is None:
-            _save_vocab_mapping(dataset, vocab_mapping)
+            try:
+                _save_vocab_mapping(dataset, vocab_mapping)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                # A sharded resume may have withdrawn the old index by now; the next run publishes.
+                no_room = NoRoomForVocabMapping(
+                    f"No room for {VOCAB_MAPPING_FILE}: {exc.strerror}."
+                )
+                raise _disk_full_report(dataset, input_digests, no_room) from exc
         # A shard can only drop samples it holds itself, so a sharded resume always skips them.
         if old is None and (sharded or dataset.storage == "segment"):
             saved = {split: dataset.ids(split) for split in ("train", "eval")}
@@ -382,7 +415,10 @@ def materialize(
                 ray.get(controller.shutdown.remote())
                 counts = {split: len(ids) for split, ids in saved.items()}
                 if sharded:  # The run that saved the last sample may have stopped before this.
-                    counts = dataset.publish(input_digests)
+                    try:
+                        counts = dataset.publish(input_digests)
+                    except DiskFullError as exc:
+                        raise _disk_full_report(dataset, input_digests, exc) from exc
                 logger.info("Offline dataset at %s is already complete: %s", output_dir, counts)
                 return counts
 
@@ -471,7 +507,16 @@ def materialize(
                         else:
                             new_bytes = ray.get(saver.receive_from_queue.remote(split))
                             dataset = _replace_old_dataset(old, options, new_bytes)
-                        _save_vocab_mapping(dataset, vocab_mapping)
+                        try:
+                            _save_vocab_mapping(dataset, vocab_mapping)
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                                raise
+                            raise DiskFullError(
+                                f"No room for {VOCAB_MAPPING_FILE} in {dataset.root}: "
+                                f"{exc.strerror}. The old data is deleted, so free space and run "
+                                "this one again without --overwrite."
+                            ) from exc
                         old.close()  # The savers take the writer locks next.
                         old = None
                         logger.info(

@@ -19,6 +19,13 @@ class DiskFullError(RuntimeError):
     """There is no room for more samples. The committed ones stay valid."""
 
 
+class NoRoomError(DiskFullError):
+    """A budget check refused the next file before anything was written to it.
+
+    The dataset can still be written and closed, so a sharded capture saves the sample elsewhere.
+    """
+
+
 def free_disk_bytes(path: Path) -> int:
     """Bytes an unprivileged process can still write to the filesystem of ``path``."""
     stat = os.statvfs(path)
@@ -123,13 +130,13 @@ class DiskBudget:
 
     def _check(self, free: int, used: int, new_bytes: int) -> None:
         if free < new_bytes + self.reserve_gb * GIB:
-            raise DiskFullError(
+            raise NoRoomError(
                 f"There are {free / GIB:.1f} GiB free. The next file needs up to "
                 f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_reserve_gb keeps "
                 f"{self.reserve_gb:g} GiB free."
             )
         if self.limit_gb is not None and used + new_bytes > self.limit_gb * GIB:
-            raise DiskFullError(
+            raise NoRoomError(
                 f"The dataset's segment files use {used / GIB:.1f} GiB. The next file needs up to "
                 f"{new_bytes / GIB:.1f} GiB, and inference.offline.disk_limit_gb allows "
                 f"{self.limit_gb:g} GiB in total."

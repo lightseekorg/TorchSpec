@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import io
 import json
 import os
 import re
@@ -25,10 +26,18 @@ from torchspec.config.train_config import Config, _validate_offline_config
 from torchspec.controller import inference_manager, training_controller
 from torchspec.inference import factory
 from torchspec.offline import dataset as offline_dataset
-from torchspec.offline import generate, saving_actor, segment_store, sharded_capture
+from torchspec.offline import (
+    generate,
+    saving_actor,
+    segment_store,
+    sharded_capture,
+    vocab_mapping,
+)
 from torchspec.offline.dataset import OfflineDataset, create_new_dataset
-from torchspec.offline.disk_budget import DiskFullError
+from torchspec.offline.disk_budget import DiskFullError, NoRoomError
 from torchspec.offline.shards import (
+    SHARD_FILE,
+    SHARD_INDEX_FILE,
     check_local_shard,
     load_shard_index,
     open_training_dataset,
@@ -56,6 +65,19 @@ def _local_class(actor):
 
 
 _ShardLock = _local_class(sharded_capture._ShardLock)  # Before the tests replace it.
+
+
+class _Ref:
+    """A result as Ray hands it out: every call gets a reference of its own."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+def _get(value):
+    if isinstance(value, list):
+        return [_get(item) for item in value]
+    return value.value if isinstance(value, _Ref) else value
 
 
 class _Remote:
@@ -94,7 +116,9 @@ class _Cluster:
         self.during_placement = self.during_engine_start = lambda: None
         self.broken_saver = None
         self.saver_digests = []
-        self.full = set()  # Nodes with less free disk space than the reserve.
+        # Nodes, or (node, directory in its home) pairs, with less free space than the reserve.
+        self.full = set()
+        self.removed = []  # Keys of the samples that savers removed from Mooncake.
         self.joining = {}  # Nodes that join while the placement group waits for GPUs.
         self.disks = {}  # Overrides the disk of a node.
         self.produces = True  # Whether the engines return any sample.
@@ -128,7 +152,8 @@ class _Cluster:
 
     def _free_disk_bytes(self, path):
         assert path.exists()
-        full = any(path.is_relative_to(self.disk(node).resolve()) for node in self.full)
+        places = [self.disk(f) if isinstance(f, str) else self.disk(f[0]) / f[1] for f in self.full]
+        full = any(path.is_relative_to(place.resolve()) for place in places)
         return 5 << 30 if full else 1 << 40
 
     def _run_on_nodes(self, function, calls):
@@ -166,18 +191,18 @@ class _Cluster:
         with self.on(node):
             actor = _local_class(saving_actor.OfflineSavingActor)(*args, **kwargs)
         self.saver_digests.append(actor.input_digests)
-        save = actor.save
+        save = actor.save_if_room
 
         def counted_save(split, sample, input_digest):
             if self.saves == self.stop_after:
                 raise RuntimeError("capture stopped")
             self.saves += 1
             if sample.data_id == self.lost:
-                return False
+                return _Ref(False)
             assert ENGINE_NODES not in sample.metadata
-            return save(split, sample, input_digest)
+            return _Ref(save(split, sample, input_digest))
 
-        actor.save = counted_save
+        actor.save_if_room = counted_save
         return _Remote(self, node, actor)
 
     def _manager(self, args, controller, engine_nodes=None, **_kwargs):
@@ -246,8 +271,9 @@ class _Cluster:
 
         buffers = []
 
-        def reuse_buffers(*_args, **_kwargs):
+        def reuse_buffers(key, *_args, **_kwargs):
             """Mooncake can use the memory of a sample again after the sample is removed."""
+            self.removed.append(key)
             for tensor in buffers:
                 tensor.fill_(-1)
 
@@ -257,7 +283,7 @@ class _Cluster:
             buffers.extend(tensors.values())
             return MagicMock(to_tensor_dict=lambda: tensors)
 
-        ray = MagicMock(get=lambda value: value, put=lambda value: value)
+        ray = MagicMock(get=_get, put=lambda value: value)
         # A save only counts as finished once the capture waits for it.
         ray.wait = lambda refs, timeout=None, **_: (
             ([], refs) if timeout == 0 else (refs[:1], refs[1:])
@@ -558,7 +584,8 @@ def test_a_run_that_another_one_took_over_is_not_published(cluster):
 
 
 def test_a_resume_continues_on_the_node_that_has_stored_the_least(cluster):
-    args = {"offline_storage_node_ips": ["10.0.0.1", "10.0.0.3"]}
+    # With room for every sample among the pending ones, no saver is too busy to get one.
+    args = {"offline_storage_node_ips": ["10.0.0.1", "10.0.0.3"], "max_sample_pool_size": 40}
     cluster.train, cluster.eval = [_sample("t0", 100)], []
     cluster.capture(args=args)
     (first,) = [node for node in ("n1", "n3") if cluster.ids(node)]
@@ -634,11 +661,14 @@ def test_a_failed_save_is_reported_before_the_limit_is_reached():
         return ["failed"], ["running"]
 
     savers = object.__new__(sharded_capture.ShardSavers)
-    savers.max_pending, savers.pending = 32, ["running", "failed"]
+    saves = {
+        ref: sharded_capture._Save(("a", "/data"), "train", ref, 4) for ref in ("running", "failed")
+    }
+    savers.max_pending, savers.pending, savers.backlog = 32, saves, Counter({("a", "/data"): 2})
     with patch.object(sharded_capture, "ray", MagicMock(get=get, wait=wait)):
         with pytest.raises(OSError, match="disk full"):
             savers.wait_for_slot()
-    assert savers.pending == ["running"]
+    assert list(savers.pending) == ["running"]
 
 
 def test_a_busy_saver_does_not_hold_up_the_others():
@@ -650,7 +680,7 @@ def test_a_busy_saver_does_not_hold_up_the_others():
             return sample.data_id
 
         counts = SimpleNamespace(remote=lambda: {"train": 0, "eval": 0})
-        return SimpleNamespace(counts=counts, save=SimpleNamespace(remote=save))
+        return SimpleNamespace(counts=counts, save_if_room=SimpleNamespace(remote=save))
 
     def wait(refs, timeout=None, **_kwargs):
         if timeout == 0:
@@ -671,6 +701,7 @@ def test_a_busy_saver_does_not_hold_up_the_others():
         metadata=dict.fromkeys(homes, {}),
         options={"disk": None, "storage": "pt"},
         tokens=dict.fromkeys(homes, 0),
+        no_room={},
         output_dir="/data",
         overwrite=False,
         check_unchanged=lambda: None,
@@ -1437,6 +1468,44 @@ def test_another_driver_without_a_shard_takes_over_the_index(cluster):
     assert not list(cluster.capture_dir("n2").glob("shard*"))
 
 
+def test_a_resume_without_room_for_the_vocab_mapping_says_how_many_samples_are_saved(cluster):
+    """The old index is withdrawn by then, so the report says how to finish the capture."""
+    cluster.draft_vocab_size = 5
+    cluster.capture()
+    cluster.train.append(_sample("t6"))
+
+    with (
+        _no_room_for_the_vocab_mapping(),
+        pytest.raises(
+            DiskFullError,
+            match=r"8 of 9 samples are saved .*vocab_mapping\.pt: .*without --overwrite",
+        ),
+    ):
+        cluster.capture()
+    assert not [path for path in cluster.files() if path.name.endswith(".tmp")]  # None partial.
+    assert cluster.capture() == {"train": 7, "eval": 2}
+
+
+@contextmanager
+def _no_room_for_the_vocab_mapping():
+    """A full disk under the file that save_vocab_mapping writes, after part of it is written."""
+
+    class Full(io.FileIO):
+        def write(self, data):
+            super().write(bytes(data[:10]))
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def opened(path, mode="r", *args, **kwargs):
+        return (
+            io.BufferedWriter(Full(path, mode))
+            if "w" in mode
+            else open(path, mode, *args, **kwargs)
+        )
+
+    with patch.object(vocab_mapping, "open", opened, create=True):
+        yield
+
+
 def test_a_driver_without_a_shard_gets_the_vocab_mapping(cluster):
     cluster.draft_vocab_size = 5
     mapping = (torch.zeros(5), torch.zeros(10))
@@ -1562,7 +1631,7 @@ def test_an_overwrite_with_a_full_storage_node_deletes_nothing(cluster, names):
     assert "Node 10.0.0.3: Not overwriting" in str(error.value)
 
 
-def test_a_node_whose_disk_fills_up_can_be_replaced(cluster):
+def test_the_samples_of_a_node_whose_disk_fills_up_go_to_the_other_storage_nodes(cluster):
     _add_storage(cluster)
     cluster.engines = ["n1"]
     listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
@@ -1571,21 +1640,382 @@ def test_a_node_whose_disk_fills_up_can_be_replaced(cluster):
         cluster.full = {"s0"}
 
     cluster.during_engine_start = fill  # After the check at the start.
-    with pytest.raises(DiskFullError) as error:
+    with patch.object(sharded_capture.logger, "warning") as warning:
+        assert cluster.capture(storage="segment", args=listed) == {"train": 6, "eval": 2}
+    assert cluster.ids("n3") == ALL_IDS and cluster.ids("s0") == set()
+    assert any("Node 10.0.1.0: There are 5.0 GiB free" in str(c) for c in warning.call_args_list)
+    # The saver of the full node left each sample in Mooncake for the other one.
+    assert sorted(cluster.removed) == sorted(ALL_IDS)
+    assert len(load_shard_index(cluster.capture_dir(cluster.driver)).rows("train")) == 6
+
+
+def test_a_capture_starts_beside_a_full_storage_node(cluster):
+    _add_storage(cluster)
+    listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+    cluster.full = {"s0"}
+    assert cluster.capture(storage="segment", args=listed) == {"train": 6, "eval": 2}
+    assert cluster.ids("n3") == ALL_IDS and cluster.ids("s0") == set()
+
+
+def test_a_resume_changes_nothing_if_a_storage_node_can_not_take_a_small_file(cluster):
+    """A full node still gets the plans and indexes of the capture, so it must hold them."""
+    _add_storage(cluster)
+    listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+    cluster.capture(storage="segment", args=listed)
+    cluster.train.append(_sample("t6"))
+    cluster.full, before = {"s0"}, cluster.files()
+    # Nothing new fits on that disk.
+    with _refuse_writes_under(cluster.disk("s0").resolve()), pytest.raises(DiskFullError) as error:
         cluster.capture(storage="segment", args=listed)
-    saved = cluster.ids("n3")
-    assert 0 < len(saved) < 8 and cluster.ids("s0") == set()
-    assert f"{len(saved)} of 8 samples are saved" in str(error.value)
+    assert re.search(r"The disk is full: 8 of 9 .* 10\.0\.1\.0.*No space left", str(error.value))
+    assert cluster.files() == before  # The capture is still published, as it was.
+    assert load_shard_index(cluster.capture_dir(cluster.driver)).shards
+
+
+def _refuse_writes_under(disk):
+    real = Path.open
+
+    def open_(path, mode="r", *args, **kwargs):
+        if set(mode) & set("wax+") and path.resolve().is_relative_to(disk):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real(path, mode, *args, **kwargs)
+
+    return patch.object(Path, "open", open_)
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_an_overwrite_on_a_full_node_does_not_count_the_old_samples_as_saved(cluster, storage):
+    _add_storage(cluster)
+    listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+    cluster.capture(storage=storage, args=listed)
+    before = cluster.files()  # The disk reports room, but refuses writes: the probe finds it.
+    with _refuse_writes_under(cluster.disk("s0").resolve()), pytest.raises(DiskFullError) as error:
+        cluster.capture(storage=storage, args=listed, overwrite=True)
+    assert "samples are saved" not in str(error.value)
+    assert "without --overwrite" not in str(error.value)
+    assert "No space left" in str(error.value)
+    assert cluster.files() == before  # Nothing of the old data is deleted.
+
+
+def test_a_new_shard_directory_on_a_full_disk_stops_the_capture(tmp_path):
+    disk = tmp_path / "full"
+    disk.mkdir()
+    real = Path.mkdir
+
+    def mkdir(path, *args, **kwargs):
+        if path.is_relative_to(disk):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real(path, *args, **kwargs)
+
+    with patch.object(Path, "mkdir", mkdir):
+        message = sharded_capture._write_probe(str(disk / "capture"), "probe", "shard-00", 1)
+    assert "No space left" in message
+    assert not (disk / "capture").exists()
+
+
+def _record_probes(monkeypatch, refuse=lambda root, size: False):
+    """Record the size of every probe by its directory; ``refuse`` says which ones do not fit."""
+    sizes, probe = {}, sharded_capture._write_probe
+
+    def write_probe(output_dir, token, shard_id, size):
+        root = sharded_capture._root(output_dir)
+        sizes[root] = size
+        if refuse(root, size):
+            return "No space left on device for the test"
+        return probe(output_dir, token, shard_id, size)
+
+    monkeypatch.setattr(sharded_capture, "_write_probe", write_probe)
+    return sizes
+
+
+def test_a_capture_whose_index_does_not_fit_publishes_on_the_next_run(cluster, monkeypatch):
+    write = sharded_capture.write_shard_index
+
+    def no_room(*args, **kwargs):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(sharded_capture, "write_shard_index", no_room)
+    message = r"all 8 samples are saved .*not published\. .*no room for shards\.json .*without --overwrite"
+    with pytest.raises(DiskFullError, match=message):
+        cluster.capture()
+    # A run that only publishes says the same if the disk is still full.
+    with pytest.raises(DiskFullError, match=message):
+        cluster.capture()
+    assert not cluster.inferred
+    monkeypatch.setattr(sharded_capture, "write_shard_index", write)
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert not cluster.inferred
+
+
+@pytest.mark.parametrize("old", ["not sharded", "samples", "empty shard"])
+def test_an_overwrite_needs_room_where_it_deletes_old_data(cluster, monkeypatch, old):
+    """What a delete frees need not be usable, so an overwrite stops before deleting anything."""
+    if old == "not sharded":
+        cluster.capture(sharded=False)
+    else:
+        cluster.capture()
+    if old == "empty shard":  # Only dataset.json and its plan: say one made beside a full node.
+        for path in cluster.capture_dir(cluster.driver).iterdir():
+            if path.name not in ("dataset.json", "shard_plan.json"):
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+    driver = cluster.capture_dir(cluster.driver).resolve()
+    before = cluster.files()
+    _record_probes(monkeypatch, lambda root, size: root == driver and size > 0)
+    message = (
+        "No space left on device for the test.* nothing is deleted yet: free space there first"
+    )
+    with pytest.raises(DiskFullError, match=message):
+        cluster.capture(overwrite=True)
+    assert cluster.files() == before
+
+
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_an_overwrite_needs_room_where_it_deletes_only_a_plan_and_an_index(
+    cluster, monkeypatch, storage
+):
+    """A few KiB freed need not let the capture write there: it stops before deleting anything."""
+    listed = {"offline_storage_node_ips": ["10.0.0.3"]}  # The driver stores no samples.
+    cluster.capture(storage=storage, args=listed)
+    driver = cluster.capture_dir(cluster.driver).resolve()
+    before = cluster.files()
+    _record_probes(monkeypatch, lambda root, size: root == driver and size > 0)
+    with pytest.raises(DiskFullError, match="No space left on device for the test"):
+        cluster.capture(storage=storage, args=listed, overwrite=True)
+    assert cluster.files() == before
+
+
+def test_an_overwrite_without_room_for_the_vocab_mapping_says_the_old_data_is_deleted(cluster):
+    cluster.draft_vocab_size = 5
+    cluster.capture()
+    with (
+        _no_room_for_the_vocab_mapping(),
+        pytest.raises(
+            DiskFullError,
+            match=r"No room for vocab_mapping\.pt .*old data is deleted.* without --overwrite",
+        ),
+    ):
+        cluster.capture(overwrite=True)
+    assert cluster.capture() == {"train": 6, "eval": 2}  # As the error says.
+
+
+def test_a_rerun_of_a_complete_capture_without_room_for_the_vocab_mapping_saves_it_next_time(
+    cluster,
+):
+    cluster.draft_vocab_size = 5
+    cluster.capture()
+    cluster.inferred.clear()
+    with (
+        _no_room_for_the_vocab_mapping(),
+        pytest.raises(
+            DiskFullError, match=r"all 8 samples are saved .*without --overwrite\.$"
+        ) as error,
+    ):
+        cluster.capture()
+    assert "To capture the rest" not in str(error.value)
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert not cluster.inferred
+
+
+def test_a_shard_whose_shard_json_does_not_fit_publishes_on_the_next_run(cluster, monkeypatch):
+    """On a node other than the driver: the report comes back through Ray."""
+    write, other = sharded_capture.write_shard, cluster.disk("n3").resolve()
+
+    def no_room(dataset, shard_id):
+        if dataset.root.resolve().is_relative_to(other):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return write(dataset, shard_id)
+
+    monkeypatch.setattr(sharded_capture, "write_shard", no_room)
+    message = r"all 8 samples are saved .*not published\. .*10\.0\.0\.3 has no room for shard\.json"
+    with pytest.raises(DiskFullError, match=message):
+        cluster.capture()
+    monkeypatch.setattr(sharded_capture, "write_shard", write)
+    cluster.inferred.clear()
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert not cluster.inferred
+
+
+def test_a_new_plan_that_does_not_fit_keeps_the_published_files(tmp_path, monkeypatch):
+    for name in (SHARD_INDEX_FILE, SHARD_FILE):  # A published shard, with the capture's index.
+        (tmp_path / name).write_text("{}")
+    monkeypatch.setattr(
+        sharded_capture.os,
+        "fsync",
+        lambda _fd: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")),
+    )
+    with pytest.raises(OSError, match="full"):
+        sharded_capture._write_plan(str(tmp_path), {"shards": []}, is_locked=False)
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        [SHARD_INDEX_FILE, SHARD_FILE]
+    )
+
+
+def test_a_capture_stops_when_every_storage_node_is_full(cluster):
+    _add_storage(cluster)
+    cluster.engines = ["n1"]
+    listed = {"offline_storage_node_ips": ["10.0.0.3", "10.0.1.0"]}
+    cluster.train += [_sample(f"t{i}", 4) for i in range(6, 40)]
+
+    save = OfflineDataset.append
+
+    def append(self, *args, **kwargs):
+        if cluster.saves > 10:  # As the disk budget refuses the next segment file of each node.
+            raise NoRoomError("There are 5.0 GiB free.")
+        return save(self, *args, **kwargs)
+
+    with patch.object(OfflineDataset, "append", append), pytest.raises(DiskFullError) as error:
+        cluster.capture(storage="segment", args=listed)
+    saved = cluster.ids("n3") | cluster.ids("s0")
+    assert 0 < len(saved) < 42 and f"{len(saved)} of 42 samples are saved" in str(error.value)
+    assert "Node 10.0.0.3: There are 5.0 GiB free" in str(error.value)
     assert "Node 10.0.1.0: There are 5.0 GiB free" in str(error.value)
     assert cluster.cleanup.called
 
-    # The same nodes are refused before inference, and the full one need not be used again.
-    with pytest.raises(DiskFullError, match="Node 10.0.1.0: "):
+    # With every node still full, the next run stops before inference.
+    cluster.full = {"n3", "s0"}
+    with pytest.raises(DiskFullError, match="Node 10.0.0.3: .*Node 10.0.1.0: "):
         cluster.capture(storage="segment", args=listed)
     assert cluster.inferred == []
-    listed = {"offline_storage_node_ips": ["10.0.1.1"]}
-    assert cluster.capture(storage="segment", args=listed) == {"train": 6, "eval": 2}
-    assert cluster.ids("s1") == ALL_IDS - saved
+    # Once there is room, the same command captures the rest.
+    cluster.full = set()
+    assert cluster.capture(storage="segment", args=listed) == {"train": 40, "eval": 2}
+    assert (cluster.ids("n3") | cluster.ids("s0")) == ALL_IDS | {f"t{i}" for i in range(6, 40)}
+
+
+def test_samples_that_share_an_id_are_saved_once_when_a_disk_fills_up(cluster):
+    """Both go to the full node; the second refusal must not free the id for a third node."""
+    cluster.engines = ["n1"]
+    ips = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+    listed = {"offline_storage_node_ips": ips, "max_sample_pool_size": 40}
+    cluster.train = [_sample("other", fill=3), _sample("same"), _sample("same", fill=2)]
+    cluster.eval = []
+    cluster.during_engine_start = lambda: cluster.full.add("n1")
+    assert cluster.capture(storage="segment", args=listed) == {"train": 2, "eval": 0}
+    assert cluster.ids("n1") == set()
+    assert sum("same" in cluster.ids(node) for node in cluster.nodes) == 1
+
+
+def test_a_second_refusal_of_an_id_keeps_the_home_that_took_the_first():
+    """Two samples with one id were both sent to a full home; the first went elsewhere since."""
+    full, taken = ("n1", "~/capture"), ("n2", "~/capture")
+    savers = object.__new__(sharded_capture.ShardSavers)
+    savers.full = {full: "No room."}
+    savers.capture = SimpleNamespace(owners={"same": taken}, tokens=Counter({taken: 4, full: 0}))
+    sent = []
+    savers._send = lambda *args: sent.append(args)
+    save = sharded_capture._Save(full, "train", "same", 4, "sample", "digest", ["10.0.0.1"])
+    savers._refused(save, "No room.")
+    assert savers.capture.owners == {"same": taken}  # The resend goes there, which drops it.
+    assert savers.capture.tokens == Counter({taken: 4, full: 0})
+    assert sent == [("train", "sample", "digest", ["10.0.0.1"])]
+
+
+def test_a_saver_that_refused_a_sample_takes_no_new_ones(cluster):
+    """Also not one that would still fit: it could share its id with the refused one."""
+    cluster.engines = ["n1"]
+    listed = {"offline_storage_node_ips": ["10.0.0.1", "10.0.0.3"], "max_sample_pool_size": 40}
+    cluster.train = [_sample(f"t{i}", 4) for i in range(6)]
+    cluster.eval = []
+    refused = []
+    save = OfflineDataset.append
+
+    def append(self, *args, **kwargs):
+        if not refused:  # Only the first sample is too large for its node.
+            refused.append(os.environ["HOME"])
+            raise NoRoomError("The next file needs up to 2.0 GiB.")
+        return save(self, *args, **kwargs)
+
+    with patch.object(OfflineDataset, "append", append):
+        assert cluster.capture(storage="segment", args=listed) == {"train": 6, "eval": 0}
+    (full,) = [node for node in ("n1", "n3") if refused[0].endswith(node)]
+    (other,) = {"n1", "n3"} - {full}
+    # The node that refused holds fewer tokens, so it would get the next samples otherwise.
+    assert cluster.ids(full) == set()
+    assert cluster.ids(other) == {f"t{i}" for i in range(6)}
+
+
+def test_a_full_shard_directory_sends_its_samples_to_the_other_one(cluster):
+    args = {"offline_shard_dirs": SHARD_DIRS}
+    cluster.during_engine_start = lambda: cluster.full.update((n, "disk0") for n in cluster.nodes)
+    assert cluster.capture(storage="segment", args=args) == {"train": 6, "eval": 2}
+    for node in cluster.nodes:
+        assert _ids_in(_shard_dir(cluster, node, 0)) == set()
+    saved = Counter(i for node in cluster.nodes for i in _ids_in(_shard_dir(cluster, node, 1)))
+    assert saved == Counter(ALL_IDS)
+    # Each sample stays on the node of its engine.
+    assert all(_ids_in(_shard_dir(cluster, node, 1)) for node in cluster.nodes)
+
+
+def _route(homes, engine_nodes, max_pending):
+    """Where each sample goes while the savers of every node's first disk never finish."""
+    submitted = []
+
+    def start_saver(home):
+        def save(_split, sample, _input_digest):
+            submitted.append((home, sample.data_id))
+            return (home, sample.data_id)
+
+        counts = SimpleNamespace(remote=lambda: {"train": 0, "eval": 0})
+        return SimpleNamespace(counts=counts, save_if_room=SimpleNamespace(remote=save))
+
+    def wait(refs, timeout=None, **_kwargs):
+        done = [ref for ref in refs if ref[0][1] != "disk0"]
+        if not done and timeout is None:
+            raise AssertionError(f"every pending sample waits for a slow disk: {refs}")
+        return done, [ref for ref in refs if ref not in done]
+
+    actor = MagicMock()
+    actor.options.side_effect = lambda node, runtime_env: SimpleNamespace(
+        remote=lambda directory, *_, **_options: start_saver((node, directory))
+    )
+    capture = SimpleNamespace(
+        storage_homes=homes,
+        addresses={node: node for node, _directory in homes},
+        owners={},
+        metadata=dict.fromkeys(homes, {}),
+        options={"disk": None, "storage": "pt"},
+        # The first disks hold less, so balancing what is stored alone would choose them each time.
+        tokens=Counter({home: 100 for home in homes if home[1] != "disk0"}),
+        no_room={},
+        overwrite=False,
+        check_unchanged=lambda: None,
+        _where=lambda home: home[0],
+    )
+    queue = Queue()
+    for index, node in enumerate(engine_nodes):
+        metadata = {ENGINE_NODES: [node]}
+        queue.put(
+            SimpleNamespace(data_id=index, metadata=metadata, tensor_shapes={"input_ids": (1, 4)})
+        )
+    ray = MagicMock(get=lambda value: value, wait=wait)
+    with patch.multiple(
+        sharded_capture, ray=ray, OfflineSavingActor=actor, _on_node=lambda node: {"node": node}
+    ):
+        savers = sharded_capture.ShardSavers(
+            capture, None, {"train": {}}, {"train": queue}, max_pending=max_pending
+        )
+        for _ in engine_nodes:
+            savers.wait_for_slot()
+            savers.save_from_queue("train")
+    return submitted
+
+
+def test_a_saver_with_its_share_of_the_pending_samples_is_passed_over():
+    submitted = _route([("a", "disk0"), ("a", "disk1")], ["a"] * 8, max_pending=4)
+    stuck = [data_id for home, data_id in submitted if home[1] == "disk0"]
+    assert stuck == [0, 1]  # Its share of four pending samples on two disks.
+    assert [data_id for home, data_id in submitted if home[1] == "disk1"] == [2, 3, 4, 5, 6, 7]
+
+
+def test_the_share_of_a_saver_counts_the_disks_of_every_node():
+    """The pending samples of all nodes share one limit, so slow disks must not take all of it."""
+    homes = [(node, disk) for node in ("a", "b") for disk in ("disk0", "disk1")]
+    submitted = _route(homes, ["a", "b"] * 8, max_pending=8)
+    stuck = Counter(home for home, _data_id in submitted if home[1] == "disk0")
+    assert stuck == {("a", "disk0"): 2, ("b", "disk0"): 2}  # Each a quarter of the eight.
+    # Every sample stays on its engine's node.
+    assert all(home[0] == "ab"[data_id % 2] for home, data_id in submitted)
+    assert len(submitted) == 16
 
 
 @pytest.mark.parametrize("step", ["append", "flush"])

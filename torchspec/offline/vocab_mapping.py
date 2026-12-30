@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -20,9 +21,18 @@ def save_vocab_mapping(
     """Replace the mapping in ``root``. ``capture_id`` is None for a dataset without an id."""
     path = Path(root).expanduser() / VOCAB_MAPPING_FILE
     temporary = path.with_suffix(".pt.tmp")
-    # In the same file as the mapping, so the two are always replaced together.
-    torch.save({"d2t": d2t.cpu(), "t2d": t2d.cpu(), "capture_id": capture_id}, temporary)
-    os.replace(temporary, path)
+    # In the same file as the mapping, so the two are always replaced together. Saved to a path,
+    # torch writes it itself and a full disk raises a RuntimeError; Python's writes raise ENOSPC.
+    data = io.BytesIO()
+    torch.save({"d2t": d2t.cpu(), "t2d": t2d.cpu(), "capture_id": capture_id}, data)
+    try:
+        with open(temporary, "wb") as stream:
+            stream.write(data.getbuffer())
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)  # Gone after the replace; a partial one is not left.
 
 
 def load_vocab_mapping(dataset: OfflineDataset | ShardIndex) -> tuple[torch.Tensor, torch.Tensor]:
