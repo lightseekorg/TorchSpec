@@ -515,7 +515,7 @@ def materialize(
                             raise DiskFullError(
                                 f"No room for {VOCAB_MAPPING_FILE} in {dataset.root}: "
                                 f"{exc.strerror}. The old data is deleted, so free space and run "
-                                "the same command again."
+                                "this one again without --overwrite."
                             ) from exc
                         old.close()  # The savers take the writer locks next.
                         old = None

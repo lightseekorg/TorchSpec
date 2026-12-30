@@ -1013,6 +1013,11 @@ class ShardedCapture:
             )
             full = [f"Node {self._where(home)}: {text}" for home, text in failed.items() if text]
             if full:
+                if self.overwrite:  # Running it again as it is would stop here again.
+                    full.append(
+                        "An overwrite deletes the old data only after this check, and nothing is "
+                        "deleted yet: free space there first."
+                    )
                 raise DiskFullError(" ".join(full))
             seen = _run_on_homes(_count_probes, {home: (home[1], token) for home in homes})
             also_seen = {}

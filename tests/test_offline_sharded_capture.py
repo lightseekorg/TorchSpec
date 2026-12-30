@@ -1761,7 +1761,10 @@ def test_an_overwrite_needs_room_where_it_deletes_old_data(cluster, monkeypatch,
     driver = cluster.capture_dir(cluster.driver).resolve()
     before = cluster.files()
     _record_probes(monkeypatch, lambda root, size: root == driver and size > 0)
-    with pytest.raises(DiskFullError, match="No space left on device for the test"):
+    message = (
+        "No space left on device for the test.* nothing is deleted yet: free space there first"
+    )
+    with pytest.raises(DiskFullError, match=message):
         cluster.capture(overwrite=True)
     assert cluster.files() == before
 
@@ -1786,10 +1789,13 @@ def test_an_overwrite_without_room_for_the_vocab_mapping_says_the_old_data_is_de
     cluster.capture()
     with (
         _no_room_for_the_vocab_mapping(),
-        pytest.raises(DiskFullError, match=r"No room for vocab_mapping\.pt .*old data is deleted"),
+        pytest.raises(
+            DiskFullError,
+            match=r"No room for vocab_mapping\.pt .*old data is deleted.* without --overwrite",
+        ),
     ):
         cluster.capture(overwrite=True)
-    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
+    assert cluster.capture() == {"train": 6, "eval": 2}  # As the error says.
 
 
 def test_a_rerun_of_a_complete_capture_without_room_for_the_vocab_mapping_saves_it_next_time(
