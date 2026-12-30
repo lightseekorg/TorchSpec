@@ -140,7 +140,7 @@ def test_the_optimizer_agrees_with_the_reported_update(warmup):
         assert changed == (status == "applied")
 
 
-def _train(steps, *, delayed=False, save_error=None, checkpoint_dir="/out", save_interval=0):
+def _train(steps, *, delayed=False, save_error=None, save_interval=0, save_per_epoch=False):
     """Run the real loop with trainers that return ``steps``, and give the saved steps."""
     args = SimpleNamespace(
         training_num_nodes=1,
@@ -154,13 +154,24 @@ def _train(steps, *, delayed=False, save_error=None, checkpoint_dir="/out", save
         prefetch_depth=0,
         enable_perf_metrics=False,
         save_interval=save_interval,
-        checkpoint_dir=checkpoint_dir,
-        save_per_epoch=False,
+        checkpoint_dir="/out",
+        save_per_epoch=save_per_epoch,
         max_checkpoints=1,
     )
     saved = []
     reported = [{**metrics, "_metrics_step": n} for n, metrics in enumerate(steps, 1)]
-    results = iter([{}, *reported] if delayed else reported)
+    results = iter(reported)
+    pending = [{}]
+
+    def flush():
+        metrics, pending[0] = pending[0], {}
+        return metrics
+
+    def train(**_):
+        if not delayed:
+            return next(results)
+        metrics, pending[0] = pending[0], next(results)
+        return metrics
 
     def save(step, force_sync=False):
         saved.append(step)
@@ -169,9 +180,9 @@ def _train(steps, *, delayed=False, save_error=None, checkpoint_dir="/out", save
 
     actor = mock.MagicMock()
     actor.get_global_step.remote.return_value = 0
-    actor.train_from_queue.remote.side_effect = lambda **_: next(results)
+    actor.train_from_queue.remote.side_effect = train
     group = mock.MagicMock(_actor_handlers=[actor])
-    group.flush_pending_train_metrics.side_effect = lambda: [next(results, {})]
+    group.flush_pending_train_metrics.side_effect = lambda: [flush()]
     group.save_model.side_effect = save
     controller = mock.MagicMock()
     controller.get_full_status.remote.return_value = {
@@ -237,6 +248,20 @@ def test_the_last_delayed_step_is_checked_before_the_final_checkpoint():
     run = _train([_metrics(supervised_tokens=0)], delayed=True)
     assert "supervised_tokens is 0" in str(run.error)
     assert run.saved == []
+
+
+@pytest.mark.parametrize("when", [{"save_interval": 1}, {"save_per_epoch": True}])
+def test_a_delayed_step_is_checked_before_a_save_rotates_checkpoints(when):
+    run = _train([_metrics(grad_norm=NAN)], delayed=True, **when)
+    assert "before any step" in str(run.error)
+    assert run.saved == [] and run.rotations == 0
+
+
+def test_a_flush_before_each_save_checks_every_delayed_step():
+    steps = [_metrics(), _metrics(), *[_metrics(grad_norm=NAN)] * 3]
+    run = _train(steps, delayed=True, save_interval=2)
+    assert "Stopped at step 5, after 3 bad steps" in str(run.error)
+    assert run.saved == [2, 4, 5]
 
 
 def test_a_failed_save_does_not_hide_why_the_run_stopped():

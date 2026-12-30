@@ -323,6 +323,23 @@ def training_loop(
                 _save_before_stopping(completed_steps, train_group)
             raise
 
+    def flush_metrics() -> None:
+        """Check the last step before a save, as Eagle3 reports each step one step later."""
+        results = train_group.flush_pending_train_metrics()
+        if not isinstance(results, (list, tuple)) or not results or not results[0]:
+            return
+        metrics = results[0]
+        step = int(metrics.pop("_metrics_step", completed_steps))
+        metrics["train/step"] = step
+        metrics["inference/step"] = completed_steps
+        if enable_perf and previous_dispatch_wait is not None:
+            metrics["perf/dispatch_wait"] = previous_dispatch_wait
+            step_time = metrics.get("perf/step_time", 0)
+            if step_time > 0:
+                metrics["perf/train_capacity"] = args.global_batch_size / step_time
+        _write_training_metrics(metrics, step, completed_steps)
+        check_step(step, metrics)
+
     completed_steps = start_step
     current_epoch = completed_steps // steps_per_epoch + 1
     steps_in_current_epoch = completed_steps % steps_per_epoch
@@ -398,6 +415,7 @@ def training_loop(
                                 start_step,
                                 last_saved_step,
                             ):
+                                flush_metrics()
                                 try:
                                     _save_final_checkpoint(
                                         args,
@@ -547,6 +565,7 @@ def training_loop(
             progress.update(1)
 
             if _is_save_interval_step(completed_steps, args.save_interval):
+                flush_metrics()
                 eval_metrics = evaluate(completed_steps)
                 logger.info(f"Saving checkpoint at step {completed_steps}...")
                 train_group.save_model(completed_steps)
@@ -572,6 +591,7 @@ def training_loop(
                     and args.checkpoint_dir
                     and last_saved_step != completed_steps
                 ):
+                    flush_metrics()
                     eval_metrics = evaluate(completed_steps)
                     logger.info(
                         f"Saving checkpoint at end of epoch {current_epoch} "
@@ -603,21 +623,7 @@ def training_loop(
         # Inner while broke (max steps reached during reload), break outer loop
         break
 
-    final_train_results = train_group.flush_pending_train_metrics()
-    if not isinstance(final_train_results, (list, tuple)):
-        final_train_results = []
-    final_metrics = final_train_results[0] if final_train_results and final_train_results[0] else {}
-    if final_metrics:
-        final_metric_step = int(final_metrics.pop("_metrics_step", completed_steps))
-        final_metrics["train/step"] = final_metric_step
-        final_metrics["inference/step"] = completed_steps
-        if enable_perf and previous_dispatch_wait is not None:
-            final_metrics["perf/dispatch_wait"] = previous_dispatch_wait
-            step_time = final_metrics.get("perf/step_time", 0)
-            if step_time > 0:
-                final_metrics["perf/train_capacity"] = args.global_batch_size / step_time
-        _write_training_metrics(final_metrics, final_metric_step, completed_steps)
-        check_step(final_metric_step, final_metrics)
+    flush_metrics()
     gate.finish()
 
     progress.close()
