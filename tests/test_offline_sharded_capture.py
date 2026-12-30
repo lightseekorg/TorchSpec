@@ -1763,6 +1763,69 @@ def test_an_overwrite_needs_no_room_where_it_deletes_the_old_data_first(cluster,
     assert sizes and set(sizes.values()) == {0}
 
 
+@pytest.mark.parametrize("storage", ["pt", "segment"])
+def test_an_overwrite_needs_room_where_it_deletes_only_a_plan_and_an_index(
+    cluster, monkeypatch, storage
+):
+    """A few KiB freed need not let the capture write there: it stops before deleting anything."""
+    listed = {"offline_storage_node_ips": ["10.0.0.3"]}  # The driver stores no samples.
+    cluster.capture(storage=storage, args=listed)
+    driver = cluster.capture_dir(cluster.driver).resolve()
+    before = cluster.files()
+    _record_probes(monkeypatch, lambda root, size: root == driver and size > 0)
+    with pytest.raises(DiskFullError, match="No space left on device for the test"):
+        cluster.capture(storage=storage, args=listed, overwrite=True)
+    assert cluster.files() == before
+
+
+def test_an_overwrite_without_room_for_the_vocab_mapping_says_the_old_data_is_deleted(cluster):
+    cluster.draft_vocab_size = 5
+    cluster.capture()
+    with (
+        _no_room_for_the_vocab_mapping(),
+        pytest.raises(DiskFullError, match=r"No room for vocab_mapping\.pt .*old data is deleted"),
+    ):
+        cluster.capture(overwrite=True)
+    assert cluster.capture(overwrite=True) == {"train": 6, "eval": 2}
+
+
+def test_a_rerun_of_a_complete_capture_without_room_for_the_vocab_mapping_needs_no_inference(
+    cluster,
+):
+    cluster.draft_vocab_size = 5
+    cluster.capture()
+    cluster.inferred.clear()
+    with (
+        _no_room_for_the_vocab_mapping(),
+        pytest.raises(
+            DiskFullError, match=r"all 8 samples are saved .*needs no inference"
+        ) as error,
+    ):
+        cluster.capture()
+    assert "To capture the rest" not in str(error.value)
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert not cluster.inferred
+
+
+def test_a_shard_whose_shard_json_does_not_fit_publishes_on_the_next_run(cluster, monkeypatch):
+    """On a node other than the driver: the report comes back through Ray."""
+    write, other = sharded_capture.write_shard, cluster.disk("n3").resolve()
+
+    def no_room(dataset, shard_id):
+        if dataset.root.resolve().is_relative_to(other):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return write(dataset, shard_id)
+
+    monkeypatch.setattr(sharded_capture, "write_shard", no_room)
+    message = r"all 8 samples are saved .*not published\. .*10\.0\.0\.3 has no room for shard\.json"
+    with pytest.raises(DiskFullError, match=message):
+        cluster.capture()
+    monkeypatch.setattr(sharded_capture, "write_shard", write)
+    cluster.inferred.clear()
+    assert cluster.capture() == {"train": 6, "eval": 2}
+    assert not cluster.inferred
+
+
 def test_a_new_plan_that_does_not_fit_keeps_the_published_files(tmp_path, monkeypatch):
     for name in (SHARD_INDEX_FILE, SHARD_FILE):  # A published shard, with the capture's index.
         (tmp_path / name).write_text("{}")

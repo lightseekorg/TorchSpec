@@ -99,6 +99,10 @@ def _save_vocab_mapping(
     save_vocab_mapping(dataset.root, *mapping, capture_id)
 
 
+class NoRoomForVocabMapping(DiskFullError):
+    """The vocab mapping did not fit, on a run that kept the samples already saved."""
+
+
 def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullError:
     saved = sum(len(dataset.ids(split) & ids.keys()) for split, ids in input_digests.items())
     total = sum(len(ids) for ids in input_digests.values())
@@ -109,6 +113,11 @@ def _disk_full_report(dataset, input_digests, exc: DiskFullError) -> DiskFullErr
             f"The disk is full: all {total} samples are saved in {dataset.root}, but the capture "
             f"is not published. {reason} Free space, then run the same command again without "
             "--overwrite: it publishes the capture without inference."
+        )
+    if saved == total and isinstance(reason, NoRoomForVocabMapping):
+        return DiskFullError(
+            f"The disk is full: all {total} samples are saved in {dataset.root}. {reason} Free "
+            "space, then run the same command again without --overwrite: it needs no inference."
         )
     return DiskFullError(
         f"The disk is full: {saved} of {total} samples are saved in {dataset.root}. {reason} "
@@ -393,8 +402,10 @@ def materialize(
             except OSError as exc:
                 if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
                     raise
-                # A sharded resume has withdrawn the old index by now; the next run publishes.
-                no_room = DiskFullError(f"No room for {VOCAB_MAPPING_FILE}: {exc.strerror}.")
+                # A sharded resume may have withdrawn the old index by now; the next run publishes.
+                no_room = NoRoomForVocabMapping(
+                    f"No room for {VOCAB_MAPPING_FILE}: {exc.strerror}."
+                )
                 raise _disk_full_report(dataset, input_digests, no_room) from exc
         # A shard can only drop samples it holds itself, so a sharded resume always skips them.
         if old is None and (sharded or dataset.storage == "segment"):
@@ -496,7 +507,16 @@ def materialize(
                         else:
                             new_bytes = ray.get(saver.receive_from_queue.remote(split))
                             dataset = _replace_old_dataset(old, options, new_bytes)
-                        _save_vocab_mapping(dataset, vocab_mapping)
+                        try:
+                            _save_vocab_mapping(dataset, vocab_mapping)
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                                raise
+                            raise DiskFullError(
+                                f"No room for {VOCAB_MAPPING_FILE} in {dataset.root}: "
+                                f"{exc.strerror}. The old data is deleted, so free space and run "
+                                "the same command again."
+                            ) from exc
                         old.close()  # The savers take the writer locks next.
                         old = None
                         logger.info(
