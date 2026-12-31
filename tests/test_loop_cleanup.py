@@ -261,6 +261,8 @@ def _run_mock_training_loop(
     save_interval=0,
     save_error=None,
     eval_scores=None,
+    pending_metrics=None,
+    step_metrics=None,
     **training,
 ):
     args = SimpleNamespace(
@@ -311,11 +313,12 @@ def _run_mock_training_loop(
 
     actor = mock.MagicMock()
     actor.get_global_step.remote.return_value = start_step
+    reported = iter(step_metrics or ())
 
     def train(*, step, num_batches):
         assert num_batches == 1
         events.append(f"train:{step}")
-        return {}
+        return next(reported, {})
 
     actor.train_from_queue.remote.side_effect = train
     train_group = mock.MagicMock()
@@ -328,6 +331,8 @@ def _run_mock_training_loop(
             raise save_error
 
     train_group.save_model.side_effect = save
+    if pending_metrics is not None:
+        train_group.flush_pending_train_metrics.side_effect = [[pending_metrics]]
     scores = iter(eval_scores or ())
 
     def run_eval():
@@ -888,6 +893,68 @@ def test_a_failed_save_does_not_hide_why_training_stops(tmp_path):
             save_error=RuntimeError("disk full"),
         )
     assert inference.saved_steps == [1]
+
+
+def _step(step, grad_norm=1.0):
+    return {
+        "train/avg_loss": 1.0,
+        "train/grad_norm": grad_norm,
+        "train/step_lr": 1e-4,
+        "train/supervised_tokens": 8,
+        "_metrics_step": step,
+    }
+
+
+@pytest.mark.parametrize(
+    ("bad_steps", "trained", "saved_steps", "rotations", "stopped"),
+    [(1, False, [], [], True), (2, True, [3], [0], False), (10, True, [11], [], True)],
+    ids=["never-trained", "below-the-limit", "at-the-limit"],
+)
+def test_an_unhealthy_last_step_does_not_hide_why_training_stops(
+    tmp_path, bad_steps, trained, saved_steps, rotations, stopped
+):
+    steps = [_step(1)] if trained else []
+    steps += [_step(len(steps) + n, grad_norm=float("nan")) for n in range(1, bad_steps + 1)]
+    inference = _Inference([4 * len(steps), 0, 0])
+    with (
+        mock.patch.object(loop.logger, "exception") as failed_save,
+        mock.patch.object(loop.logger, "error") as unhealthy,
+        mock.patch.object(loop, "update_checkpoint_eval_meta", return_value=0.0),
+        mock.patch.object(loop, "_cleanup_old_checkpoints", return_value=0.0) as rotate,
+        pytest.raises(RuntimeError, match=f"after step {len(steps)}.*produced no new samples"),
+    ):
+        _train_with(
+            inference,
+            num_steps=20,
+            checkpoint_dir=str(tmp_path),
+            max_checkpoints=1,
+            step_metrics=[{}, *steps[:-1]],
+            pending_metrics=steps[-1],
+        )
+    assert inference.saved_steps == saved_steps
+    assert [call.args[1] for call in rotate.call_args_list] == rotations
+    failed_save.assert_not_called()
+    # The skill's grep looks for the class name.
+    assert ["TrainingUnhealthy" in call.args[0] for call in unhealthy.call_args_list] == (
+        [True] if stopped else []
+    )
+
+
+@pytest.mark.parametrize("grad_norm", [1.0, float("nan")], ids=["saved", "skipped"])
+def test_each_due_step_is_evaluated_once_even_if_its_save_is_skipped(tmp_path, grad_norm):
+    inference = _Inference([8])
+    events = _train_with(
+        inference,
+        start_step=3,
+        num_steps=2,
+        checkpoint_dir=str(tmp_path),
+        save_interval=1,
+        eval_scores=[3.0] * 5,
+        step_metrics=[_step(4, grad_norm), _step(5, grad_norm)],
+    )
+    assert inference.saved_steps == ([4, 5] if grad_norm == 1.0 else [])
+    after_training = events[events.index("train:3") :]
+    assert after_training == ["train:3", "eval", "train:4", "eval"]
 
 
 def test_a_failed_eval_does_not_lose_the_final_checkpoint(tmp_path):

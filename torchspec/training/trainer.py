@@ -75,6 +75,7 @@ class DeferredTrainMetrics:
         default_factory=list
     )
     step_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
+    step_lr: Optional[float] = None
 
     def finalize(self) -> dict:
         if self.step_events is not None:
@@ -84,6 +85,7 @@ class DeferredTrainMetrics:
 
         metrics = self.finalize_values(self.cpu_values.tolist())
         metrics["_metrics_step"] = self.metric_step
+        metrics["train/step_lr"] = self.step_lr
 
         if self.step_events is not None:
             metrics["perf/step_time"] = (
@@ -127,6 +129,7 @@ class Trainer(abc.ABC):
         self.draft_model = None
         self.optimizer: Optional[BF16Optimizer] = None
         self.lr_scheduler = None
+        self.checkpoint_source = "none"
         self.data_fetcher: Optional[MooncakeDataFetcher] = None
         self.train_queue = None
         self.mooncake_store: Optional[EagleMooncakeStore] = None
@@ -429,6 +432,7 @@ class Trainer(abc.ABC):
 
         all_step_metrics: list[dict] = []
         grad_norm = None
+        step_lr = None
 
         perf = self._enable_perf_metrics
         if perf:
@@ -476,6 +480,8 @@ class Trainer(abc.ABC):
                 _evt_opt_s = torch.cuda.Event(enable_timing=True)
                 _evt_opt_e = torch.cuda.Event(enable_timing=True)
                 _evt_opt_s.record()
+                # The step also advances the schedule, so afterwards this is the next step's rate.
+                step_lr = self.optimizer.get_learning_rate()
                 grad_norm = self.optimizer.step()
                 _evt_opt_e.record()
                 step_metrics["_opt_events"] = (_evt_opt_s, _evt_opt_e)
@@ -489,6 +495,13 @@ class Trainer(abc.ABC):
             if perf:
                 t_data_start = time.time()
 
+        if len(all_step_metrics) < num_batches:
+            # The queue does not recover, so another step would wait for data forever.
+            raise RuntimeError(
+                f"The training data ended after {len(all_step_metrics)} of {num_batches} batches of "
+                f"step {step + 1}, so its optimizer step did not run"
+            )
+
         self.global_step += 1
 
         if all_step_metrics:
@@ -496,6 +509,10 @@ class Trainer(abc.ABC):
             self._balance_moe_load(step)
 
         metrics = self._aggregate_metrics(all_step_metrics, step, grad_norm=grad_norm)
+        if isinstance(metrics, DeferredTrainMetrics):
+            metrics.step_lr = step_lr
+        else:
+            metrics["train/step_lr"] = step_lr
         if perf:
             optimizer_events = []
             for m in all_step_metrics:

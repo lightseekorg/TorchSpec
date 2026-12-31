@@ -55,6 +55,7 @@ except ImportError:  # A machine without CUDA.
 from torchspec.offline import generate  # noqa: E402
 from torchspec.training import checkpoint  # noqa: E402
 from torchspec.training import trainer as base_trainer  # noqa: E402
+from torchspec.training.data_fetcher import PrefetchedDataFetcher  # noqa: E402
 from torchspec.training.deepseek_v41_trainer import DeepseekV41DSparkTrainer  # noqa: E402
 from torchspec.training.trainer_actor import _trainer_class_for_config  # noqa: E402
 from torchspec.utils import distributed  # noqa: E402
@@ -592,3 +593,35 @@ def test_two_ranks_train_like_one(inputs):
     # The weights differ by the rounding of the first step.
     for key in ("eval/avg_loss", "eval/accept_len", "eval/max_expert_share_0"):
         assert two_metrics[key] == pytest.approx(one_metrics[key], rel=0.05), key
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_a_step_reports_the_learning_rate_that_it_used(inputs, cpu, deferred):
+    trainer = _trainer(_args(inputs))
+    assert trainer.checkpoint_source == f"{trainer.args.target_model_path} (weights only)"
+    trainer.lr_scheduler.warmup_steps = 2
+    trainer.lr_scheduler.step(0)
+    if deferred:  # As Eagle3 does on a GPU.
+        trainer._aggregate_metrics = lambda *_, **__: base_trainer.DeferredTrainMetrics(
+            cpu_values=torch.ones(1),
+            source_values=torch.ones(1),
+            ready_event=mock.Mock(),
+            metric_step=1,
+            finalize_values=lambda values: {"train/avg_loss": values[0]},
+        )
+    rates = []
+    for step in range(2):
+        metrics = _update(trainer, step)
+        rates.append((metrics.finalize() if deferred else metrics)["train/step_lr"])
+    assert rates == [0, trainer.args.learning_rate / 2]
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+@pytest.mark.parametrize("available", [0, 1])
+def test_a_step_whose_data_ends_early_fails_at_once(inputs, cpu, available, prefetch):
+    trainer = _trainer(_args(inputs))
+    batches = [trainer._eval_collator([_sample(n, 100)]) for n in range(available)]
+    trainer.data_fetcher = PrefetchedDataFetcher(batches) if prefetch else batches
+    with pytest.raises(RuntimeError, match=f"ended after {available} of 2 batches of step 1"):
+        trainer.train_from_queue(step=0, num_batches=2)
+    assert trainer.global_step == 0

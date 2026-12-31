@@ -12,6 +12,7 @@ import math
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -741,6 +742,33 @@ class TestBlockAcceptCounts(unittest.TestCase):
         for j in range(1, 3):
             self.assertLessEqual(reached[j + 1].item(), passed[j].item())
             self.assertLessEqual(passed[j].item(), reached[j].item())
+
+
+class TestDFlashTrainerInitialDraft(unittest.TestCase):
+    def test_the_trainer_reports_the_draft_that_it_starts_from(self):
+        from torchspec.training import dflash_trainer
+
+        trainer = object.__new__(dflash_trainer.DFlashTrainer)
+        trainer.args = SimpleNamespace(initial_draft_model_path="/drafts/published")
+        trainer.checkpoint_source = "none"
+        trainer.num_target_layers = trainer.dp_rank = 0
+        trainer.dp_mesh = trainer.fsdp_cpu_offload = None
+        trainer._get_init_weight_context_manager = lambda: nullcontext
+        trainer._build_draft_model = trainer._build_training_wrapper = mock.MagicMock()
+        with (
+            mock.patch.object(dflash_trainer, "dist") as dist,
+            mock.patch.object(dflash_trainer, "get_gloo_group"),
+            mock.patch.object(dflash_trainer, "apply_fsdp2"),
+            mock.patch.object(dflash_trainer, "fsdp2_load_full_state_dict"),
+            mock.patch.object(
+                dflash_trainer.checkpoint,
+                "load_initial_dflash_weights",
+                return_value="/drafts/published",
+            ),
+        ):
+            dist.get_rank.return_value = 0
+            trainer._build_sharded_model(_make_config(), "/target")
+        self.assertEqual(trainer.checkpoint_source, "/drafts/published (weights only)")
 
 
 class TestDFlashTrainerAggregation(unittest.TestCase):
