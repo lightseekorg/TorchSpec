@@ -406,6 +406,68 @@ def _drop_stale_multimodal_masks(
             )
 
 
+def _tokenized_cache_path(args, renderer_name, smg_fingerprint="", smg_options=None) -> str:
+    """Where ``load_conversation_dataset`` keeps the tokenized samples of ``args``."""
+    chat_template_name = getattr(args, "chat_template", None)
+    custom_template = TEMPLATE_REGISTRY.get(chat_template_name) if not renderer_name else None
+    dataset_name = os.path.basename(args.train_data_path)
+    file_stat = ""
+    if os.path.isfile(args.train_data_path):
+        st = os.stat(args.train_data_path)
+        file_stat = f"-{st.st_size}-{st.st_mtime}"
+    elif is_local_data_path(args.train_data_path) and os.path.isdir(
+        os.path.expanduser(args.train_data_path)
+    ):
+        file_stat = _directory_cache_stat(os.path.expanduser(args.train_data_path))
+    last_turn_loss_only_flag = getattr(args, "last_turn_loss_only", False)
+    train_with_decode = getattr(args, "train_with_decode", False)
+    min_loss_tokens_val = getattr(args, "min_loss_tokens", 0)
+    if renderer_name == "smg-kimi-k3":
+        renderer_version = SmgK3Renderer.CACHE_VERSION
+    elif renderer_name == "smg":
+        renderer_version = SmgRenderer.CACHE_VERSION
+    elif renderer_name:
+        renderer_version = RENDERER_REGISTRY.cache_version(renderer_name)
+    else:
+        renderer_version = None
+    cache_params = (
+        f"{dataset_name}-{args.train_data_path}{file_stat}-{args.target_model_path}"
+        f"-{args.max_seq_length}-template={chat_template_name}-renderer={renderer_name}"
+        f"-renderer-version={renderer_version}-ltlo={last_turn_loss_only_flag}"
+        f"-defer={getattr(args, 'defer_tokenization', False)}-decode={train_with_decode}"
+        f"-mlt={min_loss_tokens_val}"
+    )
+    if last_turn_loss_only_flag == "auto":
+        cache_params += f"-thinking-policy={THINKING_POLICY_CACHE_VERSION}"
+    if renderer_name in ("smg", "smg-kimi-k3"):
+        cache_params += f"-smg={smg_fingerprint}-{json.dumps(smg_options, sort_keys=True)}"
+        if renderer_name == "smg":
+            cache_params += (
+                f"-supervision={TEMPLATE_REGISTRY.get(chat_template_name).model_dump_json()}"
+            )
+    elif custom_template is not None and custom_template.parser_type == "kimi-k25":
+        cache_params += f"-kimi-k25-parser={KimiK25Parser.CACHE_VERSION}"
+    cache_key = hashlib.md5(cache_params.encode()).hexdigest()
+    cache_dir = os.path.join(getattr(args, "cache_dir", "./cache"), "tokenized_dataset")
+    return os.path.join(cache_dir, f"{cache_key}.pt")
+
+
+def needs_target_tokenizer(args) -> bool:
+    """Whether ``load_conversation_dataset`` would load the target's tokenizer for ``args``."""
+    if _is_pretokenized_dataset(load_hf_dataset(args.train_data_path), args.prompt_key):
+        return False
+    renderer_name = effective_renderer(args)
+    if renderer_name in ("smg", "smg-kimi-k3"):  # Its cache key includes the tokenizer files.
+        return True
+    if renderer_name:
+        known = renderer_name in RENDERER_REGISTRY.get_all_renderer_names()
+    else:
+        known = args.chat_template in TEMPLATE_REGISTRY.get_all_template_names()
+    if not known:
+        return True  # There is no cache of it.
+    return not os.path.exists(_tokenized_cache_path(args, renderer_name))
+
+
 def load_conversation_dataset(args):
     """Load conversation dataset and optionally tokenize for training.
 
@@ -501,46 +563,9 @@ def load_conversation_dataset(args):
 
     custom_template = TEMPLATE_REGISTRY.get(chat_template_name) if not renderer_name else None
 
-    dataset_name = os.path.basename(args.train_data_path)
-    file_stat = ""
-    if os.path.isfile(args.train_data_path):
-        st = os.stat(args.train_data_path)
-        file_stat = f"-{st.st_size}-{st.st_mtime}"
-    elif is_local_data_path(args.train_data_path) and os.path.isdir(
-        os.path.expanduser(args.train_data_path)
-    ):
-        file_stat = _directory_cache_stat(os.path.expanduser(args.train_data_path))
+    cache_path = _tokenized_cache_path(args, renderer_name, smg_fingerprint, smg_options)
     last_turn_loss_only_flag = getattr(args, "last_turn_loss_only", False)
     train_with_decode = getattr(args, "train_with_decode", False)
-    min_loss_tokens_val = getattr(args, "min_loss_tokens", 0)
-    if renderer_name == "smg-kimi-k3":
-        renderer_version = SmgK3Renderer.CACHE_VERSION
-    elif renderer_name == "smg":
-        renderer_version = SmgRenderer.CACHE_VERSION
-    elif renderer_name:
-        renderer_version = RENDERER_REGISTRY.cache_version(renderer_name)
-    else:
-        renderer_version = None
-    cache_params = (
-        f"{dataset_name}-{args.train_data_path}{file_stat}-{args.target_model_path}"
-        f"-{max_length}-template={chat_template_name}-renderer={renderer_name}"
-        f"-renderer-version={renderer_version}-ltlo={last_turn_loss_only_flag}"
-        f"-defer={defer_tokenization}-decode={train_with_decode}"
-        f"-mlt={min_loss_tokens_val}"
-    )
-    if last_turn_loss_only_flag == "auto":
-        cache_params += f"-thinking-policy={THINKING_POLICY_CACHE_VERSION}"
-    if renderer_name in ("smg", "smg-kimi-k3"):
-        cache_params += f"-smg={smg_fingerprint}-{json.dumps(smg_options, sort_keys=True)}"
-        if renderer_name == "smg":
-            cache_params += (
-                f"-supervision={TEMPLATE_REGISTRY.get(chat_template_name).model_dump_json()}"
-            )
-    elif custom_template is not None and custom_template.parser_type == "kimi-k25":
-        cache_params += f"-kimi-k25-parser={KimiK25Parser.CACHE_VERSION}"
-    cache_key = hashlib.md5(cache_params.encode()).hexdigest()
-    cache_dir = os.path.join(getattr(args, "cache_dir", "./cache"), "tokenized_dataset")
-    cache_path = os.path.join(cache_dir, f"{cache_key}.pt")
 
     dynamic_loss_mask = getattr(args, "dynamic_loss_mask", False)
 
@@ -727,7 +752,7 @@ def load_conversation_dataset(args):
             "opening <think> in the data (or verify the chat template) before training."
         )
 
-    os.makedirs(cache_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     torch.save(prompts, cache_path)
     logger.info(f"Saved {len(prompts)} samples to cache: {cache_path}")
 

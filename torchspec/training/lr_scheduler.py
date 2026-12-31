@@ -330,6 +330,47 @@ def validate_wsd_decay_config(args, *, prefer_dflash_keys: bool) -> None:
         )
 
 
+def validate_lr_config(args, *, prefer_dflash_keys: bool) -> None:
+    """Check the learning rate settings that the scheduler would refuse after startup."""
+    if args.lr_decay_style not in VALID_DECAY_STYLES:
+        raise ValueError(
+            f"training.lr_decay_style must be one of {', '.join(VALID_DECAY_STYLES)}, "
+            f"got {args.lr_decay_style!r}"
+        )
+    if not 0.0 <= args.min_lr <= args.learning_rate:
+        raise ValueError(
+            f"training.min_lr must be in [0, training.learning_rate] ([0, {args.learning_rate}]), "
+            f"got {args.min_lr}"
+        )
+    warmup = args.warmup_ratio
+    if not 0.0 <= warmup < 1.0:
+        raise ValueError(f"training.warmup_ratio must be in [0, 1), got {warmup}")
+
+    # num_epochs decides the length of a run without num_train_steps.
+    length_key = "num_epochs" if args.num_train_steps is None else "num_train_steps"
+    for key in ("lr_total_steps", length_key):
+        value = getattr(args, key)
+        if value is not None and value <= 0:
+            raise ValueError(f"training.{key} must be positive, got {value}")
+    if args.lr_decay_style != "WSD":
+        return
+    validate_wsd_decay_config(args, prefer_dflash_keys=prefer_dflash_keys)
+    settings = _wsd_decay_settings(args, prefer_dflash_keys)
+    total_steps = args.num_train_steps if args.lr_total_steps is None else args.lr_total_steps
+    if total_steps is not None:
+        decay_steps, _ = resolve_wsd_decay_params(
+            args, total_steps, prefer_dflash_keys=prefer_dflash_keys
+        )
+        fits = int(warmup * total_steps) + decay_steps <= total_steps
+    else:  # The dataset size decides the steps.
+        fits = warmup + settings.ratio <= 1.0
+    if not fits:
+        raise ValueError(
+            f"training.warmup_ratio ({warmup}) and training.{settings.ratio_key} "
+            f"({settings.ratio}) must not sum to more than 1"
+        )
+
+
 def resolve_wsd_decay_params(
     args,
     total_steps: Optional[int],
