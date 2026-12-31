@@ -1491,6 +1491,9 @@ WSD = ("training.lr_decay_style=WSD", "training.wsd_decay_ratio=0.2")
         (["training.min_lr=1.0"], "min_lr must be in"),
         (["training.min_lr=-1e-6"], "min_lr must be in"),
         (["training.lr_decay_style=cosin"], "lr_decay_style must be one of"),
+        (["training.lr_total_steps=0"], "lr_total_steps must be positive"),
+        (["training.num_train_steps=0"], "num_train_steps must be positive"),
+        (["training.num_train_steps=-1", WSD[0]], "num_train_steps must be positive"),
     ],
 )
 def test_preflight_rejects_learning_rates_that_the_scheduler_refuses(recipe, settings, message):

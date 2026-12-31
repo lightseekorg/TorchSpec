@@ -346,14 +346,15 @@ def validate_lr_config(args, *, prefer_dflash_keys: bool) -> None:
     if not 0.0 <= warmup < 1.0:
         raise ValueError(f"training.warmup_ratio must be in [0, 1), got {warmup}")
 
-    total_steps = args.lr_total_steps
-    if args.lr_decay_style != "WSD" or (total_steps is not None and total_steps <= 0):
+    steps_key = "num_train_steps" if args.lr_total_steps is None else "lr_total_steps"
+    total_steps = getattr(args, steps_key)
+    if total_steps is not None and total_steps <= 0:
+        raise ValueError(f"training.{steps_key} must be positive, got {total_steps}")
+    if args.lr_decay_style != "WSD":
         return
     validate_wsd_decay_config(args, prefer_dflash_keys=prefer_dflash_keys)
     settings = _wsd_decay_settings(args, prefer_dflash_keys)
-    if total_steps is None:
-        total_steps = args.num_train_steps
-    if total_steps:
+    if total_steps is not None:
         decay_steps, _ = resolve_wsd_decay_params(
             args, total_steps, prefer_dflash_keys=prefer_dflash_keys
         )
