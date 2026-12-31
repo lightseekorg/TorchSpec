@@ -1616,6 +1616,9 @@ def test_a_missing_target_is_a_warning_if_this_node_may_not_need_it(pretokenized
     [
         ["dataset.train_data_path={rows}", "dataset.eval_data_path={samples}"],
         ["dataset.defer_tokenization=true"],  # Formatting loads the tokenizer too.
+        ["dataset.rendering_backend=huggingface", "dataset.chat_template=unknown"],
+        ["dataset.rendering_backend=huggingface", "dataset.chat_template=null"],
+        ["dataset.renderer=unknown"],
     ],
 )
 def test_a_missing_target_is_an_error_if_this_node_tokenizes_any_data(pretokenized, settings):

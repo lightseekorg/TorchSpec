@@ -459,8 +459,12 @@ def needs_target_tokenizer(args) -> bool:
     renderer_name = effective_renderer(args)
     if renderer_name in ("smg", "smg-kimi-k3"):  # Its cache key includes the tokenizer files.
         return True
-    if not renderer_name and not args.chat_template:
-        return True  # The loader refuses this config.
+    if renderer_name:
+        known = renderer_name in RENDERER_REGISTRY.get_all_renderer_names()
+    else:
+        known = args.chat_template in TEMPLATE_REGISTRY.get_all_template_names()
+    if not known:
+        return True  # There is no cache of it.
     return not os.path.exists(_tokenized_cache_path(args, renderer_name))
 
 
