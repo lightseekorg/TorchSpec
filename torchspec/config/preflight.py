@@ -49,7 +49,12 @@ from torchspec.config.train_config import (
     load_config,
 )
 from torchspec.config.utils import generate_draft_model_config
-from torchspec.data.utils import is_local_data_path, local_directory_data_files
+from torchspec.data.dataset import _is_pretokenized_dataset
+from torchspec.data.utils import (
+    is_local_data_path,
+    load_hf_dataset,
+    local_directory_data_files,
+)
 from torchspec.models.draft.auto import AutoDraftModelConfig
 from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
@@ -1221,42 +1226,54 @@ def validate_collapse_limits(args: argparse.Namespace, draft_config: Any) -> Non
         raise ValueError("training.max_expert_share is only for the DeepSeek V4.1 draft")
 
 
+def _driver_needs_target(args: argparse.Namespace) -> bool:
+    """Whether the controller, which runs on this node, surely loads the target's tokenizer."""
+    if args.inference_engine_type == "offline":
+        return False
+    for path, prompt_key in (
+        (args.train_data_path, args.prompt_key),
+        (args.eval_data_path, args.eval_prompt_key or args.prompt_key),
+    ):
+        # Pretokenized rows need no tokenizer. A Hugging Face dataset is not looked up.
+        if path and is_local_data_path(path):
+            if not _is_pretokenized_dataset(load_hf_dataset(path), prompt_key):
+                return True
+    return False
+
+
 def validate_local_paths(args: argparse.Namespace) -> list[str]:
     """Refuse a local model or dataset that this node needs and lacks; return warnings.
 
     Hugging Face ids are not looked up.
     """
-    warnings = []
-    offline = args.inference_engine_type == "offline"
+    if args.inference_engine_type != "offline":  # Replay reads inference.offline.data_path.
+        if not args.train_data_path:
+            raise ValueError("dataset.train_data_path is not set")
+        for name in ("train_data_path", "eval_data_path"):
+            value = getattr(args, name)
+            if not value or not is_local_data_path(value):
+                continue
+            path = Path(value).expanduser()
+            if not path.exists():
+                raise FileNotFoundError(f"dataset.{name} does not exist: {path}")
+            if path.is_dir():
+                try:
+                    local_directory_data_files(str(path))
+                except ValueError as e:
+                    raise ValueError(f"dataset.{name}: {e}") from e
+
     target = args.target_model_path
     if not target:
         raise ValueError("model.target_model_path is not set")
     # A Hugging Face id is "name" or "owner/name".
-    if (target.startswith((".", "/", "~")) or target.count("/") > 1) and not Path(target).is_dir():
-        hint = " (~ is not expanded here)" if target.startswith("~") else ""
-        message = f"model.target_model_path is not a directory: {target}{hint}"
-        # The controller tokenizes on this node. Without that, only the GPU nodes read the target.
-        if not (offline or args.defer_tokenization):
-            raise FileNotFoundError(message)
-        warnings.append(f"{message}. The GPU nodes need it.")
-
-    if offline:
-        return warnings  # Replay reads its samples from inference.offline.data_path.
-    if not args.train_data_path:
-        raise ValueError("dataset.train_data_path is not set")
-    for name in ("train_data_path", "eval_data_path"):
-        value = getattr(args, name)
-        if not value or not is_local_data_path(value):
-            continue
-        path = Path(value).expanduser()
-        if not path.exists():
-            raise FileNotFoundError(f"dataset.{name} does not exist: {path}")
-        if path.is_dir():
-            try:
-                local_directory_data_files(str(path))
-            except ValueError as e:
-                raise ValueError(f"dataset.{name}: {e}") from e
-    return warnings
+    is_local = target.startswith((".", "/", "~")) or target.count("/") > 1
+    if not is_local or Path(target).is_dir():
+        return []
+    hint = " (~ is not expanded here)" if target.startswith("~") else ""
+    message = f"model.target_model_path is not a directory: {target}{hint}"
+    if _driver_needs_target(args):
+        raise FileNotFoundError(message)
+    return [f"{message}. The GPU nodes need it."]
 
 
 def validate_eagle3_config(args: argparse.Namespace) -> None:

@@ -1563,37 +1563,46 @@ def test_preflight_accepts_hugging_face_targets_without_looking_them_up(tmp_path
         _check("model.target_model_path=''")
 
 
-def test_offline_replay_does_not_need_the_dataset_paths(tmp_path):
+def test_offline_replay_does_not_need_the_dataset_paths_or_a_target_on_this_node(tmp_path):
     args = SimpleNamespace(
         target_model_path=str(tmp_path),
         inference_engine_type="offline",
-        defer_tokenization=False,
         train_data_path="",
         eval_data_path="/missing/eval.jsonl",
     )
     assert validate_local_paths(args) == []
+    args.target_model_path = "/missing"
+    assert len(validate_local_paths(args)) == 1
 
 
-@pytest.mark.parametrize(("engine", "defer"), [("offline", False), ("vllm", True)])
-def test_a_missing_target_that_only_the_gpu_nodes_read_is_a_warning(engine, defer):
-    args = SimpleNamespace(
-        target_model_path="/missing",
-        inference_engine_type=engine,
-        defer_tokenization=defer,
-        train_data_path=str(SAMPLES),
-        eval_data_path=None,
-    )
-    (warning,) = validate_local_paths(args)
-    assert "target_model_path is not a directory: /missing" in warning
+@pytest.fixture
+def pretokenized(tmp_path):
+    path = tmp_path / "pretokenized.jsonl"
+    path.write_text(json.dumps({"data_id": "a", "input_ids": [1, 2], "loss_mask": [0, 1]}) + "\n")
+    return path
 
 
-def test_preflight_reports_a_target_that_only_the_gpu_nodes_read():
-    _, _, report = _check(
-        "model.target_model_path=/missing",
-        "dataset.defer_tokenization=true",
-        recipe="sglang_qwen3_8b",
-    )
-    assert any("target_model_path is not a directory" in w for w in report.warnings)
+def test_a_missing_target_is_a_warning_if_this_node_may_not_need_it(pretokenized):
+    for data in (pretokenized, "example-org/not-downloaded"):
+        _, _, report = _check(
+            "model.target_model_path=/missing",
+            f"dataset.train_data_path={data}",
+            f"dataset.eval_data_path={data}",
+        )
+        assert any("not a directory: /missing" in w for w in report.warnings)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ["dataset.train_data_path={rows}", "dataset.eval_data_path={samples}"],
+        ["dataset.defer_tokenization=true"],  # Formatting loads the tokenizer too.
+    ],
+)
+def test_a_missing_target_is_an_error_if_this_node_tokenizes_any_data(pretokenized, settings):
+    settings = [s.format(rows=pretokenized, samples=SAMPLES) for s in settings]
+    with pytest.raises(FileNotFoundError, match="not a directory: /missing"):
+        _check("model.target_model_path=/missing", *settings, recipe="sglang_qwen3_8b")
 
 
 def test_validate_only_reports_sources_and_avoids_snapshot_and_ray(tmp_path, monkeypatch, capsys):
