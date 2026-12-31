@@ -1598,6 +1598,21 @@ def pretokenized(tmp_path):
     return path
 
 
+def test_eval_rows_with_a_conversation_under_their_own_key_need_the_target(pretokenized, tmp_path):
+    rows = tmp_path / "eval.jsonl"
+    row = json.loads(pretokenized.read_text()) | {"chat": [{"role": "user", "content": "hi"}]}
+    rows.write_text(json.dumps(row) + "\n")
+    settings = [
+        "model.target_model_path=/missing",
+        EAGLE3_DRAFT,
+        f"dataset.train_data_path={pretokenized}",
+        f"dataset.eval_data_path={rows}",
+    ]
+    _check(*settings, recipe="sglang_qwen3_8b")
+    with pytest.raises(FileNotFoundError, match="not a directory: /missing"):
+        _check(*settings, "dataset.eval_prompt_key=chat", recipe="sglang_qwen3_8b")
+
+
 def test_a_missing_target_is_a_warning_if_this_node_may_not_need_it(pretokenized):
     for data in (pretokenized, "example-org/not-downloaded"):
         _, _, report = _check(

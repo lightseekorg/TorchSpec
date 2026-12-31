@@ -1231,6 +1231,9 @@ def _driver_needs_target(args: argparse.Namespace) -> bool:
     draft_model_config = resolve_draft_model_config(args, allow_target_autogenerate=False)
     if draft_model_config is None:  # It is derived from the target.
         return True
+    # A replay checks the V4.1 draft against the target too.
+    if isinstance(draft_model_config, DeepseekV41DraftConfig):
+        return True
     if args.inference_engine_type == "offline":
         return False
     if isinstance(draft_model_config, DFlashConfig):  # Its layers are checked against the target.

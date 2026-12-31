@@ -237,6 +237,8 @@ def test_settings_that_the_trainer_does_not_support_are_refused(inputs):
     ]
     with pytest.raises(ValueError, match="inference.store_last_hidden_states=True .got False"):
         _args(inputs, "inference.store_last_hidden_states=false", *without_teacher)
+    with pytest.raises(FileNotFoundError, match="target_model_path is not a directory: /missing"):
+        _args(inputs, "model.target_model_path=/missing")
 
 
 @pytest.mark.parametrize(
