@@ -69,10 +69,10 @@ def test_a_bad_step_stops_a_run_that_has_not_trained_yet(metrics, problem, after
     if after_warmup_step:
         gate.check(1, _metrics(step_lr=0.0))
     if problem.startswith("supervised"):  # A correct setup can have such a batch.
-        gate.check(2, metrics)
-        gate.check(3, metrics)
-        with pytest.raises(health.TrainingUnhealthy, match=f"after 3 bad steps.*{problem}"):
-            gate.check(4, metrics)
+        for step in range(2, 11):
+            gate.check(step, metrics)
+        with pytest.raises(health.TrainingUnhealthy, match=f"after 10 bad steps.*{problem}"):
+            gate.check(11, metrics)
         return
     with pytest.raises(health.TrainingUnhealthy, match=f"before any step.*{problem}"):
         gate.check(2, metrics)
@@ -81,7 +81,7 @@ def test_a_bad_step_stops_a_run_that_has_not_trained_yet(metrics, problem, after
 @pytest.mark.parametrize("resumed", [False, True])
 @pytest.mark.parametrize("metrics, problem", BAD.values(), ids=BAD)
 def test_only_bad_steps_in_a_row_stop_a_run_that_trained(metrics, problem, resumed):
-    limit = 20 if problem.startswith("supervised") else 3
+    limit = 20 if problem.startswith("supervised") else 10
     gate = health.StepGate(lambda: "none", resumed=resumed)
     bad = [metrics] * (limit - 1)
     # A resumed run has trained before its first step.
@@ -96,10 +96,10 @@ def test_only_bad_steps_in_a_row_stop_a_run_that_trained(metrics, problem, resum
 def test_steps_without_supervision_do_not_hide_steps_that_are_broken():
     gate = health.StepGate(lambda: "none", resumed=True)
     broken, unsupervised = _metrics(grad_norm=NAN), _metrics(supervised_tokens=0)
-    for step, metrics in enumerate([broken, unsupervised, broken, unsupervised], 1):
+    for step, metrics in enumerate([broken, unsupervised] * 9, 1):
         gate.check(step, metrics)
-    with pytest.raises(health.TrainingUnhealthy, match="after 3 bad steps.*grad_norm"):
-        gate.check(5, broken)
+    with pytest.raises(health.TrainingUnhealthy, match="after 10 bad steps.*grad_norm"):
+        gate.check(19, broken)
 
 
 def test_the_first_step_that_trains_is_reported_once_with_the_checkpoint():
@@ -274,9 +274,9 @@ def test_the_loop_stops_at_the_first_bad_step_without_a_checkpoint(delayed):
 
 @pytest.mark.parametrize("delayed", [False, True])
 def test_the_loop_saves_without_rotation_before_it_stops_later(delayed):
-    run = _train([_metrics()] + [_metrics(grad_norm=NAN)] * 5, delayed=delayed)
-    assert "Stopped at step 4, after 3 bad steps" in str(run.error)
-    assert run.saved == [5 if delayed else 4]
+    run = _train([_metrics()] + [_metrics(grad_norm=NAN)] * 12, delayed=delayed)
+    assert "Stopped at step 11, after 10 bad steps" in str(run.error)
+    assert run.saved == [12 if delayed else 11]
     assert run.rotations == []
 
 
@@ -294,22 +294,22 @@ def test_a_delayed_step_is_checked_before_a_save_rotates_checkpoints(when):
 
 
 def test_a_flush_before_each_save_checks_every_delayed_step():
-    steps = [_metrics(), _metrics(), *[_metrics(grad_norm=NAN)] * 3]
+    steps = [_metrics(), _metrics(), *[_metrics(grad_norm=NAN)] * 10]
     run = _train(steps, delayed=True, save_interval=2)
-    assert "Stopped at step 5, after 3 bad steps" in str(run.error)
-    assert run.saved == [2, 4, 5]
+    assert "Stopped at step 12, after 10 bad steps" in str(run.error)
+    assert run.saved == [2, 4, 6, 8, 10, 12]
 
 
 def test_a_failed_save_does_not_hide_why_the_run_stopped():
-    run = _train([_metrics()] + [_metrics(grad_norm=NAN)] * 3, save_error=OSError("disk full"))
-    assert "after 3 bad steps" in str(run.error)
+    run = _train([_metrics()] + [_metrics(grad_norm=NAN)] * 10, save_error=OSError("disk full"))
+    assert "after 10 bad steps" in str(run.error)
 
 
 def test_the_loop_gives_a_resumed_run_the_later_limit():
     run = _train([_metrics(grad_norm=NAN), _metrics()], start_step=500)
     assert run.error is None and run.saved == [502]
-    run = _train([_metrics(grad_norm=NAN)] * 5, start_step=500)
-    assert "Stopped at step 503, after 3 bad steps" in str(run.error)
+    run = _train([_metrics(grad_norm=NAN)] * 12, start_step=500)
+    assert "Stopped at step 510, after 10 bad steps" in str(run.error)
 
 
 @pytest.mark.parametrize("delayed", [False, True])

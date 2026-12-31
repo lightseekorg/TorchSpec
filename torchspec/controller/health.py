@@ -26,8 +26,8 @@ from typing import Callable
 
 from torchspec.utils.logging import logger
 
-# One bad batch can recover, but the LR schedule advances while the updates are skipped.
-MAX_BAD_STEPS = 3
+# A few bad batches can recover, but the LR schedule advances while the updates are skipped.
+MAX_BAD_STEPS = 10
 # With deferred tokenization, a small batch can have no supervision by chance. If half of all steps
 # had none, 20 in a row would stop about 1 in 200 runs of 10,000 steps.
 MAX_UNSUPERVISED_STEPS = 20

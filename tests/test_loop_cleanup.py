@@ -907,7 +907,7 @@ def _step(step, grad_norm=1.0):
 
 @pytest.mark.parametrize(
     ("bad_steps", "trained", "saved_steps", "rotations", "stopped"),
-    [(1, False, [], [], True), (2, True, [3], [0], False), (3, True, [4], [], True)],
+    [(1, False, [], [], True), (2, True, [3], [0], False), (10, True, [11], [], True)],
     ids=["never-trained", "below-the-limit", "at-the-limit"],
 )
 def test_an_unhealthy_last_step_does_not_hide_why_training_stops(
@@ -925,7 +925,7 @@ def test_an_unhealthy_last_step_does_not_hide_why_training_stops(
     ):
         _train_with(
             inference,
-            num_steps=9,
+            num_steps=20,
             checkpoint_dir=str(tmp_path),
             max_checkpoints=1,
             step_metrics=[{}, *steps[:-1]],
