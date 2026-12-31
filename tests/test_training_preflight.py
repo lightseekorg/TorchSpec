@@ -40,6 +40,7 @@ from torchspec.config.preflight import (
     _check_captured_last_hidden_states,
     resolve_and_validate_config,
     validate_and_configure_dflash,
+    validate_local_paths,
 )
 from torchspec.config.preflight import main as preflight_main
 from torchspec.controller import loop
@@ -52,8 +53,10 @@ from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.shards import ShardIndex, write_shard, write_shard_index
 from torchspec.train_entry import parse_config
 from torchspec.training import checkpoint
+from torchspec.training.lr_scheduler import LRSchedulerWithWarmup, resolve_wsd_decay_params
 
 ROOT = Path(__file__).resolve().parents[1]
+SAMPLES = ROOT / "examples" / "data" / "sample_conversations.jsonl"
 
 # Existing training recipes in configs/ with placeholder `???` values that must
 # be supplied by operators at launch time.
@@ -82,6 +85,11 @@ _PLACEHOLDER_RECIPE_OVERRIDES: dict[str, list[str]] = {
         "dataset.train_data_path=examples/data/sample_conversations.jsonl",
         "dataset.eval_data_path=null",
     ],
+}
+
+# Recipes that name a data file which is not in the repo.
+_MISSING_DATA_RECIPE_OVERRIDES = {
+    "configs/dflash_qwen3_8b_repro.yaml": [f"dataset.train_data_path={SAMPLES}"],
 }
 
 # Non-runnable template or broken-reference configs excluded from direct positive control.
@@ -849,7 +857,7 @@ def test_concrete_dict_overrides_clear_same_path_placeholder_without_swallowing_
                 "model:",
                 "  target_model_path: Qwen/Qwen3-8B",
                 "dataset:",
-                "  train_data_path: examples/data/sample_conversations.jsonl",
+                f"  train_data_path: {SAMPLES}",
                 "  smg_template_kwargs: ???",
                 "output_dir: ''",
             ]
@@ -879,7 +887,7 @@ def test_concrete_dict_overrides_clear_same_path_placeholder_without_swallowing_
                 "model:",
                 "  target_model_path: Qwen/Qwen3-8B",
                 "dataset:",
-                "  train_data_path: examples/data/sample_conversations.jsonl",
+                f"  train_data_path: {SAMPLES}",
                 "  smg_template_kwargs:",
                 "    enable_thinking: ???",
                 "output_dir: ''",
@@ -1448,6 +1456,7 @@ def test_validate_only_rejects_invalid_wsd_setting(monkeypatch, recipe, key, val
                 "lr_decay_style=WSD",
                 "lr_wsd_decay_ratio=1.1",
                 "lr_wsd_decay_style=bad",
+                "warmup_ratio=0",
                 "wsd_decay_ratio=1",
                 "wsd_decay_style=minus_sqrt",
             ],
@@ -1460,6 +1469,131 @@ def test_preflight_ignores_unused_wsd_settings(monkeypatch, recipe, settings):
         config_path=f"configs/{recipe}.yaml",
         cli_args=[f"training.{setting}" for setting in settings],
     )
+
+
+def _check(*overrides, recipe="sglang_qwen3_8b_dspark"):
+    return resolve_and_validate_config(
+        config_path=str(ROOT / "configs" / f"{recipe}.yaml"), cli_args=list(overrides)
+    )
+
+
+WSD = ("training.lr_decay_style=WSD", "training.wsd_decay_ratio=0.2")
+
+
+@pytest.mark.parametrize("recipe", ["sglang_qwen3_8b", "sglang_qwen3_8b_dspark"])
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        (["training.warmup_ratio=2.0"], "warmup_ratio must be in"),
+        (["training.warmup_ratio=1.0"], "warmup_ratio must be in"),
+        (["training.warmup_ratio=-0.1"], "warmup_ratio must be in"),
+        (["training.warmup_ratio=.nan"], "warmup_ratio must be in"),
+        (["training.min_lr=1.0"], "min_lr must be in"),
+        (["training.min_lr=-1e-6"], "min_lr must be in"),
+        (["training.lr_decay_style=cosin"], "lr_decay_style must be one of"),
+    ],
+)
+def test_preflight_rejects_learning_rates_that_the_scheduler_refuses(recipe, settings, message):
+    with pytest.raises(ValueError, match=message):
+        _check(*settings, recipe=recipe)
+
+
+@pytest.mark.parametrize(
+    ("warmup", "steps", "valid"),
+    [
+        (0.8, [], True),
+        (0.81, [], False),
+        (0.81, ["training.lr_total_steps=1000"], False),
+        (0.81, ["training.num_train_steps=1000"], False),
+        (0.81, ["training.lr_total_steps=2"], True),  # One step of each.
+        (0.81, ["training.num_train_steps=2"], True),
+        (0.81, ["training.lr_total_steps=2", "training.num_train_steps=1000"], True),
+    ],
+)
+def test_preflight_agrees_with_the_scheduler_on_warmup_and_wsd_decay(warmup, steps, valid):
+    settings = [*WSD, f"training.warmup_ratio={warmup}", *steps]
+    if not valid:
+        with pytest.raises(ValueError, match="wsd_decay_ratio .0.2. must not sum to more than 1"):
+            _check(*settings)
+        return
+    _, args, _ = _check(*settings)
+    total = args.lr_total_steps or args.num_train_steps or 1000
+    decay_steps, decay_style = resolve_wsd_decay_params(args, total, prefer_dflash_keys=True)
+    LRSchedulerWithWarmup(
+        torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=args.learning_rate),
+        max_lr=args.learning_rate,
+        total_steps=total,
+        warmup_steps=int(args.warmup_ratio * total),
+        min_lr=args.min_lr,
+        decay_style=args.lr_decay_style,
+        wsd_decay_steps=decay_steps,
+        wsd_decay_style=decay_style,
+    )
+
+
+@pytest.mark.parametrize("name", ["train_data_path", "eval_data_path"])
+def test_preflight_rejects_missing_local_data(tmp_path, name):
+    for missing in (tmp_path / "missing.jsonl", tmp_path / "missing_dir"):
+        with pytest.raises(FileNotFoundError, match=f"dataset.{name} does not exist"):
+            _check(f"dataset.{name}={missing}")
+    with pytest.raises(ValueError, match=f"dataset.{name}: No supported dataset files"):
+        _check(f"dataset.{name}={tmp_path}")
+    (tmp_path / "rows.jsonl").write_text("{}\n")
+    _check(f"dataset.{name}={tmp_path}")
+    _check(f"dataset.{name}={tmp_path / 'rows.jsonl'}")
+    _check(f"dataset.{name}=example-org/not-downloaded")
+
+
+def test_preflight_requires_training_data():
+    with pytest.raises(ValueError, match="dataset.train_data_path is not set"):
+        _check("dataset.train_data_path=''")
+    _check("dataset.eval_data_path=null")
+
+
+@pytest.mark.parametrize("target", ["{tmp}/missing", "./missing", "~/missing", "a/b/missing"])
+def test_preflight_rejects_a_missing_target_directory(tmp_path, target):
+    with pytest.raises(FileNotFoundError, match="target_model_path is not a directory"):
+        _check(f"model.target_model_path={target.format(tmp=tmp_path)}")
+
+
+def test_preflight_accepts_hugging_face_targets_without_looking_them_up(tmp_path):
+    for target in ("example-org/not-downloaded", "gpt2", tmp_path):
+        _check(f"model.target_model_path={target}")
+    with pytest.raises(ValueError, match="model.target_model_path is not set"):
+        _check("model.target_model_path=''")
+
+
+def test_offline_replay_does_not_need_the_dataset_paths(tmp_path):
+    args = SimpleNamespace(
+        target_model_path=str(tmp_path),
+        inference_engine_type="offline",
+        defer_tokenization=False,
+        train_data_path="",
+        eval_data_path="/missing/eval.jsonl",
+    )
+    assert validate_local_paths(args) == []
+
+
+@pytest.mark.parametrize(("engine", "defer"), [("offline", False), ("vllm", True)])
+def test_a_missing_target_that_only_the_gpu_nodes_read_is_a_warning(engine, defer):
+    args = SimpleNamespace(
+        target_model_path="/missing",
+        inference_engine_type=engine,
+        defer_tokenization=defer,
+        train_data_path=str(SAMPLES),
+        eval_data_path=None,
+    )
+    (warning,) = validate_local_paths(args)
+    assert "target_model_path is not a directory: /missing" in warning
+
+
+def test_preflight_reports_a_target_that_only_the_gpu_nodes_read():
+    _, _, report = _check(
+        "model.target_model_path=/missing",
+        "dataset.defer_tokenization=true",
+        recipe="sglang_qwen3_8b",
+    )
+    assert any("target_model_path is not a directory" in w for w in report.warnings)
 
 
 def test_validate_only_reports_sources_and_avoids_snapshot_and_ray(tmp_path, monkeypatch, capsys):
@@ -1563,7 +1697,8 @@ def test_placeholder_recipes_fail_until_missing_keys_are_supplied(monkeypatch, r
 def test_existing_training_recipes_pass_preflight(monkeypatch, recipe):
     """Positive controls across all runnable training recipes in configs/."""
     monkeypatch.chdir(ROOT)
-    cli_args = _PLACEHOLDER_RECIPE_OVERRIDES.get(recipe)
+    overrides = _PLACEHOLDER_RECIPE_OVERRIDES | _MISSING_DATA_RECIPE_OVERRIDES
+    cli_args = overrides.get(recipe)
     _, flat_args, report = resolve_and_validate_config(config_path=recipe, cli_args=cli_args)
     assert report.algorithm in {"Eagle3", "AnchoredEagle3", "DFlash", "DFlash2", "DSpark"}
     assert report.checkpoint.mode == "scratch"
@@ -1672,7 +1807,7 @@ def test_nested_list_and_selector_dict_placeholders_are_rejected_and_overridable
                 "model:",
                 "  target_model_path: Qwen/Qwen3-8B",
                 "dataset:",
-                "  train_data_path: examples/data/sample_conversations.jsonl",
+                f"  train_data_path: {SAMPLES}",
                 "training:",
                 "  placement_strategy: custom",
                 "  training_node_selectors:",
