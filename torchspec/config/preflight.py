@@ -29,6 +29,7 @@ Ray initialization or GPU allocation.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import pickle
@@ -49,10 +50,9 @@ from torchspec.config.train_config import (
     load_config,
 )
 from torchspec.config.utils import generate_draft_model_config
-from torchspec.data.dataset import _is_pretokenized_dataset
+from torchspec.data.dataset import needs_target_tokenizer
 from torchspec.data.utils import (
     is_local_data_path,
-    load_hf_dataset,
     local_directory_data_files,
 )
 from torchspec.models.draft.auto import AutoDraftModelConfig
@@ -1227,16 +1227,24 @@ def validate_collapse_limits(args: argparse.Namespace, draft_config: Any) -> Non
 
 
 def _driver_needs_target(args: argparse.Namespace) -> bool:
-    """Whether the controller, which runs on this node, surely loads the target's tokenizer."""
+    """Whether a launch surely reads the target's config or tokenizer on this node."""
+    draft_model_config = resolve_draft_model_config(args, allow_target_autogenerate=False)
+    if draft_model_config is None:  # It is derived from the target.
+        return True
     if args.inference_engine_type == "offline":
         return False
+    if isinstance(draft_model_config, DFlashConfig):  # Its layers are checked against the target.
+        return True
     for path, prompt_key in (
         (args.train_data_path, args.prompt_key),
         (args.eval_data_path, args.eval_prompt_key or args.prompt_key),
     ):
-        # Pretokenized rows need no tokenizer. A Hugging Face dataset is not looked up.
+        # A Hugging Face dataset is not looked up.
         if path and is_local_data_path(path):
-            if not _is_pretokenized_dataset(load_hf_dataset(path), prompt_key):
+            split_args = copy.copy(args)
+            split_args.train_data_path = path
+            split_args.prompt_key = prompt_key
+            if needs_target_tokenizer(split_args):
                 return True
     return False
 

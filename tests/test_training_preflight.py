@@ -44,6 +44,7 @@ from torchspec.config.preflight import (
 )
 from torchspec.config.preflight import main as preflight_main
 from torchspec.controller import loop
+from torchspec.data import dataset
 from torchspec.models.dflash import DFlashModel
 from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
@@ -1471,10 +1472,16 @@ def test_preflight_ignores_unused_wsd_settings(monkeypatch, recipe, settings):
     )
 
 
-def _check(*overrides, recipe="sglang_qwen3_8b_dspark"):
+def _check(*overrides, recipe="sglang_qwen3_8b_dspark", launch=False):
     return resolve_and_validate_config(
-        config_path=str(ROOT / "configs" / f"{recipe}.yaml"), cli_args=list(overrides)
+        config_path=str(ROOT / "configs" / f"{recipe}.yaml"),
+        cli_args=list(overrides),
+        allow_target_autogenerate=launch,
+        allow_remote_target_config=launch,
     )
+
+
+EAGLE3_DRAFT = f"model.draft_model_config={ROOT / 'configs/draft_models/qwen3_8b_eagle3.json'}"
 
 
 WSD = ("training.lr_decay_style=WSD", "training.wsd_decay_ratio=0.2")
@@ -1494,6 +1501,11 @@ WSD = ("training.lr_decay_style=WSD", "training.wsd_decay_ratio=0.2")
         (["training.lr_total_steps=0"], "lr_total_steps must be positive"),
         (["training.num_train_steps=0"], "num_train_steps must be positive"),
         (["training.num_train_steps=-1", WSD[0]], "num_train_steps must be positive"),
+        (
+            ["training.num_train_steps=0", "training.lr_total_steps=1000"],
+            "num_train_steps must be positive",
+        ),
+        (["training.num_epochs=0"], "num_epochs must be positive"),
     ],
 )
 def test_preflight_rejects_learning_rates_that_the_scheduler_refuses(recipe, settings, message):
@@ -1570,6 +1582,7 @@ def test_offline_replay_does_not_need_the_dataset_paths_or_a_target_on_this_node
     args = SimpleNamespace(
         target_model_path=str(tmp_path),
         inference_engine_type="offline",
+        draft_model_config=str(ROOT / "torchspec/config/dspark_draft_config.json"),
         train_data_path="",
         eval_data_path="/missing/eval.jsonl",
     )
@@ -1589,8 +1602,11 @@ def test_a_missing_target_is_a_warning_if_this_node_may_not_need_it(pretokenized
     for data in (pretokenized, "example-org/not-downloaded"):
         _, _, report = _check(
             "model.target_model_path=/missing",
+            EAGLE3_DRAFT,
             f"dataset.train_data_path={data}",
             f"dataset.eval_data_path={data}",
+            recipe="sglang_qwen3_8b",
+            launch=True,
         )
         assert any("not a directory: /missing" in w for w in report.warnings)
 
@@ -1605,7 +1621,63 @@ def test_a_missing_target_is_a_warning_if_this_node_may_not_need_it(pretokenized
 def test_a_missing_target_is_an_error_if_this_node_tokenizes_any_data(pretokenized, settings):
     settings = [s.format(rows=pretokenized, samples=SAMPLES) for s in settings]
     with pytest.raises(FileNotFoundError, match="not a directory: /missing"):
-        _check("model.target_model_path=/missing", *settings, recipe="sglang_qwen3_8b")
+        _check(
+            "model.target_model_path=/missing", EAGLE3_DRAFT, *settings, recipe="sglang_qwen3_8b"
+        )
+
+
+@pytest.mark.parametrize(
+    ("recipe", "settings"),
+    [
+        ("sglang_qwen3_8b_dspark", []),
+        ("sglang_qwen3_8b", ["model.draft_model_config=null"]),
+        (
+            "sglang_qwen3_8b",
+            [
+                "model.draft_model_config=null",
+                "inference.inference_engine_type=offline",
+                "inference.offline.data_path=/capture",
+            ],
+        ),
+    ],
+)
+def test_a_missing_target_is_an_error_if_this_node_reads_its_config(pretokenized, recipe, settings):
+    data = [f"dataset.{split}_data_path={pretokenized}" for split in ("train", "eval")]
+    with pytest.raises(FileNotFoundError, match="not a directory: /missing"):
+        _check("model.target_model_path=/missing", *data, *settings, recipe=recipe)
+
+
+def test_a_missing_target_is_a_warning_if_the_tokenized_data_is_cached(tmp_path, monkeypatch):
+    settings = [
+        "model.target_model_path=/missing",
+        EAGLE3_DRAFT,
+        "dataset.rendering_backend=huggingface",
+        f"dataset.train_data_path={SAMPLES}",
+        "dataset.eval_data_path=null",
+        f"cache_dir={tmp_path}",
+    ]
+    recipe = "sglang_qwen3_8b"
+    with pytest.raises(FileNotFoundError, match="not a directory: /missing"):
+        _check(*settings, recipe=recipe)
+
+    # The loader looks for its cache at the path that preflight checked.
+    looked_for = []
+    with monkeypatch.context() as patch:
+        patch.setattr(validate_local_paths.__module__ + ".validate_local_paths", lambda args: [])
+        _, args, _ = _check(*settings, recipe=recipe)
+    real_path = dataset._tokenized_cache_path
+    monkeypatch.setattr(
+        dataset,
+        "_tokenized_cache_path",
+        lambda *a: looked_for.append(real_path(*a)) or looked_for[-1],
+    )
+    cached = Path(real_path(args, None))
+    cached.parent.mkdir()
+    torch.save([{"data_id": "a"}], cached)
+    assert dataset.load_conversation_dataset(args) == [{"data_id": "a"}]
+    _, _, report = _check(*settings, recipe=recipe, launch=True)
+    assert looked_for == [str(cached), str(cached)]
+    assert any("not a directory: /missing" in w for w in report.warnings)
 
 
 def test_validate_only_reports_sources_and_avoids_snapshot_and_ray(tmp_path, monkeypatch, capsys):
