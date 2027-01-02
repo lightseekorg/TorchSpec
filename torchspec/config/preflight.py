@@ -899,6 +899,21 @@ def _reads_last_hidden_states(args: argparse.Namespace, draft_model_config: Any)
     return True  # EAGLE3, also without a config: the launch then generates one.
 
 
+def _rows_to_check(
+    dataset: OfflineDataset | ShardIndex, args: argparse.Namespace, shard_id: str | None = None
+) -> list[dict[str, Any]]:
+    """The first and the last sample that replay uses of each split, or of one shard of it."""
+    evaluated = dataset.rows("eval")
+    dp_size = max(int(getattr(args, "dp_size", None) or 1), 1)
+    evaluated = evaluated[: len(evaluated) // dp_size * dp_size]  # Replay leaves out the rest.
+    checked = []
+    for rows in (dataset.rows("train"), evaluated):
+        if shard_id is not None:
+            rows = [row for row in rows if row.get("shard_id") == shard_id]
+        checked += rows if len(rows) < 2 else [rows[0], rows[-1]]
+    return checked
+
+
 def _check_captured_last_hidden_states(
     dataset: OfflineDataset | ShardIndex, args: argparse.Namespace, draft_model_config: Any
 ) -> list[str]:
@@ -921,12 +936,7 @@ def _check_captured_last_hidden_states(
     # The recorded setting is not enough: older versions captured the layer with vLLM whatever it
     # was, and did not always record it. A capture that a newer version resumed has the layer in
     # the first samples only.
-    evaluated = dataset.rows("eval")
-    dp_size = max(int(getattr(args, "dp_size", None) or 1), 1)
-    evaluated = evaluated[: len(evaluated) // dp_size * dp_size]  # Replay leaves out the rest.
-    checked = [
-        row for rows in (dataset.rows("train"), evaluated) for row in (*rows[:1], *rows[-1:])
-    ]
+    checked = _rows_to_check(dataset, args)
     unchecked = [
         f"Offline dataset {dataset.root} may lack the last hidden states that the training "
         f"objective needs. Some of its samples are on other nodes, so this is not checked. "
@@ -958,6 +968,67 @@ def _check_captured_last_hidden_states(
                 f"Offline dataset {dataset.root} has samples without the last hidden states, "
                 f"which the training objective needs. {help_text}."
             )
+    return []
+
+
+def _check_captured_loss_masks(
+    dataset: OfflineDataset | ShardIndex, args: argparse.Namespace
+) -> list[str]:
+    """Reject a capture without loss masks, which replay cannot compute; return warnings."""
+    rows = _rows_to_check(dataset, args)
+    if not rows:
+        return []
+    help_text = (
+        "Replay cannot compute them. Capture text data again with "
+        "dataset.defer_tokenization=false, to a new path or with --overwrite, and train on images "
+        "and videos online"
+    )
+    shards: dict[str | None, OfflineDataset] = {}
+    if isinstance(dataset, ShardIndex):
+        for shard_id in {row.get("shard_id") for row in rows}:
+            shards |= _local_shards(dataset, {shard_id}) or {}
+        rows = [row for row in rows if row.get("shard_id") in shards]
+        if not rows:
+            # Any sample tells whether the capture deferred tokenization, so use a shard that is
+            # here. Else each launch from a capture on several nodes could give the warning.
+            for shard in dataset.shards_with_samples():
+                shards = _local_shards(dataset, {shard["shard_id"]}) or {}
+                rows = _rows_to_check(dataset, args, shard["shard_id"]) if shards else []
+                if rows:
+                    break
+    checked, missing = 0, []
+    # One at a time: a sample can be large.
+    for row in rows:
+        if isinstance(dataset, ShardIndex):
+            try:
+                sample = shards[row["shard_id"]].load(row["data_id"])
+            except KeyError:
+                continue  # Replay explains a sample that is missing from its shard.
+        else:
+            sample = dataset.load(row)
+        checked += 1
+        has_mask = sample.get("packed_loss_mask") is not None
+        del sample
+        if has_mask:
+            continue
+        # Training fails on the first such sample, unless min_loss_tokens makes it skip them.
+        if int(getattr(args, "min_loss_tokens", 0) or 0) <= 1:
+            raise ValueError(
+                f"Offline dataset {dataset.root} has samples without a loss mask, such as "
+                f"{row['data_id']!r}. {help_text}."
+            )
+        missing.append(row["data_id"])
+    if not checked:
+        return [
+            f"Offline dataset {dataset.root} may lack loss masks. This node cannot read the samples "
+            f"to check, so this is not checked. {help_text}."
+        ]
+    if missing:
+        return [
+            f"Offline dataset {dataset.root} has samples without a loss mask: {len(missing)} of "
+            f"the {checked} checked, such as {missing[0]!r}. Training learns nothing from them. "
+            f"{help_text}."
+        ]
     return []
 
 
@@ -1597,6 +1668,7 @@ def validate_offline_dataset_config(
     capture_warnings += _check_captured_last_hidden_states(
         offline_dataset, args, draft_model_config or getattr(args, "draft_model_config_obj", None)
     )
+    capture_warnings += _check_captured_loss_masks(offline_dataset, args)
     if warnings is not None:
         warnings.extend(capture_warnings)
     if getattr(args, "max_accept_len_drop", 0) or getattr(args, "max_expert_share", 0):

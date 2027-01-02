@@ -38,6 +38,16 @@ Keep `inference.store_last_hidden_states=true`, the default, when you capture. T
 example configs distill from the target, which needs the last hidden states. To train on a capture
 without them, set `training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alpha=0.0`.
 
+Capture with `dataset.defer_tokenization=false`, the default. With `true`, the samples would have
+no loss masks, and training from a capture cannot compute them, so the capture stops before it
+starts Ray or an engine. Some configs set it to `true`, such as `configs/vllm_qwen3_5_35b.yaml`:
+override it there. Image and video samples get no loss mask either. Train on them online.
+
+Training checks the loss masks of a few saved samples before it starts. It refuses a capture in
+which one is missing. If `dataset.min_loss_tokens` is above 1, it only warns, because training then
+learns nothing from such samples but can use the others. For a capture that is split across nodes,
+it checks samples on the node that starts training, and warns if that node has none.
+
 ### 2. Train from the saved data
 
 ```bash
@@ -422,4 +432,4 @@ tokenizer, draft method, and hidden-state layout. Target-model weights must
 remain available during training because TorchSpec still uses the target
 embedding, normalization, and LM-head weights.
 
-Offline training does not currently support USP or `train_with_decode`.
+Offline training does not currently support USP or `train_with_decode`, and neither does a capture.

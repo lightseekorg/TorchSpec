@@ -38,6 +38,7 @@ from safetensors.torch import save_file
 
 from torchspec.config.preflight import (
     _check_captured_last_hidden_states,
+    _check_captured_loss_masks,
     resolve_and_validate_config,
     validate_and_configure_dflash,
     validate_local_paths,
@@ -45,6 +46,7 @@ from torchspec.config.preflight import (
 from torchspec.config.preflight import main as preflight_main
 from torchspec.controller import loop
 from torchspec.data import dataset
+from torchspec.data.utils import DataCollatorWithPadding
 from torchspec.models.dflash import DFlashModel
 from torchspec.models.draft.deepseek_v41 import DeepseekV41DraftConfig
 from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
@@ -54,6 +56,7 @@ from torchspec.offline.dataset import OfflineDataset
 from torchspec.offline.shards import ShardIndex, write_shard, write_shard_index
 from torchspec.train_entry import parse_config
 from torchspec.training import checkpoint
+from torchspec.training.data_fetcher import MooncakeDataset
 from torchspec.training.lr_scheduler import LRSchedulerWithWarmup, resolve_wsd_decay_params
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -535,6 +538,120 @@ def test_preflight_checks_the_last_hidden_states_of_a_capture(tmp_path, monkeypa
     resolve_and_validate_config(
         config_path="configs/vllm_qwen3_8b_dflash.yaml", cli_args=[*replay, *ce_only]
     )
+
+
+def _capture_with_masks(root, masks, evaluated=()):
+    dataset = OfflineDataset(root, create=True, last_hidden_states_prenorm=True)
+    for split, stored in (("train", masks), ("eval", evaluated)):
+        for index, mask in enumerate(stored):
+            dataset.append(
+                split,
+                data_id=f"{root.name}-{split}-{index}",
+                tensors={
+                    "input_ids": torch.arange(4),
+                    "hidden_states": torch.zeros(4, 2),
+                    "last_hidden_states": torch.zeros(4, 2),
+                },
+                packed_loss_mask=mask,
+            )
+    dataset.close()
+    return OfflineDataset(root)
+
+
+@pytest.mark.parametrize(
+    ("train", "evaluated", "min_loss_tokens", "outcome"),
+    [
+        (["1,3", "1,3"], ["1,3"] * 2, 0, "accepted"),
+        (["4", "4"], [], 0, "accepted"),  # No supervised token, but a mask.
+        ([], [], 0, "accepted"),
+        ([None, None], [], 0, "refused"),
+        ([None, None], [], 1, "refused"),
+        ([None, None], [], 2, "2 of the 2 checked"),
+        (["1,3", None], [], 0, "refused"),
+        (["1,3", None], [], 32, "1 of the 2 checked"),  # Text and images: the text trains.
+        (["1,3"], ["1,3", None], 0, "refused"),
+        (["1,3"], ["1,3", "1,3", None], 0, "accepted"),  # Replay leaves it out with 2 ranks.
+    ],
+)
+def test_training_needs_a_capture_with_loss_masks(
+    tmp_path, train, evaluated, min_loss_tokens, outcome
+):
+    dataset = _capture_with_masks(tmp_path, train, evaluated)
+    args = SimpleNamespace(dp_size=2, min_loss_tokens=min_loss_tokens)
+    if outcome == "refused":
+        with pytest.raises(ValueError, match="without a loss mask.*--overwrite"):
+            _check_captured_loss_masks(dataset, args)
+    elif outcome == "accepted":
+        assert _check_captured_loss_masks(dataset, args) == []
+    else:
+        (warning,) = _check_captured_loss_masks(dataset, args)
+        assert outcome in warning
+
+
+def _sharded_with_masks(tmp_path, mask, *, gone=()):
+    """Three shards with two samples each. Those in ``gone`` are on another node."""
+    shards, ids = [], []
+    for number in range(3):
+        dataset = _capture_with_masks(tmp_path / f"disk{number}", [mask, mask])
+        ids += [row["data_id"] for row in dataset.rows("train")]
+        shards.append({**write_shard(dataset, f"shard-0{number}"), "path": str(dataset.root)})
+    for number in gone:
+        (tmp_path / f"disk{number}").rename(tmp_path / f"gone{number}")
+    return write_shard_index(tmp_path / "out", shards, ids, revision="r")
+
+
+# The first and the last sample are in shards 0 and 2.
+@pytest.mark.parametrize("gone", [(), (0,), (0, 2)])
+def test_training_checks_the_loss_masks_of_the_shards_on_this_node(tmp_path, gone):
+    args = SimpleNamespace(min_loss_tokens=0)
+    good = _sharded_with_masks(tmp_path / "good", "1,3", gone=gone)
+    assert _check_captured_loss_masks(good, args) == []
+    bad = _sharded_with_masks(tmp_path / "bad", None, gone=gone)
+    with pytest.raises(ValueError, match="without a loss mask"):
+        _check_captured_loss_masks(bad, args)
+
+
+def test_training_warns_if_no_shard_with_loss_masks_is_on_this_node(tmp_path):
+    index = _sharded_with_masks(tmp_path, None, gone=(0, 1, 2))
+    (warning,) = _check_captured_loss_masks(index, SimpleNamespace(min_loss_tokens=0))
+    assert "is not checked" in warning
+
+
+def test_preflight_checks_the_loss_masks_of_a_capture(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    for name, mask in (("good", "1,3"), ("bad", None)):
+        _capture_with_masks(tmp_path / name, [mask])
+
+    def resolve(name, *options):
+        replay = [
+            "inference.inference_engine_type=offline",
+            f"inference.offline.data_path={tmp_path / name}",
+        ]
+        return resolve_and_validate_config(
+            config_path="configs/sglang_qwen3_8b.yaml", cli_args=[*replay, *options]
+        )[2].warnings
+
+    assert not [warning for warning in resolve("good") if "loss mask" in warning]
+    with pytest.raises(ValueError, match="without a loss mask"):
+        resolve("bad")
+    warnings = resolve("bad", "dataset.min_loss_tokens=32")
+    assert len([warning for warning in warnings if "without a loss mask" in warning]) == 1
+
+
+@pytest.mark.parametrize(("min_loss_tokens", "fails"), [(0, True), (1, True), (2, False)])
+def test_replay_without_a_loss_mask_fails_as_the_preflight_assumes(min_loss_tokens, fails):
+    fetcher = MooncakeDataset.__new__(MooncakeDataset)
+    fetcher.dynamic_loss_mask = fetcher.last_turn_loss_only = False
+    fetcher.assistant_header_ids = fetcher.end_token_ids = None
+    fetcher.skip_after_header = 0
+    fetcher._min_loss_tokens = min_loss_tokens
+    sample = {"input_ids": torch.arange(4)}
+    fetcher._resolve_and_neutralize_loss_mask(sample, "key", 0)
+    if fails:
+        with pytest.raises(KeyError, match="loss_mask not found"):
+            DataCollatorWithPadding()._get_loss_mask(sample)
+    else:
+        assert not DataCollatorWithPadding()._get_loss_mask(sample).any()
 
 
 def test_offline_replay_prenorm_source_attribution_and_cli_override(tmp_path, monkeypatch):

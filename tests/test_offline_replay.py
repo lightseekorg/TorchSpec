@@ -418,6 +418,49 @@ def test_layers_the_engine_cannot_capture_keep_the_dataset_to_overwrite(
     assert sorted(tmp_path.rglob("*")) == before
 
 
+@pytest.mark.parametrize("engine", ["sgl", "vllm"])
+def test_a_capture_without_loss_masks_is_refused_before_it_starts(tmp_path, engine):
+    from torchspec.offline import generate
+
+    args, writer = _write_dataset(tmp_path, "pt")
+    writer.close()
+    args.inference_engine_type = engine
+    args.defer_tokenization = True
+    before = sorted(tmp_path.rglob("*"))
+    with (
+        patch.object(generate, "_get_draft_model_config", side_effect=RuntimeError("too late")),
+        pytest.raises(ValueError, match="dataset.defer_tokenization=false"),
+    ):
+        generate.materialize(args, str(tmp_path), overwrite=True)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_a_capture_with_decode_is_refused_before_it_starts(tmp_path, deferred):
+    from torchspec.offline import generate
+
+    args = _args(tmp_path, train_with_decode=True, defer_tokenization=deferred)
+    with (
+        patch.object(generate, "_get_draft_model_config", side_effect=RuntimeError("too late")),
+        pytest.raises(ValueError, match="training.train_with_decode"),
+    ):
+        generate.materialize(args, str(tmp_path / "out"))
+
+
+@pytest.mark.parametrize(
+    "settings", [{}, {"defer_tokenization": False, "train_with_decode": False}]
+)
+def test_a_capture_with_loss_masks_is_not_refused(tmp_path, settings):
+    from torchspec.offline import generate
+
+    args = _args(tmp_path, **settings)
+    with (
+        patch.object(generate, "_get_draft_model_config", side_effect=RuntimeError("passed")),
+        pytest.raises(RuntimeError, match="passed"),
+    ):
+        generate.materialize(args, str(tmp_path / "out"))
+
+
 def test_a_failed_capture_startup_releases_the_dataset(tmp_path):
     from torchspec.offline import generate
 
