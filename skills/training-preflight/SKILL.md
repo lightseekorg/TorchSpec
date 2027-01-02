@@ -67,7 +67,8 @@ model that only the GPU nodes have is one, so check its path on those nodes.
 A pass does not prove that:
 
 - a Hugging Face model or dataset exists. Preflight does not look it up.
-- the data is usable. Preflight does not tokenize it or check the loss masks.
+- the data is usable. Preflight does not tokenize it, and checks loss masks only in a few samples of
+  a capture (see below).
 - `dataset.chat_template` and `dataset.renderer` name a known template and renderer.
 
 ### Training from saved hidden states (offline replay)
@@ -85,11 +86,16 @@ Everything else in this skill applies to them, with these differences:
   `dataset.chat_template` has no effect until you capture again. `dataset.min_loss_tokens` still
   applies.
 - **Loss masks**: replay uses the masks in the capture and cannot compute missing ones. A capture
-  has none for image and video samples, and none at all with `dataset.defer_tokenization=true`.
-  Preflight does not notice. Before you capture text data, confirm that the report shows
-  `dataset.defer_tokenization = false`. Image and video samples need online training, and
-  preflight does not check that the renderer and the engine support them. Try a few in a short run
-  first, and look for `rejected by vLLM` or `supervised_tokens=0` in the logs. The SGLang engine
+  has none for image and video samples, and older captures with `dataset.defer_tokenization=true`
+  have none at all. Preflight loads the first and last sample of each split, or samples of the
+  shards on this node. If one has no mask, it refuses the capture when `dataset.min_loss_tokens` is
+  0 or 1. Above that it only warns, because samples with a mask can still train. A pass does not
+  prove that every sample has one. `torchspec.offline.generate` now refuses
+  `dataset.defer_tokenization=true` and `training.train_with_decode=true`, but preflight of the
+  capture config does not, so confirm that both are `false` there.
+- **Images and videos**: these samples need online training, and preflight does not check that the
+  renderer and the engine support them. Try a few in a short run first, and look for
+  `rejected by vLLM` or `supervised_tokens=0` in the logs. The SGLang engine
   ignores videos without a warning.
 - **Hidden states**: `inference.last_hidden_states_prenorm` comes from the capture, and a
   different value in the config only gives a warning. Preflight refuses a capture of other
@@ -217,7 +223,7 @@ items using the preflight report and training logs.
 | `--validate-only` fails on `model.target_model_path`, `dataset.train_data_path` or `dataset.eval_data_path` | The path does not exist on this node | Fix the path, or run preflight on the node that starts the training |
 | `--validate-only` fails on `training.warmup_ratio`, `min_lr`, a step count or a WSD ratio | The scheduler would refuse the learning rate schedule at startup | Fix the setting that the error names |
 | `--validate-only` fails on DSpark loss weights | All active `dspark_*_alpha` weights are zero (or only `confidence_head_alpha > 0` while `enable_confidence_head=false`) | Set at least one active loss weight `> 0` |
-| `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0`, or the trainer stops with `loss_mask not found in item` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens`. In offline replay the masks are in the capture, so capture again after a template fix, with `dataset.defer_tokenization=false`. Image and video samples have no masks in a capture, so train on them online |
+| `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0`, or the trainer stops with `loss_mask not found in item` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens`. In offline replay the masks are in the capture, so capture again after a template fix, with `dataset.defer_tokenization=false`, to a new path or with `--overwrite`. Check the preflight warnings for samples without a loss mask. Image and video samples have no masks in a capture, so train on them online |
 | `TRAIN_STEP` shows `grad_norm=0` with `supervised_tokens > 0` | Objective produced zero gradient or trainable parameters are frozen | Inspect active loss weights, trainable parameter count in `TrainerActor` logs, and `save_debug_train_data` |
 | `TRAIN_STEP` shows `loss=nan`/`inf` or `grad_norm=nan`/`inf` | Numerical instability, unnormalized pre-norm hidden states, or bad LR/init | Check `inference.last_hidden_states_prenorm`, `model.norm_key`, `training.learning_rate`, and `max_grad_norm` |
 | No `TRAIN_STEP` in offline replay | Mooncake can be full, so samples are dropped | Look for the `mooncake.global_segment_size` warning at startup. Raise the setting to hold `training.global_batch_size + inference.inference_batch_size - 1` of the largest samples, or lower `inference.inference_batch_size` |
