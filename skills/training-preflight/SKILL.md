@@ -75,19 +75,24 @@ A pass does not prove that:
 Replay runs set `inference.inference_engine_type=offline` and `inference.offline.data_path`.
 Everything else in this skill applies to them, with these differences:
 
-- **Node**: run preflight on the node that starts the training. It needs the capture's
-  `dataset.json`, or `shards.json` if the capture is split across nodes.
+- **Node**: run preflight on the node that starts the training. Set
+  `inference.offline.data_path` to the output directory of the capture. It holds `dataset.json`, or
+  `shards.json` if the capture is split into shards, over nodes or over the disks of one node. Do
+  not point it at a single shard.
 - **Dataset settings**: replay does not read `dataset.train_data_path` or
   `dataset.eval_data_path`, although the report lists them. Check `inference.offline.data_path`
   instead. The rendered prompts and loss masks are in the capture, so a new
   `dataset.chat_template` has no effect until you capture again. `dataset.min_loss_tokens` still
   applies.
 - **Hidden states**: `inference.last_hidden_states_prenorm` comes from the capture, and a
-  different value in the config only gives a warning. Preflight refuses a capture that lacks
-  the layers or the last hidden states that the draft trains on. What it cannot check, such as
-  samples on other nodes, it reports as a warning.
+  different value in the config only gives a warning. Preflight refuses a capture of other
+  layers than the draft trains on, and one that it finds to lack last hidden states that the
+  objective needs. It reads at most a few samples, so a pass does not prove that every sample is
+  complete.
+- **Older captures**: a `dataset.json` without a `capture` entry does not record its layers or
+  target model, so preflight compares neither and does not warn. Confirm both with whoever made it.
 - **Target model**: the trainers still load weights from `model.target_model_path`. Preflight
-  warns if it differs from the path that was captured. Confirm that both are the same model.
+  warns if it differs from the path that the capture recorded. Confirm that both are the same model.
 - **Left to the launch**: a capture without train samples passes preflight, and so does a split
   capture whose shards are missing on other nodes. The launch refuses both before the first step.
 
@@ -207,7 +212,7 @@ items using the preflight report and training logs.
 | `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens`. In offline replay the masks are in the capture, so capture again after a template fix |
 | `TRAIN_STEP` shows `grad_norm=0` with `supervised_tokens > 0` | Objective produced zero gradient or trainable parameters are frozen | Inspect active loss weights, trainable parameter count in `TrainerActor` logs, and `save_debug_train_data` |
 | `TRAIN_STEP` shows `loss=nan`/`inf` or `grad_norm=nan`/`inf` | Numerical instability, unnormalized pre-norm hidden states, or bad LR/init | Check `inference.last_hidden_states_prenorm`, `model.norm_key`, `training.learning_rate`, and `max_grad_norm` |
-| No `TRAIN_STEP` in offline replay | Mooncake can be full, so samples are dropped | Raise `mooncake.global_segment_size` so that it holds the samples of one training step |
+| No `TRAIN_STEP` in offline replay | Mooncake can be full, so samples are dropped | Look for the `mooncake.global_segment_size` warning at startup. Raise the setting to hold `training.global_batch_size + inference.inference_batch_size - 1` of the largest samples, or lower `inference.inference_batch_size` |
 | No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | See [Debugging Ray jobs in TorchSpec](../../docs/debugging_ray_jobs.md) and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
 
 ## Conditions that flag an unhealthy run
