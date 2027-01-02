@@ -87,9 +87,10 @@ Everything else in this skill applies to them, with these differences:
 - **Loss masks**: replay uses the masks in the capture and cannot compute missing ones. A capture
   has none for image and video samples, and none at all with `dataset.defer_tokenization=true`.
   Preflight does not notice. Before you capture text data, confirm that the report shows
-  `dataset.defer_tokenization = false`. Train on image and video samples online,
-  with a renderer that supports them or, for Eagle3 only, `dataset.defer_tokenization=true`. Use
-  vLLM for videos: the SGLang engine ignores them without a warning.
+  `dataset.defer_tokenization = false`. Image and video samples need online training, and
+  preflight does not check that the renderer and the engine support them. Try a few in a short run
+  first, and look for `rejected by vLLM` or `supervised_tokens=0` in the logs. The SGLang engine
+  ignores videos without a warning.
 - **Hidden states**: `inference.last_hidden_states_prenorm` comes from the capture, and a
   different value in the config only gives a warning. Preflight refuses a capture of other
   layers than the draft trains on, and one that it finds to lack last hidden states that the
