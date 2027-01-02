@@ -321,11 +321,12 @@ def materialize(
 ) -> dict[str, int]:
     if getattr(args, "inference_engine_type", None) == "offline":
         raise ValueError("Materialization requires a live inference engine")
-    is_decode = getattr(args, "train_with_decode", False)
-    if is_decode and getattr(args, "inference_engine_type", None) != "sgl":
-        raise ValueError("training.train_with_decode=true requires inference_engine_type=sgl")
-    # With decode, the engine makes the loss masks.
-    if getattr(args, "defer_tokenization", False) and not is_decode:
+    if getattr(args, "train_with_decode", False):
+        # SGLang stores the prompt only, and the loss mask of a decoded sample covers the rest.
+        raise ValueError(
+            "A capture does not support training.train_with_decode=true. Set it to false."
+        )
+    if getattr(args, "defer_tokenization", False):
         raise ValueError(
             "A capture does not support dataset.defer_tokenization=true: its samples would have no "
             "loss masks, and training from a capture cannot compute them. Set "

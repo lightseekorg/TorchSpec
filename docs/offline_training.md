@@ -43,13 +43,6 @@ no loss masks, and training from a capture cannot compute them, so the capture s
 starts Ray or an engine. Some configs set it to `true`, such as `configs/vllm_qwen3_5_35b.yaml`:
 override it there. Image and video samples get no loss mask either. Train on them online.
 
-A capture with `training.train_with_decode=true`, which needs SGLang, is an exception: the engine
-masks the completions it generates, with or without deferred tokenization. Image samples need
-`dataset.defer_tokenization=true` there, which only Eagle3 supports. The configs in
-`configs/train_with_decode` decode with a draft that only training creates, so set
-`decode.speculative_algorithm=null`, or `decode.speculative_draft_model_path` to an existing draft.
-Set `training.train_with_decode=false` again when you train from the capture.
-
 Training checks the loss masks of a few saved samples before it starts. It refuses a capture in
 which one is missing. If `dataset.min_loss_tokens` is above 1, it only warns, because training then
 learns nothing from such samples but can use the others. For a capture that is split across nodes,
@@ -439,4 +432,4 @@ tokenizer, draft method, and hidden-state layout. Target-model weights must
 remain available during training because TorchSpec still uses the target
 embedding, normalization, and LM-head weights.
 
-Offline training does not currently support USP or `train_with_decode`.
+Offline training does not currently support USP or `train_with_decode`, and neither does a capture.
