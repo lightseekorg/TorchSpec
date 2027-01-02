@@ -44,8 +44,9 @@ starts Ray or an engine. Some configs set it to `true`, such as `configs/vllm_qw
 override it there. Image and video samples get no loss mask either. Train on them online.
 
 A capture with `training.train_with_decode=true`, which needs SGLang, is an exception: the engine
-masks the completions it generates, also for images and with deferred tokenization. Set
-`training.train_with_decode=false` again when you train from it.
+masks the completions it generates, with or without deferred tokenization. Image samples need
+`dataset.defer_tokenization=true` there. Set `training.train_with_decode=false` again when you
+train from the capture.
 
 Training checks the loss masks of a few saved samples before it starts. It refuses a capture in
 which one is missing. If `dataset.min_loss_tokens` is above 1, it only warns, because training then
