@@ -88,6 +88,8 @@ _sglang/
 _tokenspeed/
 wandb/log.txt
 
+# The skills in skills/ are linked from .claude/skills, where Claude Code looks for them. Add the
+# link of a new skill with: git add -f .claude/skills/<name>
 .claude/
 wandb/
 /data/

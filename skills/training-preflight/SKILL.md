@@ -1,6 +1,6 @@
 ---
 name: training-preflight
-description: Use before launching or verifying a TorchSpec prefill training run (Eagle3, DFlash, DFlash2, DSpark) — runs the CPU-only `--validate-only` preflight with the exact launch arguments and follows the submitted job through its first effective optimizer step to confirm checkpoint source, supervised tokens/anchors, and finite loss and gradients.
+description: Use before launching or verifying a TorchSpec training run (Eagle3, DFlash, DFlash2, DSpark), online or from saved hidden states (offline replay) — runs the CPU-only `--validate-only` preflight with the exact launch arguments and follows the submitted job through its first effective optimizer step to confirm checkpoint source, supervised tokens/anchors, and finite loss and gradients.
 ---
 
 # Training preflight and first-step health check
@@ -41,6 +41,9 @@ Replace the placeholders with the planned launch arguments.
 - `<PATH_TO_CONFIG_YAML>` is the exact YAML file passed to the launcher.
 - `<LAUNCH_OVERRIDES>` is the complete list of CLI dotlist overrides.
 
+Run it on the node that will start the training, because it checks the local data, model
+and checkpoint paths of the node it runs on.
+
 Add `--json` when you want machine-readable output. The command runs on CPU
 only, does not write `output_dir/config.yaml`, and exits before Ray
 initialization or GPU allocation.
@@ -57,6 +60,41 @@ Inspect the reported effective values and their provenance tags (`[default]`,
 | Hidden-state capture | `inference.aux_hidden_states_layers` matches `draft.target_layer_ids`; `inference.store_last_hidden_states` and `inference.last_hidden_states_prenorm` match the objective and engine |
 | Loss objective | Active loss weights are non-zero (`dspark_*_alpha`, `dflash_*_alpha`, `dflash2_selector_loss_alpha`, or `ploss_weights`); `dataset.min_loss_tokens >= 2 * dflash_block_size` for DFlash/DFlash2/DSpark |
 | Checkpoint & recovery mode | `checkpoint.mode` and `checkpoint.restores_optimizer` match intent (see table below) |
+
+Read the `[Warnings]` section too: a run can pass with a warning that matters. A target
+model that only the GPU nodes have is one, so check its path on those nodes.
+
+A pass does not prove that:
+
+- a Hugging Face model or dataset exists. Preflight does not look it up.
+- the data is usable. Preflight does not tokenize it or check the loss masks.
+- `dataset.chat_template` and `dataset.renderer` name a known template and renderer.
+
+### Training from saved hidden states (offline replay)
+
+Replay runs set `inference.inference_engine_type=offline` and `inference.offline.data_path`.
+Everything else in this skill applies to them, with these differences:
+
+- **Node**: run preflight on the node that starts the training. It needs the capture's
+  `dataset.json`, or `shards.json` if the capture is split across nodes.
+- **Dataset settings**: replay does not read `dataset.train_data_path` or
+  `dataset.eval_data_path`, although the report lists them. Check `inference.offline.data_path`
+  instead. The rendered prompts and loss masks are in the capture, so a new
+  `dataset.chat_template` has no effect until you capture again. `dataset.min_loss_tokens` still
+  applies.
+- **Hidden states**: `inference.last_hidden_states_prenorm` comes from the capture, and a
+  different value in the config only gives a warning. Preflight refuses a capture that lacks
+  the layers or the last hidden states that the draft trains on. What it cannot check, such as
+  samples on other nodes, it reports as a warning.
+- **Target model**: the trainers still load weights from `model.target_model_path`. Preflight
+  warns if it differs from the path that was captured. Confirm that both are the same model.
+- **Left to the launch**: a capture without train samples passes preflight, and so does a split
+  capture whose shards are missing on other nodes. The launch refuses both before the first step.
+
+The capture itself, `torchspec.offline.generate`, has no `--validate-only`. Before a long capture,
+run the preflight above with its `--config` and overrides, without `--output` and `--overwrite`.
+
+See [Offline Training](../../docs/offline_training.md) for the capture and its memory settings.
 
 ### Warm start vs. failure recovery
 
@@ -163,10 +201,13 @@ items using the preflight report and training logs.
 |---|---|---|
 | `--validate-only` fails on `aux_hidden_states_layers` | Inference capture layers do not match draft `target_layer_ids` | Align `inference.aux_hidden_states_layers` with draft config or unset it to inherit from the draft config |
 | `--validate-only` fails on `training.load_path` | Missing directory, missing `latest_checkpointed_iteration.txt`, missing `model/`, or missing `optimizer/` during resume | Fix path; use `training.continual_training=true` for DCP weights-only warm starts, or `model.initial_draft_model_path` for serving `model.safetensors` |
+| `--validate-only` fails on `model.target_model_path`, `dataset.train_data_path` or `dataset.eval_data_path` | The path does not exist on this node | Fix the path, or run preflight on the node that starts the training |
+| `--validate-only` fails on `training.warmup_ratio`, `min_lr`, a step count or a WSD ratio | The scheduler would refuse the learning rate schedule at startup | Fix the setting that the error names |
 | `--validate-only` fails on DSpark loss weights | All active `dspark_*_alpha` weights are zero (or only `confidence_head_alpha > 0` while `enable_confidence_head=false`) | Set at least one active loss weight `> 0` |
-| `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens` |
+| `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens`. In offline replay the masks are in the capture, so capture again after a template fix |
 | `TRAIN_STEP` shows `grad_norm=0` with `supervised_tokens > 0` | Objective produced zero gradient or trainable parameters are frozen | Inspect active loss weights, trainable parameter count in `TrainerActor` logs, and `save_debug_train_data` |
 | `TRAIN_STEP` shows `loss=nan`/`inf` or `grad_norm=nan`/`inf` | Numerical instability, unnormalized pre-norm hidden states, or bad LR/init | Check `inference.last_hidden_states_prenorm`, `model.norm_key`, `training.learning_rate`, and `max_grad_norm` |
+| No `TRAIN_STEP` in offline replay | Mooncake can be full, so samples are dropped | Raise `mooncake.global_segment_size` so that it holds the samples of one training step |
 | No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | See [Debugging Ray jobs in TorchSpec](../../docs/debugging_ray_jobs.md) and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
 
 ## Conditions that flag an unhealthy run

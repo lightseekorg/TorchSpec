@@ -58,7 +58,7 @@ jobs:
             elif [[ -z "${digest}" || "${digest}" != "${alias_digest}" ]]; then
               reason="nightly-vllm and nightly-vllm-pp differ after a failed push, so building."
             elif git diff --quiet "${published}" "${GITHUB_SHA}" -- \
-              . ':(exclude)docs' ':(exclude)tests' ':(exclude).github' ':(exclude)skills' \
+              . ':(exclude)docs' ':(exclude)tests' ':(exclude).github' ':(exclude)skills' ':(exclude).claude' \
               && git diff --quiet "${published}" "${GITHUB_SHA}" -- .github/workflows/docker-nightly.yml; then
               should_build=false
               reason="No relevant change since ${published}; build skipped."
