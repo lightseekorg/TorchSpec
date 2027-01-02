@@ -84,6 +84,9 @@ Everything else in this skill applies to them, with these differences:
   instead. The rendered prompts and loss masks are in the capture, so a new
   `dataset.chat_template` has no effect until you capture again. `dataset.min_loss_tokens` still
   applies.
+- **Loss masks**: a capture made with `dataset.defer_tokenization=true`, as some multimodal configs
+  set, holds no loss masks, so replay cannot train on it. Preflight does not notice. Before a
+  capture, confirm that the report shows `dataset.defer_tokenization = false`.
 - **Hidden states**: `inference.last_hidden_states_prenorm` comes from the capture, and a
   different value in the config only gives a warning. Preflight refuses a capture of other
   layers than the draft trains on, and one that it finds to lack last hidden states that the
@@ -97,9 +100,10 @@ Everything else in this skill applies to them, with these differences:
   capture whose shards are missing on other nodes. The launch refuses both before the first step.
 
 The capture itself, `torchspec.offline.generate`, has no `--validate-only`. Before a long capture,
-run the preflight above with its `--config` and overrides, without `--output` and `--overwrite`.
+run the preflight above with its `--config` and overrides, without `--output`, `--overwrite` and
+`--allow-changed-input`.
 
-See [Offline Training](../../docs/offline_training.md) for the capture and its memory settings.
+See [`docs/offline_training.md`](../../docs/offline_training.md) for the capture and its memory settings.
 
 ### Warm start vs. failure recovery
 
@@ -124,7 +128,7 @@ Submit the job using the exact same `--config` and overrides (dropping
 
 ### Track startup and locate rank-0 `TrainerActor` logs
 
-See [Debugging Ray jobs in TorchSpec](../../docs/debugging_ray_jobs.md) for startup phases and `RAY_TEMP_DIR`
+See [`docs/debugging_ray_jobs.md`](../../docs/debugging_ray_jobs.md) for startup phases and `RAY_TEMP_DIR`
 paths. Confirm rank-0 `TrainerActor` initialization in the driver log or worker
 stderr:
 
@@ -209,11 +213,11 @@ items using the preflight report and training logs.
 | `--validate-only` fails on `model.target_model_path`, `dataset.train_data_path` or `dataset.eval_data_path` | The path does not exist on this node | Fix the path, or run preflight on the node that starts the training |
 | `--validate-only` fails on `training.warmup_ratio`, `min_lr`, a step count or a WSD ratio | The scheduler would refuse the learning rate schedule at startup | Fix the setting that the error names |
 | `--validate-only` fails on DSpark loss weights | All active `dspark_*_alpha` weights are zero (or only `confidence_head_alpha > 0` while `enable_confidence_head=false`) | Set at least one active loss weight `> 0` |
-| `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens`. In offline replay the masks are in the capture, so capture again after a template fix |
+| `TRAIN_STEP` shows `supervised_tokens=0` or `anchors=0` | Loss mask / chat template / renderer mismatch, or `min_loss_tokens` filter mismatch | Inspect rendered sample masks (`dataset.renderer` / `chat_template`) and `dataset.min_loss_tokens`. In offline replay the masks are in the capture, so capture again after a template fix, with `dataset.defer_tokenization=false`: a deferred capture has no masks |
 | `TRAIN_STEP` shows `grad_norm=0` with `supervised_tokens > 0` | Objective produced zero gradient or trainable parameters are frozen | Inspect active loss weights, trainable parameter count in `TrainerActor` logs, and `save_debug_train_data` |
 | `TRAIN_STEP` shows `loss=nan`/`inf` or `grad_norm=nan`/`inf` | Numerical instability, unnormalized pre-norm hidden states, or bad LR/init | Check `inference.last_hidden_states_prenorm`, `model.norm_key`, `training.learning_rate`, and `max_grad_norm` |
 | No `TRAIN_STEP` in offline replay | Mooncake can be full, so samples are dropped | Look for the `mooncake.global_segment_size` warning at startup. Raise the setting to hold `training.global_batch_size + inference.inference_batch_size - 1` of the largest samples, or lower `inference.inference_batch_size` |
-| No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | See [Debugging Ray jobs in TorchSpec](../../docs/debugging_ray_jobs.md) and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
+| No `TRAIN_STEP` after startup | Still loading shards / capturing CUDA graphs, or actor crashed | See [`docs/debugging_ray_jobs.md`](../../docs/debugging_ray_jobs.md) and inspect `$RAY_TEMP_DIR/session_latest/logs/worker-*.err` |
 
 ## Conditions that flag an unhealthy run
 
