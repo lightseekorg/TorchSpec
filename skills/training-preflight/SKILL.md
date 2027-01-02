@@ -91,8 +91,10 @@ Everything else in this skill applies to them, with these differences:
   shards on this node. If one has no mask, it refuses the capture when `dataset.min_loss_tokens` is
   0 or 1. Above that it only warns, because samples with a mask can still train. DFlash, DFlash2 and
   DSpark always need a higher value, so they only get the warning. **STOP** if it says that all
-  checked samples lack a mask ("2 of the 2 checked"): there is probably nothing to train on. A pass
-  does not prove that every sample has a mask.
+  checked samples lack a mask ("2 of the 2 checked"): there is probably nothing to train on. The
+  count covers train and eval together, so if only some lack one and the sample that the warning
+  names is a train sample, check more train samples before you launch. A pass does not prove that
+  every sample has a mask.
 - **Before a capture**: `torchspec.offline.generate` refuses `dataset.defer_tokenization=true` and
   `training.train_with_decode=true`, but preflight of the capture config can pass with either.
   Confirm that both are `false`: the report shows the first one. Look for the second in the YAML and
