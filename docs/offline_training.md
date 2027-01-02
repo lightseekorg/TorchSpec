@@ -41,7 +41,11 @@ without them, set `training.dflash_ce_loss_alpha=1.0 training.dflash_l1_loss_alp
 Capture with `dataset.defer_tokenization=false`, the default. With `true`, the samples would have
 no loss masks, and training from a capture cannot compute them, so the capture stops before it
 starts Ray or an engine. Some configs set it to `true`, such as `configs/vllm_qwen3_5_35b.yaml`:
-override it there. Image and video samples never get a loss mask in a capture. Train on them online.
+override it there. Image and video samples get no loss mask either. Train on them online.
+
+A capture with `training.train_with_decode=true`, which needs SGLang, is an exception: the engine
+masks the completions it generates, also for images and with deferred tokenization. Set
+`training.train_with_decode=false` again when you train from it.
 
 Training checks the loss masks of a few saved samples before it starts. It refuses a capture in
 which one is missing. If `dataset.min_loss_tokens` is above 1, it only warns, because training then
