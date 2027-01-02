@@ -579,7 +579,7 @@ def test_training_needs_a_capture_with_loss_masks(
     dataset = _capture_with_masks(tmp_path, train, evaluated)
     args = SimpleNamespace(dp_size=2, min_loss_tokens=min_loss_tokens)
     if outcome == "refused":
-        with pytest.raises(ValueError, match="without a loss mask.*defer_tokenization=false"):
+        with pytest.raises(ValueError, match="without a loss mask.*--overwrite"):
             _check_captured_loss_masks(dataset, args)
     elif outcome == "accepted":
         assert _check_captured_loss_masks(dataset, args) == []

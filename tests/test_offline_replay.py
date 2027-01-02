@@ -435,6 +435,18 @@ def test_a_capture_without_loss_masks_is_refused_before_it_starts(tmp_path, engi
     assert sorted(tmp_path.rglob("*")) == before
 
 
+def test_a_capture_with_decode_is_refused_for_engines_that_cannot_decode(tmp_path):
+    from torchspec.offline import generate
+
+    args = _args(tmp_path, inference_engine_type="vllm", train_with_decode=True)
+    args.defer_tokenization = True
+    with (
+        patch.object(generate, "_get_draft_model_config", side_effect=RuntimeError("too late")),
+        pytest.raises(ValueError, match="requires inference_engine_type=sgl"),
+    ):
+        generate.materialize(args, str(tmp_path / "out"))
+
+
 @pytest.mark.parametrize("settings", [{}, {"defer_tokenization": True, "train_with_decode": True}])
 def test_a_capture_with_loss_masks_is_not_refused(tmp_path, settings):
     from torchspec.offline import generate

@@ -980,7 +980,8 @@ def _check_captured_loss_masks(
         return []
     help_text = (
         "Replay cannot compute them. Capture text data again with "
-        "dataset.defer_tokenization=false, and train on images and videos online"
+        "dataset.defer_tokenization=false, to a new path or with --overwrite, and train on images "
+        "and videos online"
     )
     shards: dict[str | None, OfflineDataset] = {}
     if isinstance(dataset, ShardIndex):
